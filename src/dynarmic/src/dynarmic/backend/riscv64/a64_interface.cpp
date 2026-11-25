@@ -147,6 +147,14 @@ struct Jit::Impl final {
         //jit_state.exclusive_state = 0;
     }
 
+    u64 GetTpidrEl0() const {
+        return conf.tpidr_el0 ? *conf.tpidr_el0 : 0;
+    }
+
+    void SetTpidrEl0(u64) {}
+
+    void SetTpidrroEl0(u64) {}
+
     bool IsExecuting() const {
         return is_executing;
     }
@@ -283,6 +291,20 @@ void Jit::SetPstate(u32 value) {
 void Jit::ClearExclusiveState() {
     impl->ClearExclusiveState();
 }
+
+u64 Jit::GetTpidrEl0() const {
+    return impl->GetTpidrEl0();
+}
+
+void Jit::SetTpidrEl0(u64 value) {
+    impl->SetTpidrEl0(value);
+}
+
+void Jit::SetTpidrroEl0(u64 value) {
+    impl->SetTpidrroEl0(value);
+}
+
+void Jit::SetEnteredKernelPtr(u8*) {}
 
 bool Jit::IsExecuting() const {
     return impl->IsExecuting();

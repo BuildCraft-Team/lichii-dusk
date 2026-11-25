@@ -58,10 +58,10 @@ const std::array<Xbyak::Reg64, ABI_PARAM_COUNT> BlockOfCode::ABI_PARAMS = {Block
 
 namespace {
 
-constexpr size_t CONSTANT_POOL_SIZE = 2 * 1024 * 1024;
-constexpr size_t PRELUDE_COMMIT_SIZE = 16 * 1024 * 1024;
+constexpr size_t CONSTANT_POOL_SIZE = 512 * 1024;
+constexpr size_t PRELUDE_COMMIT_SIZE = 2 * 1024 * 1024;
 #ifdef _WIN32
-constexpr size_t COMMIT_STEP = 4 * 1024 * 1024;
+constexpr size_t COMMIT_STEP = 1 * 1024 * 1024;
 
 // Reserves the code space; EnsureMemoryCommitted commits it as code is emitted. Xbyak's default
 // allocator commits all of it up front: 512 MiB per core, 3 GiB of commit charge for six cores
@@ -223,6 +223,24 @@ void BlockOfCode::ClearCache() {
     ASSERT(!in_far_code);
     SetCodePtr(code_begin);
     far_code_ptr = far_code_begin;
+#ifdef _WIN32
+    // Decommit tail pages beyond prelude + COMMIT_STEP (and far_code_begin + COMMIT_STEP)
+    // aligned up to 64 KiB so cache clears reclaim commit charge cleanly.
+    const size_t near_base = static_cast<const u8*>(code_begin) - top_;
+    const size_t near_keep = (near_base + COMMIT_STEP + 0xFFFFu) & ~size_t{0xFFFFu};
+    if (committed_size > near_keep) {
+        VirtualFree(top_ + near_keep, committed_size - near_keep, MEM_DECOMMIT);
+        committed_size = near_keep;
+    }
+    if (far_code_begin) {
+        const size_t far_begin = far_code_begin - top_;
+        const size_t far_keep = (far_begin + COMMIT_STEP + 0xFFFFu) & ~size_t{0xFFFFu};
+        if (far_committed_end > far_keep) {
+            VirtualFree(top_ + far_keep, far_committed_end - far_keep, MEM_DECOMMIT);
+            far_committed_end = far_keep;
+        }
+    }
+#endif
 }
 
 void BlockOfCode::EnableFarCode([[maybe_unused]] size_t far_size) {
@@ -271,51 +289,59 @@ void BlockOfCode::EnsureMemoryCommitted([[maybe_unused]] size_t codesize) {
         const size_t far_begin = far_code_begin - top_;
         const size_t far_need = (in_far_code ? size_ : size_t(far_code_ptr - top_)) + codesize;
         if (far_committed_end < far_need) {
-            const size_t new_end = std::min<size_t>(maxSize_, (std::max)((std::max)(far_committed_end, far_begin) + COMMIT_STEP, far_need));
-            // Wait for the commit as below.
-            for (int attempt = 0; !VirtualAlloc(top_ + far_begin, new_end - far_begin, MEM_COMMIT, PAGE_EXECUTE_READWRITE); ++attempt) {
-                const DWORD error = GetLastError();
-                if (attempt == 0) {
-                    LOG_WARNING(Core, "Can't commit {} MiB of far JIT code space yet (error {}), retrying",
-                                (new_end - far_begin) >> 20, error);
-                }
-                if (attempt == 100) {
-                    UNREACHABLE_MSG("Can't commit {} MiB of far JIT code space, out of memory (error {})",
+            const size_t prev_end = (std::max)(far_committed_end, far_begin);
+            const size_t new_end = std::min<size_t>(maxSize_, (std::max)(prev_end + COMMIT_STEP, far_need));
+            const size_t commit_delta = new_end - prev_end;
+            if (commit_delta > 0) {
+                // Wait for the commit as below.
+                for (int attempt = 0; !VirtualAlloc(top_ + prev_end, commit_delta, MEM_COMMIT, PAGE_EXECUTE_READWRITE); ++attempt) {
+                    const DWORD error = GetLastError();
+                    if (attempt == 0) {
+                        LOG_WARNING(Core, "Can't commit {} MiB of far JIT code space yet (error {}), retrying",
                                     (new_end - far_begin) >> 20, error);
+                    }
+                    if (attempt == 100) {
+                        UNREACHABLE_MSG("Can't commit {} MiB of far JIT code space, out of memory (error {})",
+                                        (new_end - far_begin) >> 20, error);
+                    }
+                    Sleep(attempt < 10 ? 10 : 100);
                 }
-                Sleep(attempt < 10 ? 10 : 100);
+                far_committed_end = new_end;
             }
-            far_committed_end = new_end;
         }
         if (in_far_code) {
             return;
         }
     }
     if (committed_size < size_ + codesize) {
-        // The code space is only reserved (CodeAllocator), so everything up to the end of the next
-        // emission has to be committed; in steps, as each VirtualAlloc call is a kernel call.
-        const size_t new_size = std::min<size_t>(maxSize_, (std::max)(committed_size + COMMIT_STEP, size_ + codesize));
+        // The code space is only reserved (CodeAllocator), so only the newly needed delta has to be
+        // committed; in steps, as each VirtualAlloc call is a kernel call.
+        const size_t near_limit = far_code_begin ? size_t(far_code_begin - top_) : maxSize_;
+        const size_t new_size = std::min<size_t>(near_limit, (std::max)(committed_size + COMMIT_STEP, size_ + codesize));
+        const size_t commit_delta = new_size - committed_size;
+        if (commit_delta > 0) {
 #    ifdef DYNARMIC_ENABLE_NO_EXECUTE_SUPPORT
-        constexpr DWORD protection = PAGE_READWRITE;
+            constexpr DWORD protection = PAGE_READWRITE;
 #    else
-        constexpr DWORD protection = PAGE_EXECUTE_READWRITE;
+            constexpr DWORD protection = PAGE_EXECUTE_READWRITE;
 #    endif
-        // Windows denies commits while the system is at its commit limit, including while it
-        // grows the paging file. Emitting into pages that aren't committed crashes, so wait for
-        // the commit, up to ~10 s.
-        for (int attempt = 0; !VirtualAlloc(top_, new_size, MEM_COMMIT, protection); ++attempt) {
-            const DWORD error = GetLastError();
-            if (attempt == 0) {
-                LOG_WARNING(Core, "Can't commit {} MiB of JIT code space yet (error {}), retrying",
-                            new_size >> 20, error);
-            }
-            if (attempt == 100) {
-                UNREACHABLE_MSG("Can't commit {} MiB of JIT code space, out of memory (error {})",
+            // Windows denies commits while the system is at its commit limit, including while it
+            // grows the paging file. Emitting into pages that aren't committed crashes, so wait for
+            // the commit, up to ~10 s.
+            for (int attempt = 0; !VirtualAlloc(top_ + committed_size, commit_delta, MEM_COMMIT, protection); ++attempt) {
+                const DWORD error = GetLastError();
+                if (attempt == 0) {
+                    LOG_WARNING(Core, "Can't commit {} MiB of JIT code space yet (error {}), retrying",
                                 new_size >> 20, error);
+                }
+                if (attempt == 100) {
+                    UNREACHABLE_MSG("Can't commit {} MiB of JIT code space, out of memory (error {})",
+                                    new_size >> 20, error);
+                }
+                Sleep(attempt < 10 ? 10 : 100);
             }
-            Sleep(attempt < 10 ? 10 : 100);
+            committed_size = new_size;
         }
-        committed_size = new_size;
     }
 #endif
 }
@@ -354,7 +380,11 @@ void BlockOfCode::GenRunCode(std::function<void(BlockOfCode&)> rcp) {
     //    that the stack is appropriately aligned for CALLs.
     ABI_PushCalleeSaveRegistersAndAdjustStack(*this, sizeof(StackLayout));
 
-    mov(ABI_JIT_PTR, ABI_PARAM1);
+    if (jsi.jit_state_bias != 0) {
+        lea(ABI_JIT_PTR, ptr[ABI_PARAM1 + jsi.jit_state_bias]);
+    } else {
+        mov(ABI_JIT_PTR, ABI_PARAM1);
+    }
     mov(rbx, ABI_PARAM2); // save temporarily in non-volatile register
 
     if (cb.enable_cycle_counting) {
@@ -378,7 +408,11 @@ void BlockOfCode::GenRunCode(std::function<void(BlockOfCode&)> rcp) {
 
     ABI_PushCalleeSaveRegistersAndAdjustStack(*this, sizeof(StackLayout));
 
-    mov(ABI_JIT_PTR, ABI_PARAM1);
+    if (jsi.jit_state_bias != 0) {
+        lea(ABI_JIT_PTR, ptr[ABI_PARAM1 + jsi.jit_state_bias]);
+    } else {
+        mov(ABI_JIT_PTR, ABI_PARAM1);
+    }
 
     if (cb.enable_cycle_counting) {
         mov(qword[rsp + ABI_SHADOW_SPACE + offsetof(StackLayout, cycles_to_run)], 1);
@@ -570,6 +604,15 @@ void* BlockOfCode::AllocateFromCodeSpace(size_t alloc_size) {
     size_ += alloc_size;
     memset(ret, 0, alloc_size);
     return ret;
+}
+
+void BlockOfCode::ProtectDataOnly([[maybe_unused]] void* base, [[maybe_unused]] size_t protect_size) {
+#if defined(_WIN32) && !defined(DYNARMIC_ENABLE_NO_EXECUTE_SUPPORT)
+    if (base && protect_size > 0) {
+        DWORD old_protect = 0;
+        VirtualProtect(base, protect_size, PAGE_READWRITE, &old_protect);
+    }
+#endif
 }
 
 void BlockOfCode::SetCodePtr(CodePtr code_ptr) {

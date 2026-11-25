@@ -100,10 +100,19 @@ template<>
     }
 
     // check for marked bit, use as unmapped if marked
-	if (ctx.conf.page_table_marked_bit) {
-        code.bt(page, *ctx.conf.page_table_marked_bit);
-        code.jc(abort, code.T_NEAR);
-	}
+    if (ctx.conf.page_table_marked_bit) {
+        const u8 bit = static_cast<u8>(*ctx.conf.page_table_marked_bit);
+        if (bit < 8) {
+            code.test(page.cvt8(), u32(1u << bit));
+            code.jnz(abort, code.T_NEAR);
+        } else if (bit < 32) {
+            code.test(page.cvt32(), u32(1u << bit));
+            code.jnz(abort, code.T_NEAR);
+        } else {
+            code.bt(page, bit);
+            code.jc(abort, code.T_NEAR);
+        }
+    }
     // mask away attributes
     if (ctx.conf.page_table_pointer_mask == 0) {
         code.test(page, page);
@@ -134,7 +143,7 @@ template<>
     const size_t unused_top_bits = 64 - ctx.conf.page_table_address_space_bits;
 
     const Xbyak::Reg64 page = ctx.reg_alloc.ScratchGpr(code);
-    const Xbyak::Reg64 tmp = ctx.conf.absolute_offset_page_table && ctx.conf.page_table_pointer_mask == 0 ? page : ctx.reg_alloc.ScratchGpr(code);
+    const Xbyak::Reg64 tmp = ctx.conf.absolute_offset_page_table ? page : ctx.reg_alloc.ScratchGpr(code);
 
     EmitDetectMisalignedVAddr(code, ctx, bitsize, abort, vaddr, tmp);
 
@@ -176,8 +185,17 @@ template<>
 
     // check for marked bit, use as unmapped if marked
     if (ctx.conf.page_table_marked_bit) {
-        code.bt(page, *ctx.conf.page_table_marked_bit);
-        code.jc(abort, code.T_NEAR);
+        const u8 bit = static_cast<u8>(*ctx.conf.page_table_marked_bit);
+        if (bit < 8) {
+            code.test(page.cvt8(), u32(1u << bit));
+            code.jnz(abort, code.T_NEAR);
+        } else if (bit < 32) {
+            code.test(page.cvt32(), u32(1u << bit));
+            code.jnz(abort, code.T_NEAR);
+        } else {
+            code.bt(page, bit);
+            code.jc(abort, code.T_NEAR);
+        }
     }
     // mask away attributes
     if (ctx.conf.page_table_pointer_mask == 0) {
@@ -185,8 +203,7 @@ template<>
     } else if (std::in_range<s32>(ctx.conf.page_table_pointer_mask)) {
         code.and_(page, ctx.conf.page_table_pointer_mask);
     } else {
-        code.mov(tmp, ctx.conf.page_table_pointer_mask);
-        code.and_(page, tmp);
+        code.and_(page, qword[code.ABI_JIT_PTR + A64JitState::JitOff(offsetof(A64JitState, page_table_pointer_mask))]);
     }
     // check for sign bit, apply sign extension as needed
     if (ctx.conf.page_table_sign_extension) {
@@ -294,6 +311,46 @@ const void* EmitReadMemoryMov(BlockOfCode& code, int value_idx, const Xbyak::Reg
         break;
     default:
         UNREACHABLE();
+    }
+    return fastmem_location;
+}
+
+template<std::size_t bitsize>
+const void* EmitReadMemoryMovXmm(BlockOfCode& code, int value_idx, const Xbyak::RegExp& addr) {
+    static_assert(bitsize == 32 || bitsize == 64);
+    const void* fastmem_location = code.getCurr();
+    if constexpr (bitsize == 32) {
+        if (code.HasHostFeature(HostFeature::AVX)) {
+            code.vmovd(Xbyak::Xmm(value_idx), dword[addr]);
+        } else {
+            code.movd(Xbyak::Xmm(value_idx), dword[addr]);
+        }
+    } else {
+        if (code.HasHostFeature(HostFeature::AVX)) {
+            code.vmovq(Xbyak::Xmm(value_idx), qword[addr]);
+        } else {
+            code.movq(Xbyak::Xmm(value_idx), qword[addr]);
+        }
+    }
+    return fastmem_location;
+}
+
+template<std::size_t bitsize>
+const void* EmitWriteMemoryMovXmm(BlockOfCode& code, const Xbyak::RegExp& addr, int value_idx) {
+    static_assert(bitsize == 32 || bitsize == 64);
+    const void* fastmem_location = code.getCurr();
+    if constexpr (bitsize == 32) {
+        if (code.HasHostFeature(HostFeature::AVX)) {
+            code.vmovd(dword[addr], Xbyak::Xmm(value_idx));
+        } else {
+            code.movd(dword[addr], Xbyak::Xmm(value_idx));
+        }
+    } else {
+        if (code.HasHostFeature(HostFeature::AVX)) {
+            code.vmovq(qword[addr], Xbyak::Xmm(value_idx));
+        } else {
+            code.movq(qword[addr], Xbyak::Xmm(value_idx));
+        }
     }
     return fastmem_location;
 }

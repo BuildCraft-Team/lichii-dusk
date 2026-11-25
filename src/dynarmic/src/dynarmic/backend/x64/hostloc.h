@@ -136,13 +136,13 @@ const std::bitset<32> any_gpr = BuildRegSet({
     //HostLoc::R15,
 });
 
-// XMM0 is reserved for use by instructions that implicitly use it as an argument
-// XMM1 is used by 128 mem accessors
-// XMM2 is also used by that (and other stuff)
-// Basically dont use either XMM0, XMM1 or XMM2 ever; they're left for the regsel
+// XMM0 is reserved for use by instructions that implicitly use it as an argument.
+// XMM1 and XMM2 are caller-saved scratch registers also used by 128-bit memory accessor thunks
+// (whose HostCall/ABI_PushCallerSave wrappers spill/save them cleanly), so RegAlloc can allocate
+// all 15 registers XMM1..XMM15.
 const std::bitset<32> any_xmm = BuildRegSet({
-    //HostLoc::XMM1,
-    //HostLoc::XMM2,
+    HostLoc::XMM1,
+    HostLoc::XMM2,
     HostLoc::XMM3,
     HostLoc::XMM4,
     HostLoc::XMM5,

@@ -247,9 +247,34 @@ void EmitPostProcessNaNs(BlockOfCode& code, Xbyak::Xmm result, Xbyak::Xmm op1, X
     code.jmp(end, code.T_NEAR);
 }
 
-template<size_t fsize, typename Function>
-void FPTwoOp(BlockOfCode& code, EmitContext& ctx, IR::Inst* inst, Function fn) {
+template<size_t fsize, typename Function, typename AvxFunction = std::nullptr_t>
+void FPTwoOp(BlockOfCode& code, EmitContext& ctx, IR::Inst* inst, Function fn, AvxFunction avx_fn = nullptr) {
     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
+    const auto propagate_upper_zero = [&] {
+        if (args[0].IsImmediate()) {
+            return;
+        }
+        if constexpr (fsize == 32) {
+            if (code.IsUpper96Zero(args[0].GetInst())) code.MarkUpper96Zero(inst);
+        } else {
+            if (code.IsUpper64Zero(args[0].GetInst())) code.MarkUpper64Zero(inst);
+        }
+    };
+
+    if constexpr (!std::is_same_v<AvxFunction, std::nullptr_t>) {
+        if (code.HasHostFeature(HostFeature::AVX) && !ctx.reg_alloc.IsLastUse(args[0]) &&
+            (ctx.FPCR().DN() || ctx.HasOptimization(OptimizationFlag::Unsafe_InaccurateNaN))) {
+            const Xbyak::Xmm src = ctx.reg_alloc.UseXmm(code, args[0]);
+            const Xbyak::Xmm result = ctx.reg_alloc.ScratchXmm(code);
+            avx_fn(result, src);
+            if (!ctx.HasOptimization(OptimizationFlag::Unsafe_InaccurateNaN)) {
+                ForceToDefaultNaN<fsize>(code, result);
+            }
+            ctx.reg_alloc.DefineValue(code, inst, result);
+            propagate_upper_zero();
+            return;
+        }
+    }
 
     SharedLabel end = ctx.GenSharedLabel();
 
@@ -273,22 +298,44 @@ void FPTwoOp(BlockOfCode& code, EmitContext& ctx, IR::Inst* inst, Function fn) {
     code.L(*end);
 
     ctx.reg_alloc.DefineValue(code, inst, result);
+    if (ctx.FPCR().DN() || ctx.HasOptimization(OptimizationFlag::Unsafe_InaccurateNaN)) {
+        propagate_upper_zero();
+    }
 }
 
-template<size_t fsize, typename Function>
-void FPThreeOp(BlockOfCode& code, EmitContext& ctx, IR::Inst* inst, Function fn) {
+template<size_t fsize, typename Function, typename AvxFunction = std::nullptr_t>
+void FPThreeOp(BlockOfCode& code, EmitContext& ctx, IR::Inst* inst, Function fn, AvxFunction avx_fn = nullptr) {
     using FPT = mcl::unsigned_integer_of_size<fsize>;
 
     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
 
     if (ctx.FPCR().DN() || ctx.HasOptimization(OptimizationFlag::Unsafe_InaccurateNaN)) {
-        const Xbyak::Xmm result = ctx.reg_alloc.UseScratchXmm(code, args[0]);
-        const Xbyak::Xmm operand = ctx.reg_alloc.UseScratchXmm(code, args[1]);
-
-        if constexpr (std::is_member_function_pointer_v<Function>) {
-            (code.*fn)(result, operand);
-        } else {
-            fn(result, operand);
+        PreserveLiveFlags preserve_flags{code, code.HasHostFeature(HostFeature::AVX) && !args[0].IsImmediate() && !args[1].IsImmediate()};
+        Xbyak::Xmm result{0};
+        bool emitted = false;
+        if constexpr (!std::is_same_v<AvxFunction, std::nullptr_t>) {
+            if (code.HasHostFeature(HostFeature::AVX) && !ctx.reg_alloc.IsLastUse(args[0])) {
+                if (ctx.reg_alloc.IsLastUse(args[1])) {
+                    result = ctx.reg_alloc.UseScratchXmm(code, args[1]);
+                    const Xbyak::Xmm op1 = ctx.reg_alloc.UseXmm(code, args[0]);
+                    (code.*avx_fn)(result, op1, result);
+                } else {
+                    const Xbyak::Xmm op1 = ctx.reg_alloc.UseXmm(code, args[0]);
+                    const Xbyak::Xmm op2 = ctx.reg_alloc.UseXmm(code, args[1]);
+                    result = ctx.reg_alloc.ScratchXmm(code);
+                    (code.*avx_fn)(result, op1, op2);
+                }
+                emitted = true;
+            }
+        }
+        if (!emitted) {
+            result = ctx.reg_alloc.UseScratchXmm(code, args[0]);
+            const Xbyak::Xmm operand = ctx.reg_alloc.UseXmm(code, args[1]);
+            if constexpr (std::is_member_function_pointer_v<Function>) {
+                (code.*fn)(result, operand);
+            } else {
+                fn(result, operand);
+            }
         }
 
         if (!ctx.HasOptimization(OptimizationFlag::Unsafe_InaccurateNaN)) {
@@ -296,6 +343,13 @@ void FPThreeOp(BlockOfCode& code, EmitContext& ctx, IR::Inst* inst, Function fn)
         }
 
         ctx.reg_alloc.DefineValue(code, inst, result);
+        if (!args[0].IsImmediate()) {
+            if constexpr (fsize == 32) {
+                if (code.IsUpper96Zero(args[0].GetInst())) code.MarkUpper96Zero(inst);
+            } else {
+                if (code.IsUpper64Zero(args[0].GetInst())) code.MarkUpper64Zero(inst);
+            }
+        }
         return;
     }
 
@@ -340,12 +394,24 @@ void FPAbs(BlockOfCode& code, EmitContext& ctx, IR::Inst* inst) {
     constexpr FPT non_sign_mask = FP::FPInfo<FPT>::sign_mask - FPT(1u);
 
     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
-    const Xbyak::Xmm result = ctx.reg_alloc.UseScratchXmm(code, args[0]);
+    PreserveLiveFlags preserve_flags{code, !args[0].IsImmediate()};
     const Xbyak::Address mask = code.Const(xword, non_sign_mask);
 
-    code.andps(result, mask);
+    if (code.HasHostFeature(HostFeature::AVX) && !ctx.reg_alloc.IsLastUse(args[0])) {
+        const Xbyak::Xmm src = ctx.reg_alloc.UseXmm(code, args[0]);
+        const Xbyak::Xmm result = ctx.reg_alloc.ScratchXmm(code);
+        code.vandps(result, src, mask);
+        ctx.reg_alloc.DefineValue(code, inst, result);
+        if constexpr (fsize == 32) code.MarkUpper96Zero(inst);
+        else if constexpr (fsize == 64) code.MarkUpper64Zero(inst);
+        return;
+    }
 
+    const Xbyak::Xmm result = ctx.reg_alloc.UseScratchXmm(code, args[0]);
+    code.andps(result, mask);
     ctx.reg_alloc.DefineValue(code, inst, result);
+    if constexpr (fsize == 32) code.MarkUpper96Zero(inst);
+    else if constexpr (fsize == 64) code.MarkUpper64Zero(inst);
 }
 
 void EmitX64::EmitFPAbs16(EmitContext& ctx, IR::Inst* inst) {
@@ -362,16 +428,42 @@ void EmitX64::EmitFPAbs64(EmitContext& ctx, IR::Inst* inst) {
 
 template<size_t fsize>
 void FPNeg(BlockOfCode& code, EmitContext& ctx, IR::Inst* inst) {
+    auto args = ctx.reg_alloc.GetArgumentInfo(inst);
+    PreserveLiveFlags preserve_flags{code, !args[0].IsImmediate()};
+    const auto propagate_upper_zero = [&] {
+        if (args[0].IsImmediate()) return;
+        if constexpr (fsize == 32) {
+            if (code.IsUpper96Zero(args[0].GetInst())) code.MarkUpper96Zero(inst);
+        } else if constexpr (fsize == 64) {
+            if (code.IsUpper64Zero(args[0].GetInst())) code.MarkUpper64Zero(inst);
+        }
+    };
+    if constexpr (fsize != 16) {
+        if (code.IsFoldedFmaNeg(inst)) {
+            ctx.reg_alloc.DefineValue(code, inst, args[0]);
+            propagate_upper_zero();
+            return;
+        }
+    }
+
     using FPT = mcl::unsigned_integer_of_size<fsize>;
     constexpr FPT sign_mask = FP::FPInfo<FPT>::sign_mask;
 
-    auto args = ctx.reg_alloc.GetArgumentInfo(inst);
-    const Xbyak::Xmm result = ctx.reg_alloc.UseScratchXmm(code, args[0]);
     const Xbyak::Address mask = code.Const(xword, u64(sign_mask));
 
-    code.xorps(result, mask);
+    if (code.HasHostFeature(HostFeature::AVX) && !ctx.reg_alloc.IsLastUse(args[0])) {
+        const Xbyak::Xmm src = ctx.reg_alloc.UseXmm(code, args[0]);
+        const Xbyak::Xmm result = ctx.reg_alloc.ScratchXmm(code);
+        code.vxorps(result, src, mask);
+        ctx.reg_alloc.DefineValue(code, inst, result);
+        propagate_upper_zero();
+        return;
+    }
 
+    const Xbyak::Xmm result = ctx.reg_alloc.UseScratchXmm(code, args[0]);
+    code.xorps(result, mask);
     ctx.reg_alloc.DefineValue(code, inst, result);
+    propagate_upper_zero();
 }
 
 void EmitX64::EmitFPNeg16(EmitContext& ctx, IR::Inst* inst) {
@@ -387,24 +479,53 @@ void EmitX64::EmitFPNeg64(EmitContext& ctx, IR::Inst* inst) {
 }
 
 void EmitX64::EmitFPAdd32(EmitContext& ctx, IR::Inst* inst) {
-    FPThreeOp<32>(code, ctx, inst, &Xbyak::CodeGenerator::addss);
+    FPThreeOp<32>(code, ctx, inst, &Xbyak::CodeGenerator::addss, &Xbyak::CodeGenerator::vaddss);
 }
 
 void EmitX64::EmitFPAdd64(EmitContext& ctx, IR::Inst* inst) {
-    FPThreeOp<64>(code, ctx, inst, &Xbyak::CodeGenerator::addsd);
+    FPThreeOp<64>(code, ctx, inst, &Xbyak::CodeGenerator::addsd, &Xbyak::CodeGenerator::vaddsd);
 }
 
 void EmitX64::EmitFPDiv32(EmitContext& ctx, IR::Inst* inst) {
-    FPThreeOp<32>(code, ctx, inst, &Xbyak::CodeGenerator::divss);
+    FPThreeOp<32>(code, ctx, inst, &Xbyak::CodeGenerator::divss, &Xbyak::CodeGenerator::vdivss);
 }
 
 void EmitX64::EmitFPDiv64(EmitContext& ctx, IR::Inst* inst) {
-    FPThreeOp<64>(code, ctx, inst, &Xbyak::CodeGenerator::divsd);
+    FPThreeOp<64>(code, ctx, inst, &Xbyak::CodeGenerator::divsd, &Xbyak::CodeGenerator::vdivsd);
 }
 
 template<size_t fsize>
 static void EmitFPMinMax(BlockOfCode& code, EmitContext& ctx, IR::Inst* inst, bool is_max) {
     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
+
+    if (ctx.HasOptimization(OptimizationFlag::Unsafe_InaccurateNaN) && code.HasHostFeature(HostFeature::AVX)) {
+        const Xbyak::Xmm op1 = ctx.FPCR().FZ() ? ctx.reg_alloc.UseScratchXmm(code, args[0])
+                                               : ctx.reg_alloc.UseXmm(code, args[0]);
+        const Xbyak::Xmm op2 = ctx.FPCR().FZ() ? ctx.reg_alloc.UseScratchXmm(code, args[1])
+                                               : ctx.reg_alloc.UseXmm(code, args[1]);
+        const Xbyak::Xmm result = ctx.reg_alloc.ScratchXmm(code);
+        DenormalsAreZero<fsize>(code, ctx, {op1, op2});
+        FCODE(vcmpunords)(xmm0, op1, op1);
+        if (is_max) {
+            FCODE(vmaxs)(result, op1, op2);
+        } else {
+            FCODE(vmins)(result, op1, op2);
+        }
+        FCODE(vblendvp)(result, result, op1, xmm0);
+        ctx.reg_alloc.DefineValue(code, inst, result);
+        if (!args[0].IsImmediate() && !args[1].IsImmediate()) {
+            if constexpr (fsize == 32) {
+                if (code.IsUpper96Zero(args[0].GetInst()) && code.IsUpper96Zero(args[1].GetInst())) {
+                    code.MarkUpper96Zero(inst);
+                }
+            } else {
+                if (code.IsUpper64Zero(args[0].GetInst()) && code.IsUpper64Zero(args[1].GetInst())) {
+                    code.MarkUpper64Zero(inst);
+                }
+            }
+        }
+        return;
+    }
 
     const Xbyak::Xmm result = ctx.reg_alloc.UseScratchXmm(code, args[0]);
     const Xbyak::Xmm operand = ctx.reg_alloc.UseScratchXmm(code, args[1]);
@@ -434,12 +555,12 @@ static void EmitFPMinMax(BlockOfCode& code, EmitContext& ctx, IR::Inst* inst, bo
         } else {
             code.orps(result, operand);
         }
-        code.jmp(*end);
+        code.jmp(*end, code.T_NEAR);
 
         code.L(nan);
         if (ctx.FPCR().DN()) {
             code.movaps(result, code.Const(xword, fsize == 32 ? f32_nan : f64_nan));
-            code.jmp(*end);
+            code.jmp(*end, code.T_NEAR);
         } else {
             code.movaps(tmp, result);
             FCODE(adds)(result, operand);
@@ -456,6 +577,35 @@ static inline void EmitFPMinMaxNumeric(BlockOfCode& code, EmitContext& ctx, IR::
     constexpr FPT default_nan = FP::FPInfo<FPT>::DefaultNaN();
 
     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
+
+    if (ctx.HasOptimization(OptimizationFlag::Unsafe_InaccurateNaN) && code.HasHostFeature(HostFeature::AVX)) {
+        const Xbyak::Xmm op1 = ctx.FPCR().FZ() ? ctx.reg_alloc.UseScratchXmm(code, args[0])
+                                               : ctx.reg_alloc.UseXmm(code, args[0]);
+        const Xbyak::Xmm op2 = ctx.FPCR().FZ() ? ctx.reg_alloc.UseScratchXmm(code, args[1])
+                                               : ctx.reg_alloc.UseXmm(code, args[1]);
+        const Xbyak::Xmm result = ctx.reg_alloc.ScratchXmm(code);
+        DenormalsAreZero<fsize>(code, ctx, {op1, op2});
+        FCODE(vcmpunords)(xmm0, op2, op2);
+        if (is_max) {
+            FCODE(vmaxs)(result, op1, op2);
+        } else {
+            FCODE(vmins)(result, op1, op2);
+        }
+        FCODE(vblendvp)(result, result, op1, xmm0);
+        ctx.reg_alloc.DefineValue(code, inst, result);
+        if (!args[0].IsImmediate() && !args[1].IsImmediate()) {
+            if constexpr (fsize == 32) {
+                if (code.IsUpper96Zero(args[0].GetInst()) && code.IsUpper96Zero(args[1].GetInst())) {
+                    code.MarkUpper96Zero(inst);
+                }
+            } else {
+                if (code.IsUpper64Zero(args[0].GetInst()) && code.IsUpper64Zero(args[1].GetInst())) {
+                    code.MarkUpper64Zero(inst);
+                }
+            }
+        }
+        return;
+    }
 
     const Xbyak::Xmm op1 = ctx.reg_alloc.UseScratchXmm(code, args[0]);
     const Xbyak::Xmm op2 = ctx.reg_alloc.UseScratchXmm(code, args[1]);  // Result stored here!
@@ -507,7 +657,7 @@ static inline void EmitFPMinMaxNumeric(BlockOfCode& code, EmitContext& ctx, IR::
             } else {
                 code.orps(op2, op1);
             }
-            code.jmp(*end);
+            code.jmp(*end, code.T_NEAR);
 
             // NaN requirements:
             // op1     op2      result
@@ -528,12 +678,12 @@ static inline void EmitFPMinMaxNumeric(BlockOfCode& code, EmitContext& ctx, IR::
             if (ctx.FPCR().DN()) {
                 code.L(snan);
                 code.movaps(op2, code.Const(xword, default_nan));
-                code.jmp(*end);
+                code.jmp(*end, code.T_NEAR);
             } else {
                 code.movaps(op2, op1);
                 code.L(snan);
                 code.orps(op2, code.Const(xword, FP::FPInfo<FPT>::mantissa_msb));
-                code.jmp(*end);
+                code.jmp(*end, code.T_NEAR);
             }
 
             code.L(maybe_both_nan);
@@ -546,7 +696,7 @@ static inline void EmitFPMinMaxNumeric(BlockOfCode& code, EmitContext& ctx, IR::
                 code.bt(tmp.cvt64(), mantissa_msb_bit);
                 code.jnc(snan);
                 code.movaps(op2, op1);
-                code.jmp(*end);
+                code.jmp(*end, code.T_NEAR);
             }
 
             // op2 is NaN
@@ -555,7 +705,7 @@ static inline void EmitFPMinMaxNumeric(BlockOfCode& code, EmitContext& ctx, IR::
             code.bt(tmp, mantissa_msb_bit);
             code.jnc(snan);
             code.movaps(op2, op1);
-            code.jmp(*end);
+            code.jmp(*end, code.T_NEAR);
         });
     }
 
@@ -595,11 +745,11 @@ void EmitX64::EmitFPMinNumeric64(EmitContext& ctx, IR::Inst* inst) {
 }
 
 void EmitX64::EmitFPMul32(EmitContext& ctx, IR::Inst* inst) {
-    FPThreeOp<32>(code, ctx, inst, &Xbyak::CodeGenerator::mulss);
+    FPThreeOp<32>(code, ctx, inst, &Xbyak::CodeGenerator::mulss, &Xbyak::CodeGenerator::vmulss);
 }
 
 void EmitX64::EmitFPMul64(EmitContext& ctx, IR::Inst* inst) {
-    FPThreeOp<64>(code, ctx, inst, &Xbyak::CodeGenerator::mulsd);
+    FPThreeOp<64>(code, ctx, inst, &Xbyak::CodeGenerator::mulsd, &Xbyak::CodeGenerator::vmulsd);
 }
 
 template<size_t fsize>
@@ -610,24 +760,72 @@ static void EmitFPMulAdd(BlockOfCode& code, EmitContext& ctx, IR::Inst* inst, bo
     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
 
     if constexpr (fsize != 16) {
-        const bool needs_rounding_correction = ctx.FPCR().FZ();
-        const bool needs_nan_correction = !ctx.FPCR().DN();
+        const bool needs_rounding_correction = ctx.FPCR().FZ() && !ctx.HasOptimization(OptimizationFlag::Unsafe_ReducedErrorFP);
+        const bool needs_nan_correction = !(ctx.FPCR().DN() || ctx.HasOptimization(OptimizationFlag::Unsafe_InaccurateNaN));
 
         if (code.HasHostFeature(HostFeature::FMA) && !needs_rounding_correction && !needs_nan_correction) {
-            const Xbyak::Xmm result = ctx.reg_alloc.UseScratchXmm(code, args[0]);
-            const Xbyak::Xmm operand2 = ctx.reg_alloc.UseXmm(code, args[1]);
-            const Xbyak::Xmm operand3 = ctx.reg_alloc.UseXmm(code, args[2]);
-
-            if (negate_product) {
-                FCODE(vfnmadd231s)(result, operand2, operand3);
-            } else {
-                FCODE(vfmadd231s)(result, operand2, operand3);
+            PreserveLiveFlags preserve_flags{
+                code,
+                code.HasHostFeature(HostFeature::AVX) &&
+                    !args[0].IsImmediate() && !args[1].IsImmediate() && !args[2].IsImmediate()};
+            const bool neg_acc = !args[0].IsImmediate() && code.IsFoldedFmaNeg(args[0].GetInst());
+            bool neg_prod = negate_product;
+            if (!args[1].IsImmediate() && code.IsFoldedFmaNeg(args[1].GetInst())) {
+                neg_prod = !neg_prod;
             }
-            if (ctx.FPCR().DN()) {
+            if (!args[2].IsImmediate() && code.IsFoldedFmaNeg(args[2].GetInst())) {
+                neg_prod = !neg_prod;
+            }
+
+            Xbyak::Xmm result{0};
+            size_t upper_src_idx = 0;
+            if (ctx.reg_alloc.IsLastUse(args[0])) {
+                result = ctx.reg_alloc.UseScratchXmm(code, args[0]);
+                const Xbyak::Xmm op1 = ctx.reg_alloc.UseXmm(code, args[1]);
+                const Xbyak::Xmm op2 = ctx.reg_alloc.UseXmm(code, args[2]);
+                if (!neg_acc && !neg_prod)      FCODE(vfmadd231s)(result, op1, op2);
+                else if (!neg_acc && neg_prod)  FCODE(vfnmadd231s)(result, op1, op2);
+                else if (neg_acc && !neg_prod)  FCODE(vfmsub231s)(result, op1, op2);
+                else                            FCODE(vfnmsub231s)(result, op1, op2);
+            } else if (ctx.reg_alloc.IsLastUse(args[1])) {
+                upper_src_idx = 1;
+                result = ctx.reg_alloc.UseScratchXmm(code, args[1]);
+                const Xbyak::Xmm acc = ctx.reg_alloc.UseXmm(code, args[0]);
+                const Xbyak::Xmm op2 = ctx.reg_alloc.UseXmm(code, args[2]);
+                if (!neg_acc && !neg_prod)      FCODE(vfmadd132s)(result, acc, op2);
+                else if (!neg_acc && neg_prod)  FCODE(vfnmadd132s)(result, acc, op2);
+                else if (neg_acc && !neg_prod)  FCODE(vfmsub132s)(result, acc, op2);
+                else                            FCODE(vfnmsub132s)(result, acc, op2);
+            } else if (ctx.reg_alloc.IsLastUse(args[2])) {
+                upper_src_idx = 2;
+                result = ctx.reg_alloc.UseScratchXmm(code, args[2]);
+                const Xbyak::Xmm acc = ctx.reg_alloc.UseXmm(code, args[0]);
+                const Xbyak::Xmm op1 = ctx.reg_alloc.UseXmm(code, args[1]);
+                if (!neg_acc && !neg_prod)      FCODE(vfmadd213s)(result, op1, acc);
+                else if (!neg_acc && neg_prod)  FCODE(vfnmadd213s)(result, op1, acc);
+                else if (neg_acc && !neg_prod)  FCODE(vfmsub213s)(result, op1, acc);
+                else                            FCODE(vfnmsub213s)(result, op1, acc);
+            } else {
+                result = ctx.reg_alloc.UseScratchXmm(code, args[0]);
+                const Xbyak::Xmm op1 = ctx.reg_alloc.UseXmm(code, args[1]);
+                const Xbyak::Xmm op2 = ctx.reg_alloc.UseXmm(code, args[2]);
+                if (!neg_acc && !neg_prod)      FCODE(vfmadd231s)(result, op1, op2);
+                else if (!neg_acc && neg_prod)  FCODE(vfnmadd231s)(result, op1, op2);
+                else if (neg_acc && !neg_prod)  FCODE(vfmsub231s)(result, op1, op2);
+                else                            FCODE(vfnmsub231s)(result, op1, op2);
+            }
+            if (ctx.FPCR().DN() && !ctx.HasOptimization(OptimizationFlag::Unsafe_InaccurateNaN)) {
                 ForceToDefaultNaN<fsize>(code, result);
             }
 
             ctx.reg_alloc.DefineValue(code, inst, result);
+            if (!args[upper_src_idx].IsImmediate()) {
+                if constexpr (fsize == 32) {
+                    if (code.IsUpper96Zero(args[upper_src_idx].GetInst())) code.MarkUpper96Zero(inst);
+                } else {
+                    if (code.IsUpper64Zero(args[upper_src_idx].GetInst())) code.MarkUpper64Zero(inst);
+                }
+            }
             return;
         }
 
@@ -698,7 +896,7 @@ static void EmitFPMulAdd(BlockOfCode& code, EmitContext& ctx, IR::Inst* inst, bo
                     code.movq(result, code.ABI_RETURN);
                     ABI_PopCallerSaveRegistersAndAdjustStackExcept(code, HostLocXmmIdx(result.getIdx()));
                     code.add(rsp, 8);
-                    code.jmp(*end);
+                    code.jmp(*end, code.T_NEAR);
                 }
 
                 if (needs_nan_correction) {
@@ -721,11 +919,11 @@ static void EmitFPMulAdd(BlockOfCode& code, EmitContext& ctx, IR::Inst* inst, bo
                     code.jz(op1_snan, code.T_NEAR);
                     FCODE(vmuls)(xmm0, operand2, operand3);  // check if {op2, op3} are {inf, zero}/{zero, inf}
                     FCODE(ucomis)(xmm0, xmm0);
-                    code.jnp(*end);
+                    code.jnp(*end, code.T_NEAR);
 
                     code.L(indeterminate);
                     code.vmovaps(result, code.Const(xword, FP::FPInfo<FPT>::DefaultNaN()));
-                    code.jmp(*end);
+                    code.jmp(*end, code.T_NEAR);
 
                     code.L(has_nan);
 
@@ -736,7 +934,7 @@ static void EmitFPMulAdd(BlockOfCode& code, EmitContext& ctx, IR::Inst* inst, bo
                     code.jnz(op1_done, code.T_NEAR);
                     code.L(op1_snan);
                     code.vorps(result, operand1, xmm0);
-                    code.jmp(*end);
+                    code.jmp(*end, code.T_NEAR);
                     code.L(op1_done);
 
                     FCODE(ucomis)(operand2, operand2);
@@ -747,7 +945,7 @@ static void EmitFPMulAdd(BlockOfCode& code, EmitContext& ctx, IR::Inst* inst, bo
                     if (negate_product) {
                         code.xorps(result, code.Const(xword, FP::FPInfo<FPT>::sign_mask));
                     }
-                    code.jmp(*end);
+                    code.jmp(*end, code.T_NEAR);
                     code.L(op2_done);
 
                     FCODE(ucomis)(operand3, operand3);
@@ -755,20 +953,20 @@ static void EmitFPMulAdd(BlockOfCode& code, EmitContext& ctx, IR::Inst* inst, bo
                     code.ptest(operand3, xmm0);
                     code.jnz(op3_done, code.T_NEAR);
                     code.vorps(result, operand3, xmm0);
-                    code.jmp(*end);
+                    code.jmp(*end, code.T_NEAR);
                     code.L(op3_done);
 
                     // at this point, all SNaNs have been handled
                     // if op1 was not a QNaN and op2 is, negate the result
                     if (negate_product) {
                         FCODE(ucomis)(operand1, operand1);
-                        code.jp(*end);
+                        code.jp(*end, code.T_NEAR);
                         FCODE(ucomis)(operand2, operand2);
-                        code.jnp(*end);
+                        code.jnp(*end, code.T_NEAR);
                         code.xorps(result, code.Const(xword, FP::FPInfo<FPT>::sign_mask));
                     }
 
-                    code.jmp(*end);
+                    code.jmp(*end, code.T_NEAR);
                 }
             });
 
@@ -902,6 +1100,14 @@ static void EmitFPRecipEstimate(BlockOfCode& code, EmitContext& ctx, IR::Inst* i
 
             if (code.HasHostFeature(HostFeature::AVX512_OrthoFloat)) {
                 FCODE(vrcp14s)(result, operand, operand);
+            } else if (code.HasHostFeature(HostFeature::AVX)) {
+                if constexpr (fsize == 32) {
+                    code.vrcpss(result, operand, operand);
+                } else {
+                    code.vcvtsd2ss(result, operand, operand);
+                    code.vrcpss(result, result, result);
+                    code.vcvtss2sd(result, result, result);
+                }
             } else {
                 if constexpr (fsize == 32) {
                     code.rcpss(result, operand);
@@ -977,6 +1183,8 @@ static void EmitFPRecipStepFused(BlockOfCode& code, EmitContext& ctx, IR::Inst* 
             FCODE(vfnmadd231s)(result, operand1, operand2);
 
             ctx.reg_alloc.DefineValue(code, inst, result);
+            if constexpr (fsize == 32) code.MarkUpper96Zero(inst);
+            else code.MarkUpper64Zero(inst);
             return;
         }
 
@@ -1064,9 +1272,17 @@ static void EmitFPRound(BlockOfCode& code, EmitContext& ctx, IR::Inst* inst, siz
     bool const exact = inst->GetArg(2).GetU1();
     auto const round_imm = ConvertRoundingModeToX64Immediate(rounding_mode);
     if (fsize != 16 && code.HasHostFeature(HostFeature::SSE41) && round_imm && !exact) {
-        fsize == 64
-            ? FPTwoOp<64>(code, ctx, inst, [&](Xbyak::Xmm result) { code.roundsd(result, result, *round_imm); })
-            : FPTwoOp<32>(code, ctx, inst, [&](Xbyak::Xmm result) { code.roundss(result, result, *round_imm); });
+        if (fsize == 64) {
+            FPTwoOp<64>(
+                code, ctx, inst,
+                [&](Xbyak::Xmm result) { code.roundsd(result, result, *round_imm); },
+                [&](Xbyak::Xmm dst, Xbyak::Xmm src) { code.vroundsd(dst, src, src, *round_imm); });
+        } else {
+            FPTwoOp<32>(
+                code, ctx, inst,
+                [&](Xbyak::Xmm result) { code.roundss(result, result, *round_imm); },
+                [&](Xbyak::Xmm dst, Xbyak::Xmm src) { code.vroundss(dst, src, src, *round_imm); });
+        }
     } else {
         auto args = ctx.reg_alloc.GetArgumentInfo(inst);
         // See EmitFPRoundThunk
@@ -1108,6 +1324,14 @@ static void EmitFPRSqrtEstimate(BlockOfCode& code, EmitContext& ctx, IR::Inst* i
 
             if (code.HasHostFeature(HostFeature::AVX512_OrthoFloat)) {
                 FCODE(vrsqrt14s)(result, operand, operand);
+            } else if (code.HasHostFeature(HostFeature::AVX)) {
+                if constexpr (fsize == 32) {
+                    code.vrsqrtss(result, operand, operand);
+                } else {
+                    code.vcvtsd2ss(result, operand, operand);
+                    code.vrsqrtss(result, result, result);
+                    code.vcvtss2sd(result, result, result);
+                }
             } else {
                 if constexpr (fsize == 32) {
                     code.rsqrtss(result, operand);
@@ -1172,7 +1396,11 @@ static void EmitFPRSqrtEstimate(BlockOfCode& code, EmitContext& ctx, IR::Inst* i
                     needs_fallback = true;
                 }
 
-                code.rsqrtss(result, operand);
+                if (code.HasHostFeature(HostFeature::AVX)) {
+                    code.vrsqrtss(result, operand, operand);
+                } else {
+                    code.rsqrtss(result, operand);
+                }
 
                 if (ctx.FPCR().DN()) {
                     code.ucomiss(result, result);
@@ -1292,6 +1520,8 @@ static void EmitFPRSqrtStepFused(BlockOfCode& code, EmitContext& ctx, IR::Inst* 
             FCODE(vmuls)(result, result, code.Const(xword, FP::FPValue<FPT, false, -1, 1>()));
 
             ctx.reg_alloc.DefineValue(code, inst, result);
+            if constexpr (fsize == 32) code.MarkUpper96Zero(inst);
+            else code.MarkUpper64Zero(inst);
             return;
         }
 
@@ -1375,78 +1605,134 @@ void EmitX64::EmitFPRSqrtStepFused64(EmitContext& ctx, IR::Inst* inst) {
 }
 
 void EmitX64::EmitFPSqrt32(EmitContext& ctx, IR::Inst* inst) {
-    FPTwoOp<32>(code, ctx, inst, &Xbyak::CodeGenerator::sqrtss);
+    FPTwoOp<32>(
+        code, ctx, inst, &Xbyak::CodeGenerator::sqrtss,
+        [&](Xbyak::Xmm dst, Xbyak::Xmm src) { code.vsqrtss(dst, src, src); });
 }
 
 void EmitX64::EmitFPSqrt64(EmitContext& ctx, IR::Inst* inst) {
-    FPTwoOp<64>(code, ctx, inst, &Xbyak::CodeGenerator::sqrtsd);
+    FPTwoOp<64>(
+        code, ctx, inst, &Xbyak::CodeGenerator::sqrtsd,
+        [&](Xbyak::Xmm dst, Xbyak::Xmm src) { code.vsqrtsd(dst, src, src); });
 }
 
 void EmitX64::EmitFPSub32(EmitContext& ctx, IR::Inst* inst) {
-    FPThreeOp<32>(code, ctx, inst, &Xbyak::CodeGenerator::subss);
+    FPThreeOp<32>(code, ctx, inst, &Xbyak::CodeGenerator::subss, &Xbyak::CodeGenerator::vsubss);
 }
 
 void EmitX64::EmitFPSub64(EmitContext& ctx, IR::Inst* inst) {
-    FPThreeOp<64>(code, ctx, inst, &Xbyak::CodeGenerator::subsd);
+    FPThreeOp<64>(code, ctx, inst, &Xbyak::CodeGenerator::subsd, &Xbyak::CodeGenerator::vsubsd);
 }
 
-static Xbyak::Reg64 SetFpscrNzcvFromFlags(BlockOfCode& code, EmitContext& ctx) {
-    ctx.reg_alloc.ScratchGpr(code, HostLoc::RCX);  // shifting requires use of cl
-    const Xbyak::Reg64 nzcv = ctx.reg_alloc.ScratchGpr(code);
-
-    //               x64 flags    ARM flags
+static void SetFpscrNzcvFromFlags(BlockOfCode& code, Xbyak::Reg64 nzcv, Xbyak::Reg64 tmp) {
+    //               x64 flags    ARM flags      ARM as x64 (NZ-----C-------V)
     //               ZF  PF  CF     NZCV
-    // Unordered      1   1   1     0011
-    // Greater than   0   0   0     0010
-    // Less than      0   0   1     1000
-    // Equal          1   0   0     0110
-    //
-    // Thus we can take use ZF:CF as an index into an array like so:
-    //  x64      ARM      ARM as x64
-    // ZF:CF     NZCV     NZ-----C-------V
-    //   0       0010     0000000100000000 = 0x0100
-    //   1       1000     1000000000000000 = 0x8000
-    //   2       0110     0100000100000000 = 0x4100
-    //   3       0011     0000000100000001 = 0x0101
-
-    code.mov(nzcv, 0x0101'4100'8000'0100);
-    code.sete(cl);
-    code.rcl(cl, 5);  // cl = ZF:CF:0000
-    code.shr(nzcv, cl);
-
-    return nzcv;
+    // Greater than   0   0   0     0010           0x0100
+    // Less than      0   0   1     1000           0x8000
+    // Equal          1   0   0     0110           0x4100
+    // Unordered      1   1   1     0011           0x0101
+    // Flag-preserving mov + cmovcc leaves ucomis{s,d} ZF/PF/CF live for downstream B.cond/FCSEL.
+    code.mov(nzcv.cvt32(), 0x0100);
+    code.mov(tmp.cvt32(), 0x8000);
+    code.cmovc(nzcv.cvt32(), tmp.cvt32());
+    code.mov(tmp.cvt32(), 0x4100);
+    code.cmovz(nzcv.cvt32(), tmp.cvt32());
+    code.mov(tmp.cvt32(), 0x0101);
+    code.cmovp(nzcv.cvt32(), tmp.cvt32());
 }
 
 void EmitX64::EmitFPCompare32(EmitContext& ctx, IR::Inst* inst) {
     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
+    const bool dead_nzcv = code.IsDeadNZCV(inst);
+    const bool arg1_is_zero = args[1].IsImmediate() && args[1].GetImmediateU64() == 0;
     const Xbyak::Xmm reg_a = ctx.reg_alloc.UseXmm(code, args[0]);
-    const Xbyak::Xmm reg_b = ctx.reg_alloc.UseXmm(code, args[1]);
+    Xbyak::Xmm reg_b{0};
+    if (arg1_is_zero) {
+        if (code.HasHostFeature(HostFeature::AVX)) {
+            code.vxorps(xmm0, xmm0, xmm0);
+        } else {
+            code.xorps(xmm0, xmm0);
+        }
+        reg_b = xmm0;
+    } else {
+        reg_b = ctx.reg_alloc.UseXmm(code, args[1]);
+    }
+    const Xbyak::Reg64 nzcv = dead_nzcv ? Xbyak::Reg64{0} : ctx.reg_alloc.ScratchGpr(code);
+    const Xbyak::Reg64 tmp = dead_nzcv ? Xbyak::Reg64{0} : ctx.reg_alloc.ScratchGpr(code);
     const bool exc_on_qnan = args[2].GetImmediateU1();
 
-    if (exc_on_qnan) {
+    if (code.HasHostFeature(HostFeature::AVX)) {
+        if (exc_on_qnan) {
+            code.vcomiss(reg_a, reg_b);
+        } else {
+            code.vucomiss(reg_a, reg_b);
+        }
+    } else if (exc_on_qnan) {
         code.comiss(reg_a, reg_b);
     } else {
         code.ucomiss(reg_a, reg_b);
     }
 
-    const Xbyak::Reg64 nzcv = SetFpscrNzcvFromFlags(code, ctx);
-    ctx.reg_alloc.DefineValue(code, inst, nzcv);
+    if (!dead_nzcv) {
+        SetFpscrNzcvFromFlags(code, nzcv, tmp);
+        ctx.reg_alloc.DefineValue(code, inst, nzcv);
+    }
+    code.nzcv_fp_flags_pos = code.getCurr();
+    code.nzcv_fp_flags_inst = inst;
+    code.nzcv_fp_cmp_arg0 = args[0].IsImmediate() ? nullptr : static_cast<const void*>(args[0].GetInst());
+    code.nzcv_fp_cmp_arg1 = args[1].IsImmediate() ? nullptr : static_cast<const void*>(args[1].GetInst());
+    code.nzcv_fp_cmp_arg1_is_zero = arg1_is_zero;
+    code.nzcv_fp_cmp_fsize = 32;
+    code.nzcv_fp_cmp_xmm_a = static_cast<s8>(reg_a.getIdx());
+    code.nzcv_fp_cmp_xmm_b = arg1_is_zero ? s8{-1} : static_cast<s8>(reg_b.getIdx());
+    code.nzcv_fp_clobbered_xmms = 0;
 }
 
 void EmitX64::EmitFPCompare64(EmitContext& ctx, IR::Inst* inst) {
     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
+    const bool dead_nzcv = code.IsDeadNZCV(inst);
+    const bool arg1_is_zero = args[1].IsImmediate() && args[1].GetImmediateU64() == 0;
     const Xbyak::Xmm reg_a = ctx.reg_alloc.UseXmm(code, args[0]);
-    const Xbyak::Xmm reg_b = ctx.reg_alloc.UseXmm(code, args[1]);
+    Xbyak::Xmm reg_b{0};
+    if (arg1_is_zero) {
+        if (code.HasHostFeature(HostFeature::AVX)) {
+            code.vxorps(xmm0, xmm0, xmm0);
+        } else {
+            code.xorps(xmm0, xmm0);
+        }
+        reg_b = xmm0;
+    } else {
+        reg_b = ctx.reg_alloc.UseXmm(code, args[1]);
+    }
+    const Xbyak::Reg64 nzcv = dead_nzcv ? Xbyak::Reg64{0} : ctx.reg_alloc.ScratchGpr(code);
+    const Xbyak::Reg64 tmp = dead_nzcv ? Xbyak::Reg64{0} : ctx.reg_alloc.ScratchGpr(code);
     const bool exc_on_qnan = args[2].GetImmediateU1();
 
-    if (exc_on_qnan) {
+    if (code.HasHostFeature(HostFeature::AVX)) {
+        if (exc_on_qnan) {
+            code.vcomisd(reg_a, reg_b);
+        } else {
+            code.vucomisd(reg_a, reg_b);
+        }
+    } else if (exc_on_qnan) {
         code.comisd(reg_a, reg_b);
     } else {
         code.ucomisd(reg_a, reg_b);
     }
 
-    const Xbyak::Reg64 nzcv = SetFpscrNzcvFromFlags(code, ctx);
-    ctx.reg_alloc.DefineValue(code, inst, nzcv);
+    if (!dead_nzcv) {
+        SetFpscrNzcvFromFlags(code, nzcv, tmp);
+        ctx.reg_alloc.DefineValue(code, inst, nzcv);
+    }
+    code.nzcv_fp_flags_pos = code.getCurr();
+    code.nzcv_fp_flags_inst = inst;
+    code.nzcv_fp_cmp_arg0 = args[0].IsImmediate() ? nullptr : static_cast<const void*>(args[0].GetInst());
+    code.nzcv_fp_cmp_arg1 = args[1].IsImmediate() ? nullptr : static_cast<const void*>(args[1].GetInst());
+    code.nzcv_fp_cmp_arg1_is_zero = arg1_is_zero;
+    code.nzcv_fp_cmp_fsize = 64;
+    code.nzcv_fp_cmp_xmm_a = static_cast<s8>(reg_a.getIdx());
+    code.nzcv_fp_cmp_xmm_b = arg1_is_zero ? s8{-1} : static_cast<s8>(reg_b.getIdx());
+    code.nzcv_fp_clobbered_xmms = 0;
 }
 
 void EmitX64::EmitFPHalfToDouble(EmitContext& ctx, IR::Inst* inst) {
@@ -1505,13 +1791,33 @@ void EmitX64::EmitFPSingleToDouble(EmitContext& ctx, IR::Inst* inst) {
 
     // We special-case the non-IEEE-defined ToOdd rounding mode.
     if (rounding_mode == ctx.FPCR().RMode() && rounding_mode != FP::RoundingMode::ToOdd) {
+        if (code.HasHostFeature(HostFeature::AVX) && !ctx.reg_alloc.IsLastUse(args[0])) {
+            const Xbyak::Xmm src = ctx.reg_alloc.UseXmm(code, args[0]);
+            const Xbyak::Xmm result = ctx.reg_alloc.ScratchXmm(code);
+            code.vcvtss2sd(result, src, src);
+            if (ctx.FPCR().DN()) {
+                ForceToDefaultNaN<64>(code, result);
+            }
+            ctx.reg_alloc.DefineValue(code, inst, result);
+            if (!args[0].IsImmediate() && code.IsUpper64Zero(args[0].GetInst())) {
+                code.MarkUpper64Zero(inst);
+            }
+            return;
+        }
         const Xbyak::Xmm result = ctx.reg_alloc.UseScratchXmm(code, args[0]);
 
-        code.cvtss2sd(result, result);
+        if (code.HasHostFeature(HostFeature::AVX)) {
+            code.vcvtss2sd(result, result, result);
+        } else {
+            code.cvtss2sd(result, result);
+        }
         if (ctx.FPCR().DN()) {
             ForceToDefaultNaN<64>(code, result);
         }
         ctx.reg_alloc.DefineValue(code, inst, result);
+        if (!args[0].IsImmediate() && code.IsUpper64Zero(args[0].GetInst())) {
+            code.MarkUpper64Zero(inst);
+        }
     } else {
         ctx.reg_alloc.HostCall(code, inst, args[0]);
         code.mov(code.ABI_PARAM2.cvt32(), ctx.FPCR().Value());
@@ -1565,8 +1871,32 @@ void EmitX64::EmitFPDoubleToSingle(EmitContext& ctx, IR::Inst* inst) {
 
     // We special-case the non-IEEE-defined ToOdd rounding mode.
     if (rounding_mode == ctx.FPCR().RMode() && rounding_mode != FP::RoundingMode::ToOdd) {
+        if (code.HasHostFeature(HostFeature::AVX)) {
+            // Use zeroed xmm0 as src1 so bits [127:32] are unconditionally zeroed instead of
+            // inheriting the non-zero upper 32 bits of the input double.
+            if (!ctx.reg_alloc.IsLastUse(args[0])) {
+                const Xbyak::Xmm src = ctx.reg_alloc.UseXmm(code, args[0]);
+                const Xbyak::Xmm result = ctx.reg_alloc.ScratchXmm(code);
+                code.vxorps(xmm0, xmm0, xmm0);
+                code.vcvtsd2ss(result, xmm0, src);
+                if (ctx.FPCR().DN()) {
+                    ForceToDefaultNaN<32>(code, result);
+                }
+                ctx.reg_alloc.DefineValue(code, inst, result);
+                code.MarkUpper96Zero(inst);
+                return;
+            }
+            const Xbyak::Xmm result = ctx.reg_alloc.UseScratchXmm(code, args[0]);
+            code.vxorps(xmm0, xmm0, xmm0);
+            code.vcvtsd2ss(result, xmm0, result);
+            if (ctx.FPCR().DN()) {
+                ForceToDefaultNaN<32>(code, result);
+            }
+            ctx.reg_alloc.DefineValue(code, inst, result);
+            code.MarkUpper96Zero(inst);
+            return;
+        }
         const Xbyak::Xmm result = ctx.reg_alloc.UseScratchXmm(code, args[0]);
-
         code.cvtsd2ss(result, result);
         if (ctx.FPCR().DN()) {
             ForceToDefaultNaN<32>(code, result);
@@ -1612,30 +1942,199 @@ static void EmitFPToFixed(BlockOfCode& code, EmitContext& ctx, IR::Inst* inst) {
         const bool truncating = rounding_mode == FP::RoundingMode::TowardsZero;
 
         if (round_imm && (truncating || code.HasHostFeature(HostFeature::SSE41))) {
-            const Xbyak::Xmm src = ctx.reg_alloc.UseScratchXmm(code, args[0]);
+            const bool use_avx = code.HasHostFeature(HostFeature::AVX);
+
+            // Branch-predicted fast path for FCVTZS Wd/Xd and FCVTZU Wd under AVX + far_code:
+            // emit a single native vcvtts{s,d}2si and trap to far_code only on out-of-range/NaN/Inf/INT_MIN.
+            if constexpr (isize == 32 || (isize == 64 && !unsigned_)) {
+            if (use_avx && code.HasFarCode()) {
+                const bool need_transform = fbits != 0 || !truncating;
+                Xbyak::Xmm cur{0};
+                if (!need_transform) {
+                    cur = ctx.reg_alloc.UseXmm(code, args[0]);
+                } else {
+                    const bool avx_ro_src = !ctx.reg_alloc.IsLastUse(args[0]);
+                    const Xbyak::Xmm in = avx_ro_src ? ctx.reg_alloc.UseXmm(code, args[0])
+                                                     : ctx.reg_alloc.UseScratchXmm(code, args[0]);
+                    const Xbyak::Xmm src = avx_ro_src ? ctx.reg_alloc.ScratchXmm(code) : in;
+                    cur = in;
+                    if constexpr (fsize == 64) {
+                        if (fbits != 0) {
+                            const u64 scale_factor = static_cast<u64>((fbits + 1023) << 52);
+                            code.vmulsd(src, cur, code.Const(xword, scale_factor));
+                            cur = src;
+                        }
+                        if (!truncating) {
+                            code.vroundsd(src, cur, cur, *round_imm);
+                            cur = src;
+                        }
+                    } else {
+                        if (fbits != 0) {
+                            const u32 scale_factor = static_cast<u32>((fbits + 127) << 23);
+                            code.vmulss(src, cur, code.Const(xword, scale_factor));
+                            cur = src;
+                        }
+                        if (!truncating) {
+                            code.vroundss(src, cur, cur, *round_imm);
+                            cur = src;
+                        }
+                    }
+                }
+
+                const Xbyak::Reg64 result = ctx.reg_alloc.ScratchGpr(code).cvt64();
+                SharedLabel far_special = ctx.GenSharedLabel();
+                SharedLabel done = ctx.GenSharedLabel();
+
+                if constexpr (isize == 32 && !unsigned_) {
+                    if constexpr (fsize == 32) {
+                        code.vcvttss2si(result.cvt32(), cur);
+                    } else {
+                        code.vcvttsd2si(result.cvt32(), cur);
+                    }
+                    code.cmp(result.cvt32(), u32{0x8000'0000u});
+                    code.je(*far_special, code.T_NEAR);
+                    code.L(*done);
+
+                    ctx.far_deferred_emits.emplace_back([=, &code] {
+                        code.L(*far_special);
+                        code.xor_(result.cvt32(), result.cvt32());
+                        code.vxorps(xmm0, xmm0, xmm0);
+                        if constexpr (fsize == 32) {
+                            code.vucomiss(cur, xmm0);
+                        } else {
+                            code.vucomisd(cur, xmm0);
+                        }
+                        code.jp(*done, code.T_NEAR);
+                        code.mov(result.cvt32(), u32{0x7FFF'FFFFu});
+                        code.ja(*done, code.T_NEAR);
+                        code.mov(result.cvt32(), u32{0x8000'0000u});
+                        code.jmp(*done, code.T_NEAR);
+                    });
+                } else if constexpr (isize == 32 && unsigned_) {
+                    if constexpr (fsize == 32) {
+                        code.vcvttss2si(result, cur);
+                    } else {
+                        code.vcvttsd2si(result, cur);
+                    }
+                    const Xbyak::Reg64 rtmp = ctx.reg_alloc.ScratchGpr(code);
+                    code.mov(rtmp, result);
+                    code.shr(rtmp, 32);
+                    ctx.reg_alloc.Release(rtmp);
+                    code.jnz(*far_special, code.T_NEAR);
+                    code.L(*done);
+
+                    ctx.far_deferred_emits.emplace_back([=, &code] {
+                        code.L(*far_special);
+                        code.xor_(result.cvt32(), result.cvt32());
+                        code.vxorps(xmm0, xmm0, xmm0);
+                        if constexpr (fsize == 32) {
+                            code.vucomiss(cur, xmm0);
+                        } else {
+                            code.vucomisd(cur, xmm0);
+                        }
+                        code.jbe(*done, code.T_NEAR);
+                        code.mov(result.cvt32(), u32{0xFFFF'FFFFu});
+                        code.jmp(*done, code.T_NEAR);
+                    });
+                } else {
+                    static_assert(isize == 64 && !unsigned_);
+                    if constexpr (fsize == 32) {
+                        code.vcvttss2si(result, cur);
+                    } else {
+                        code.vcvttsd2si(result, cur);
+                    }
+                    const Xbyak::Reg64 rtmp = ctx.reg_alloc.ScratchGpr(code);
+                    code.mov(rtmp, result);
+                    code.neg(rtmp);
+                    ctx.reg_alloc.Release(rtmp);
+                    code.jo(*far_special, code.T_NEAR);
+                    code.L(*done);
+
+                    ctx.far_deferred_emits.emplace_back([=, &code] {
+                        code.L(*far_special);
+                        code.xor_(result.cvt32(), result.cvt32());
+                        code.vxorps(xmm0, xmm0, xmm0);
+                        if constexpr (fsize == 32) {
+                            code.vucomiss(cur, xmm0);
+                        } else {
+                            code.vucomisd(cur, xmm0);
+                        }
+                        code.jp(*done, code.T_NEAR);
+                        code.mov(result, u64{0x7FFF'FFFF'FFFF'FFFFull});
+                        code.ja(*done, code.T_NEAR);
+                        code.mov(result, u64{0x8000'0000'0000'0000ull});
+                        code.jmp(*done, code.T_NEAR);
+                    });
+                }
+
+                ctx.reg_alloc.DefineValue(code, inst, result);
+                return;
+            }
+            }
+
+            const bool avx_ro_src = use_avx && !ctx.reg_alloc.IsLastUse(args[0]);
+            const Xbyak::Xmm in = avx_ro_src ? ctx.reg_alloc.UseXmm(code, args[0]) : ctx.reg_alloc.UseScratchXmm(code, args[0]);
+            const Xbyak::Xmm src = avx_ro_src ? ctx.reg_alloc.ScratchXmm(code) : in;
+            Xbyak::Xmm cur = in;
             const Xbyak::Reg64 result = ctx.reg_alloc.ScratchGpr(code).cvt64();
 
             if constexpr (fsize == 64) {
                 if (fbits != 0) {
                     const u64 scale_factor = static_cast<u64>((fbits + 1023) << 52);
-                    code.mulsd(src, code.Const(xword, scale_factor));
+                    if (use_avx) {
+                        code.vmulsd(src, cur, code.Const(xword, scale_factor));
+                    } else {
+                        code.mulsd(src, code.Const(xword, scale_factor));
+                    }
+                    cur = src;
                 }
 
                 if (!truncating) {
-                    code.roundsd(src, src, *round_imm);
+                    if (use_avx) {
+                        code.vroundsd(src, cur, cur, *round_imm);
+                    } else {
+                        code.roundsd(src, src, *round_imm);
+                    }
+                    cur = src;
                 }
             } else {
                 if (fbits != 0) {
                     const u32 scale_factor = static_cast<u32>((fbits + 127) << 23);
-                    code.mulss(src, code.Const(xword, scale_factor));
+                    if (use_avx) {
+                        code.vmulss(src, cur, code.Const(xword, scale_factor));
+                    } else {
+                        code.mulss(src, code.Const(xword, scale_factor));
+                    }
+                    cur = src;
                 }
 
                 if (!truncating) {
-                    code.roundss(src, src, *round_imm);
+                    if (use_avx) {
+                        code.vroundss(src, cur, cur, *round_imm);
+                    } else {
+                        code.roundss(src, src, *round_imm);
+                    }
+                    cur = src;
                 }
 
-                code.cvtss2sd(src, src);
+                if (use_avx) {
+                    code.vcvtss2sd(src, cur, cur);
+                } else {
+                    code.cvtss2sd(src, src);
+                }
+                cur = src;
             }
+
+            auto zero_if_nan_into_src = [&](Xbyak::Xmm scratch) {
+                if (cur != src) {
+                    // use_avx is guaranteed true whenever cur != src.
+                    code.vcmpordsd(scratch, cur, cur);
+                    code.vandpd(src, cur, scratch);
+                    cur = src;
+                } else {
+                    ZeroIfNaN<64>(code, src, scratch);
+                }
+            };
 
             if constexpr (isize == 64) {
                 const Xbyak::Xmm scratch = ctx.reg_alloc.ScratchXmm(code);
@@ -1643,7 +2142,7 @@ static void EmitFPToFixed(BlockOfCode& code, EmitContext& ctx, IR::Inst* inst) {
                 if (!unsigned_) {
                     SharedLabel saturate_max = ctx.GenSharedLabel(), end = ctx.GenSharedLabel();
 
-                    ZeroIfNaN<64>(code, src, scratch);
+                    zero_if_nan_into_src(scratch);
 
                     code.movsd(scratch, code.Const(xword, f64_max_s64_lim));
                     code.comisd(scratch, src);
@@ -1661,14 +2160,20 @@ static void EmitFPToFixed(BlockOfCode& code, EmitContext& ctx, IR::Inst* inst) {
 
                     const Xbyak::Reg64 result2 = ctx.reg_alloc.ScratchGpr(code).cvt64();
 
-                    code.pxor(xmm0, xmm0);
-
-                    code.movaps(scratch, src);
-                    code.subsd(scratch, code.Const(xword, f64_max_s64_lim));
-
-                    // these both result in zero if src/scratch are NaN
-                    code.maxsd(src, xmm0);
-                    code.maxsd(scratch, xmm0);
+                    if (use_avx) {
+                        code.vxorps(xmm0, xmm0, xmm0);
+                        code.vsubsd(scratch, cur, code.Const(xword, f64_max_s64_lim));
+                        // these both result in zero if cur/scratch are NaN
+                        code.vmaxsd(src, cur, xmm0);
+                        code.vmaxsd(scratch, scratch, xmm0);
+                    } else {
+                        code.pxor(xmm0, xmm0);
+                        code.movaps(scratch, src);
+                        code.subsd(scratch, code.Const(xword, f64_max_s64_lim));
+                        // these both result in zero if src/scratch are NaN
+                        code.maxsd(src, xmm0);
+                        code.maxsd(scratch, xmm0);
+                    }
 
                     code.cvttsd2si(result, src);
                     code.cvttsd2si(result2, scratch);
@@ -1685,22 +2190,37 @@ static void EmitFPToFixed(BlockOfCode& code, EmitContext& ctx, IR::Inst* inst) {
                 if (!unsigned_) {
                     const Xbyak::Xmm scratch = ctx.reg_alloc.ScratchXmm(code);
 
-                    ZeroIfNaN<64>(code, src, scratch);
-                    code.minsd(src, code.Const(xword, f64_max_s32));
+                    zero_if_nan_into_src(scratch);
+                    if (use_avx) {
+                        code.vminsd(src, src, code.Const(xword, f64_max_s32));
+                    } else {
+                        code.minsd(src, code.Const(xword, f64_max_s32));
+                    }
                     // maxsd not required as cvttsd2si results in 0x8000'0000 when out of range
                     code.cvttsd2si(result.cvt32(), src);  // 32 bit gpr
                 } else {
-                    code.pxor(xmm0, xmm0);
-                    code.maxsd(src, xmm0);  // results in a zero if src is NaN
-                    code.minsd(src, code.Const(xword, f64_max_u32));
+                    if (use_avx) {
+                        code.vxorps(xmm0, xmm0, xmm0);
+                        code.vmaxsd(src, cur, xmm0);  // results in a zero if cur is NaN
+                        code.vminsd(src, src, code.Const(xword, f64_max_u32));
+                    } else {
+                        code.pxor(xmm0, xmm0);
+                        code.maxsd(src, xmm0);  // results in a zero if src is NaN
+                        code.minsd(src, code.Const(xword, f64_max_u32));
+                    }
                     code.cvttsd2si(result, src);  // 64 bit gpr
                 }
             } else {
                 const Xbyak::Xmm scratch = ctx.reg_alloc.ScratchXmm(code);
 
-                ZeroIfNaN<64>(code, src, scratch);
-                code.maxsd(src, code.Const(xword, unsigned_ ? f64_min_u16 : f64_min_s16));
-                code.minsd(src, code.Const(xword, unsigned_ ? f64_max_u16 : f64_max_s16));
+                zero_if_nan_into_src(scratch);
+                if (use_avx) {
+                    code.vmaxsd(src, src, code.Const(xword, unsigned_ ? f64_min_u16 : f64_min_s16));
+                    code.vminsd(src, src, code.Const(xword, unsigned_ ? f64_max_u16 : f64_max_s16));
+                } else {
+                    code.maxsd(src, code.Const(xword, unsigned_ ? f64_min_u16 : f64_min_s16));
+                    code.minsd(src, code.Const(xword, unsigned_ ? f64_max_u16 : f64_max_s16));
+                }
                 code.cvttsd2si(result, src);  // 64 bit gpr
             }
 
@@ -1801,7 +2321,13 @@ void EmitX64::EmitFPFixedS16ToSingle(EmitContext& ctx, IR::Inst* inst) {
     [[maybe_unused]] const FP::RoundingMode rounding_mode = static_cast<FP::RoundingMode>(args[2].GetImmediateU8());  // Not required
 
     code.movsx(tmp, from);
-    code.cvtsi2ss(result, tmp);
+    if (code.HasHostFeature(HostFeature::AVX)) {
+        code.vxorps(result, result, result);
+        code.vcvtsi2ss(result, result, tmp);
+    } else {
+        code.xorps(result, result);
+        code.cvtsi2ss(result, tmp);
+    }
 
     if (fbits != 0) {
         const u32 scale_factor = static_cast<u32>((127 - fbits) << 23);
@@ -1809,6 +2335,7 @@ void EmitX64::EmitFPFixedS16ToSingle(EmitContext& ctx, IR::Inst* inst) {
     }
 
     ctx.reg_alloc.DefineValue(code, inst, result);
+    code.MarkUpper96Zero(inst);
 }
 
 void EmitX64::EmitFPFixedU16ToSingle(EmitContext& ctx, IR::Inst* inst) {
@@ -1821,7 +2348,13 @@ void EmitX64::EmitFPFixedU16ToSingle(EmitContext& ctx, IR::Inst* inst) {
     [[maybe_unused]] const FP::RoundingMode rounding_mode = static_cast<FP::RoundingMode>(args[2].GetImmediateU8());  // Not required
 
     code.movzx(tmp, from);
-    code.cvtsi2ss(result, tmp);
+    if (code.HasHostFeature(HostFeature::AVX)) {
+        code.vxorps(result, result, result);
+        code.vcvtsi2ss(result, result, tmp);
+    } else {
+        code.xorps(result, result);
+        code.cvtsi2ss(result, tmp);
+    }
 
     if (fbits != 0) {
         const u32 scale_factor = static_cast<u32>((127 - fbits) << 23);
@@ -1829,6 +2362,7 @@ void EmitX64::EmitFPFixedU16ToSingle(EmitContext& ctx, IR::Inst* inst) {
     }
 
     ctx.reg_alloc.DefineValue(code, inst, result);
+    code.MarkUpper96Zero(inst);
 }
 
 void EmitX64::EmitFPFixedS32ToSingle(EmitContext& ctx, IR::Inst* inst) {
@@ -1839,12 +2373,22 @@ void EmitX64::EmitFPFixedS32ToSingle(EmitContext& ctx, IR::Inst* inst) {
     const size_t fbits = args[1].GetImmediateU8();
     const FP::RoundingMode rounding_mode = static_cast<FP::RoundingMode>(args[2].GetImmediateU8());
 
+    const auto cvt = [&] {
+        if (code.HasHostFeature(HostFeature::AVX)) {
+            code.vxorps(result, result, result);
+            code.vcvtsi2ss(result, result, from);
+        } else {
+            code.xorps(result, result);
+            code.cvtsi2ss(result, from);
+        }
+    };
+
     if (rounding_mode == ctx.FPCR().RMode() || ctx.HasOptimization(OptimizationFlag::Unsafe_IgnoreStandardFPCRValue)) {
-        code.cvtsi2ss(result, from);
+        cvt();
     } else {
         ASSERT(rounding_mode == FP::RoundingMode::ToNearest_TieEven);
         code.EnterStandardASIMD();
-        code.cvtsi2ss(result, from);
+        cvt();
         code.LeaveStandardASIMD();
     }
 
@@ -1854,6 +2398,7 @@ void EmitX64::EmitFPFixedS32ToSingle(EmitContext& ctx, IR::Inst* inst) {
     }
 
     ctx.reg_alloc.DefineValue(code, inst, result);
+    code.MarkUpper96Zero(inst);
 }
 
 void EmitX64::EmitFPFixedU32ToSingle(EmitContext& ctx, IR::Inst* inst) {
@@ -1866,12 +2411,28 @@ void EmitX64::EmitFPFixedU32ToSingle(EmitContext& ctx, IR::Inst* inst) {
     const auto op = [&] {
         if (code.HasHostFeature(HostFeature::AVX512F)) {
             const Xbyak::Reg64 from = ctx.reg_alloc.UseGpr(code, args[0]);
+            code.vxorps(result, result, result);
             code.vcvtusi2ss(result, result, from.cvt32());
+        } else if (code.elide_redundant_zext && !args[0].IsImmediate() && IsZeroExtendedU32Producer(args[0].GetInst())) {
+            const Xbyak::Reg64 from = ctx.reg_alloc.UseGpr(code, args[0]);
+            if (code.HasHostFeature(HostFeature::AVX)) {
+                code.vxorps(result, result, result);
+                code.vcvtsi2ss(result, result, from);
+            } else {
+                code.xorps(result, result);
+                code.cvtsi2ss(result, from);
+            }
         } else {
             // We are using a 64-bit GPR register to ensure we don't end up treating the input as signed
             const Xbyak::Reg64 from = ctx.reg_alloc.UseScratchGpr(code, args[0]);
-            code.mov(from.cvt32(), from.cvt32());  // TODO: Verify if this is necessary
-            code.cvtsi2ss(result, from);
+            code.mov(from.cvt32(), from.cvt32());
+            if (code.HasHostFeature(HostFeature::AVX)) {
+                code.vxorps(result, result, result);
+                code.vcvtsi2ss(result, result, from);
+            } else {
+                code.xorps(result, result);
+                code.cvtsi2ss(result, from);
+            }
         }
     };
 
@@ -1890,6 +2451,7 @@ void EmitX64::EmitFPFixedU32ToSingle(EmitContext& ctx, IR::Inst* inst) {
     }
 
     ctx.reg_alloc.DefineValue(code, inst, result);
+    code.MarkUpper96Zero(inst);
 }
 
 void EmitX64::EmitFPFixedS16ToDouble(EmitContext& ctx, IR::Inst* inst) {
@@ -1902,7 +2464,13 @@ void EmitX64::EmitFPFixedS16ToDouble(EmitContext& ctx, IR::Inst* inst) {
     [[maybe_unused]] const FP::RoundingMode rounding_mode = static_cast<FP::RoundingMode>(args[2].GetImmediateU8());  // Not required
 
     code.movsx(tmp, from);
-    code.cvtsi2sd(result, tmp);
+    if (code.HasHostFeature(HostFeature::AVX)) {
+        code.vxorps(result, result, result);
+        code.vcvtsi2sd(result, result, tmp);
+    } else {
+        code.xorps(result, result);
+        code.cvtsi2sd(result, tmp);
+    }
 
     if (fbits != 0) {
         const u64 scale_factor = static_cast<u64>((1023 - fbits) << 52);
@@ -1910,6 +2478,7 @@ void EmitX64::EmitFPFixedS16ToDouble(EmitContext& ctx, IR::Inst* inst) {
     }
 
     ctx.reg_alloc.DefineValue(code, inst, result);
+    code.MarkUpper64Zero(inst);
 }
 
 void EmitX64::EmitFPFixedU16ToDouble(EmitContext& ctx, IR::Inst* inst) {
@@ -1922,7 +2491,13 @@ void EmitX64::EmitFPFixedU16ToDouble(EmitContext& ctx, IR::Inst* inst) {
     [[maybe_unused]] const FP::RoundingMode rounding_mode = static_cast<FP::RoundingMode>(args[2].GetImmediateU8());  // Not required
 
     code.movzx(tmp, from);
-    code.cvtsi2sd(result, tmp);
+    if (code.HasHostFeature(HostFeature::AVX)) {
+        code.vxorps(result, result, result);
+        code.vcvtsi2sd(result, result, tmp);
+    } else {
+        code.xorps(result, result);
+        code.cvtsi2sd(result, tmp);
+    }
 
     if (fbits != 0) {
         const u64 scale_factor = static_cast<u64>((1023 - fbits) << 52);
@@ -1930,6 +2505,7 @@ void EmitX64::EmitFPFixedU16ToDouble(EmitContext& ctx, IR::Inst* inst) {
     }
 
     ctx.reg_alloc.DefineValue(code, inst, result);
+    code.MarkUpper64Zero(inst);
 }
 
 void EmitX64::EmitFPFixedS32ToDouble(EmitContext& ctx, IR::Inst* inst) {
@@ -1940,7 +2516,13 @@ void EmitX64::EmitFPFixedS32ToDouble(EmitContext& ctx, IR::Inst* inst) {
     const size_t fbits = args[1].GetImmediateU8();
     [[maybe_unused]] const FP::RoundingMode rounding_mode = static_cast<FP::RoundingMode>(args[2].GetImmediateU8());  // Not required
 
-    code.cvtsi2sd(result, from);
+    if (code.HasHostFeature(HostFeature::AVX)) {
+        code.vxorps(result, result, result);
+        code.vcvtsi2sd(result, result, from);
+    } else {
+        code.xorps(result, result);
+        code.cvtsi2sd(result, from);
+    }
 
     if (fbits != 0) {
         const u64 scale_factor = static_cast<u64>((1023 - fbits) << 52);
@@ -1948,6 +2530,7 @@ void EmitX64::EmitFPFixedS32ToDouble(EmitContext& ctx, IR::Inst* inst) {
     }
 
     ctx.reg_alloc.DefineValue(code, inst, result);
+    code.MarkUpper64Zero(inst);
 }
 
 void EmitX64::EmitFPFixedU32ToDouble(EmitContext& ctx, IR::Inst* inst) {
@@ -1957,16 +2540,31 @@ void EmitX64::EmitFPFixedU32ToDouble(EmitContext& ctx, IR::Inst* inst) {
     const size_t fbits = args[1].GetImmediateU8();
     [[maybe_unused]] const FP::RoundingMode rounding_mode = static_cast<FP::RoundingMode>(args[2].GetImmediateU8());  // Not required
 
-    code.xorps(to, to);
+    if (code.HasHostFeature(HostFeature::AVX)) {
+        code.vxorps(to, to, to);
+    } else {
+        code.xorps(to, to);
+    }
 
     if (code.HasHostFeature(HostFeature::AVX512F)) {
         const Xbyak::Reg64 from = ctx.reg_alloc.UseGpr(code, args[0]);
         code.vcvtusi2sd(to, to, from.cvt32());
+    } else if (code.elide_redundant_zext && !args[0].IsImmediate() && IsZeroExtendedU32Producer(args[0].GetInst())) {
+        const Xbyak::Reg64 from = ctx.reg_alloc.UseGpr(code, args[0]);
+        if (code.HasHostFeature(HostFeature::AVX)) {
+            code.vcvtsi2sd(to, to, from);
+        } else {
+            code.cvtsi2sd(to, from);
+        }
     } else {
         // We are using a 64-bit GPR register to ensure we don't end up treating the input as signed
         const Xbyak::Reg64 from = ctx.reg_alloc.UseScratchGpr(code, args[0]);
-        code.mov(from.cvt32(), from.cvt32());  // TODO: Verify if this is necessary
-        code.cvtsi2sd(to, from);
+        code.mov(from.cvt32(), from.cvt32());
+        if (code.HasHostFeature(HostFeature::AVX)) {
+            code.vcvtsi2sd(to, to, from);
+        } else {
+            code.cvtsi2sd(to, from);
+        }
     }
 
     if (fbits != 0) {
@@ -1975,6 +2573,7 @@ void EmitX64::EmitFPFixedU32ToDouble(EmitContext& ctx, IR::Inst* inst) {
     }
 
     ctx.reg_alloc.DefineValue(code, inst, to);
+    code.MarkUpper64Zero(inst);
 }
 
 void EmitX64::EmitFPFixedS64ToDouble(EmitContext& ctx, IR::Inst* inst) {
@@ -1986,7 +2585,13 @@ void EmitX64::EmitFPFixedS64ToDouble(EmitContext& ctx, IR::Inst* inst) {
     const FP::RoundingMode rounding_mode = static_cast<FP::RoundingMode>(args[2].GetImmediateU8());
     ASSERT(rounding_mode == ctx.FPCR().RMode());
 
-    code.cvtsi2sd(result, from);
+    if (code.HasHostFeature(HostFeature::AVX)) {
+        code.vxorps(result, result, result);
+        code.vcvtsi2sd(result, result, from);
+    } else {
+        code.xorps(result, result);
+        code.cvtsi2sd(result, from);
+    }
 
     if (fbits != 0) {
         const u64 scale_factor = static_cast<u64>((1023 - fbits) << 52);
@@ -1994,6 +2599,7 @@ void EmitX64::EmitFPFixedS64ToDouble(EmitContext& ctx, IR::Inst* inst) {
     }
 
     ctx.reg_alloc.DefineValue(code, inst, result);
+    code.MarkUpper64Zero(inst);
 }
 
 void EmitX64::EmitFPFixedS64ToSingle(EmitContext& ctx, IR::Inst* inst) {
@@ -2005,7 +2611,13 @@ void EmitX64::EmitFPFixedS64ToSingle(EmitContext& ctx, IR::Inst* inst) {
     const FP::RoundingMode rounding_mode = static_cast<FP::RoundingMode>(args[2].GetImmediateU8());
     ASSERT(rounding_mode == ctx.FPCR().RMode());
 
-    code.cvtsi2ss(result, from);
+    if (code.HasHostFeature(HostFeature::AVX)) {
+        code.vxorps(result, result, result);
+        code.vcvtsi2ss(result, result, from);
+    } else {
+        code.xorps(result, result);
+        code.cvtsi2ss(result, from);
+    }
 
     if (fbits != 0) {
         const u32 scale_factor = static_cast<u32>((127 - fbits) << 23);
@@ -2013,6 +2625,7 @@ void EmitX64::EmitFPFixedS64ToSingle(EmitContext& ctx, IR::Inst* inst) {
     }
 
     ctx.reg_alloc.DefineValue(code, inst, result);
+    code.MarkUpper96Zero(inst);
 }
 
 void EmitX64::EmitFPFixedU64ToDouble(EmitContext& ctx, IR::Inst* inst) {
@@ -2057,6 +2670,7 @@ void EmitX64::EmitFPFixedU64ToSingle(EmitContext& ctx, IR::Inst* inst) {
 
     if (code.HasHostFeature(HostFeature::AVX512F)) {
         const Xbyak::Reg64 from = ctx.reg_alloc.UseGpr(code, args[0]);
+        code.vxorps(result, result, result);
         code.vcvtusi2ss(result, result, from);
     } else {
         const Xbyak::Reg64 from = ctx.reg_alloc.UseScratchGpr(code, args[0]);
@@ -2089,6 +2703,7 @@ void EmitX64::EmitFPFixedU64ToSingle(EmitContext& ctx, IR::Inst* inst) {
     }
 
     ctx.reg_alloc.DefineValue(code, inst, result);
+    code.MarkUpper96Zero(inst);
 }
 }  // namespace Dynarmic::Backend::X64
 

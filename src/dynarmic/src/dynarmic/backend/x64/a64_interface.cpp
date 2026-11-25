@@ -37,7 +37,7 @@ static RunCodeCallbacks GenRunCodeCallbacks(A64::UserCallbacks* cb, CodePtr (*Lo
         ArgCallback(Devirtualize<&A64::UserCallbacks::AddTicks>(cb)),
         ArgCallback(Devirtualize<&A64::UserCallbacks::GetTicksRemaining>(cb)),
         conf.enable_cycle_counting,
-        HostCallReturn(conf) ? std::optional<u32>{u32(offsetof(A64JitState, host_stack_base))} : std::nullopt,
+        HostCallReturn(conf) ? std::optional<s32>{A64JitState::JitOff(offsetof(A64JitState, host_stack_base))} : std::nullopt,
     };
 }
 
@@ -54,9 +54,9 @@ static std::function<void(BlockOfCode&)> GenRCP(const A64::UserConfig& conf) {
             // frame that is the first StackLayout word (the spills live in the JIT state), which
             // holds a value no location descriptor has (bits 57-58 are never set in one).
             code.mov(code.qword[code.rsp + ABI_SHADOW_SPACE], -1);
-            code.mov(code.qword[code.ABI_JIT_PTR + offsetof(A64JitState, host_stack_base)], code.rsp);
+            code.mov(code.qword[code.ABI_JIT_PTR + A64JitState::JitOff(offsetof(A64JitState, host_stack_base))], code.rsp);
             code.lea(code.rax, code.ptr[code.rsp - HostCallFrameSize * HostCallMaxDepth]);
-            code.mov(code.qword[code.ABI_JIT_PTR + offsetof(A64JitState, host_stack_limit)], code.rax);
+            code.mov(code.qword[code.ABI_JIT_PTR + A64JitState::JitOff(offsetof(A64JitState, host_stack_limit))], code.rax);
         }
     };
 }
@@ -86,6 +86,7 @@ public:
         , polyfill_options(GenPolyfillOptions(block_of_code))
     {
         ASSERT(conf.page_table_address_space_bits >= 12 && conf.page_table_address_space_bits <= 64);
+        SyncJitStateConfig();
     }
 
     ~Impl() = default;
@@ -93,16 +94,25 @@ public:
     HaltReason Run() {
         ASSERT(!is_executing);
         PerformRequestedCacheInvalidation(static_cast<HaltReason>(Atomic::Load(&jit_state.halt_reason)));
+        if (conf.inline_cntpct_rdtsc_factor) {
+            jit_state.cntpct_rdtsc_factor = *conf.inline_cntpct_rdtsc_factor;
+        }
         is_executing = true;
         // TODO: Check code alignment
         const CodePtr current_code_ptr = [this] {
+            const u64 hash = jit_state.GetUniqueHash();
+            if (const CodePtr fast = emitter.LookupFastDispatch(hash)) {
+                return fast;
+            }
             // RSB optimization
             const u32 new_rsb_ptr = (jit_state.rsb_ptr - 1) & u32(RsbPtrMask(conf));
-            if (jit_state.GetUniqueHash() == jit_state.rsb_location_descriptors[new_rsb_ptr]) {
+            if (hash == jit_state.rsb_location_descriptors[new_rsb_ptr]) {
                 jit_state.rsb_ptr = new_rsb_ptr;
                 return CodePtr(jit_state.rsb_codeptrs[new_rsb_ptr]);
             }
-            return CodePtr((uintptr_t(GetCurrentBlock()) + 15) & ~uintptr_t(15));
+            const CodePtr ptr = CodePtr((uintptr_t(GetCurrentBlock()) + 15) & ~uintptr_t(15));
+            emitter.InsertFastDispatch(hash, ptr);
+            return ptr;
         }();
         const HaltReason hr = block_of_code.RunCode(&jit_state, current_code_ptr);
         PerformRequestedCacheInvalidation(hr);
@@ -113,6 +123,9 @@ public:
     HaltReason Step() {
         ASSERT(!is_executing);
         PerformRequestedCacheInvalidation(static_cast<HaltReason>(Atomic::Load(&jit_state.halt_reason)));
+        if (conf.inline_cntpct_rdtsc_factor) {
+            jit_state.cntpct_rdtsc_factor = *conf.inline_cntpct_rdtsc_factor;
+        }
         is_executing = true;
         const HaltReason hr = block_of_code.StepCode(&jit_state, GetCurrentSingleStep());
         PerformRequestedCacheInvalidation(hr);
@@ -137,6 +150,7 @@ public:
     void Reset() {
         ASSERT(!is_executing);
         jit_state = {};
+        SyncJitStateConfig();
     }
 
     void HaltExecution(HaltReason hr) {
@@ -183,6 +197,14 @@ public:
         jit_state.reg = value;
     }
 
+    u64* RegistersData() noexcept {
+        return jit_state.reg.data();
+    }
+
+    const u64* RegistersData() const noexcept {
+        return jit_state.reg.data();
+    }
+
     Vector GetVector(size_t index) const {
         return {jit_state.vec.at(index * 2), jit_state.vec.at(index * 2 + 1)};
     }
@@ -202,6 +224,14 @@ public:
     void SetVectors(const std::array<Vector, 32>& value) {
         static_assert(sizeof(value) == sizeof(jit_state.vec));
         std::memcpy(jit_state.vec.data(), value.data(), sizeof(jit_state.vec));
+    }
+
+    u64* VectorsData() noexcept {
+        return jit_state.vec.data();
+    }
+
+    const u64* VectorsData() const noexcept {
+        return jit_state.vec.data();
     }
 
     u32 GetFpcr() const {
@@ -232,6 +262,25 @@ public:
         jit_state.exclusive_state = 0;
     }
 
+    u64 GetTpidrEl0() const {
+        if (conf.inline_tpidr_in_jit_state) {
+            return jit_state.tpidr_el0;
+        }
+        return conf.tpidr_el0 ? *conf.tpidr_el0 : 0;
+    }
+
+    void SetTpidrEl0(u64 value) {
+        jit_state.tpidr_el0 = value;
+    }
+
+    void SetTpidrroEl0(u64 value) {
+        jit_state.tpidrro_el0 = value;
+    }
+
+    void SetEnteredKernelPtr(u8* ptr) {
+        jit_state.entered_kernel_ptr = ptr;
+    }
+
     bool IsExecuting() const {
         return is_executing;
     }
@@ -243,6 +292,17 @@ public:
     }
 
 private:
+    void SyncJitStateConfig() {
+        jit_state.page_table_pointer_mask = conf.page_table_pointer_mask;
+        jit_state.pc_mask = A64::LocationDescriptor::pc_mask;
+        jit_state.fast_dispatch_table_ptr = reinterpret_cast<u64>(emitter.FastDispatchTableData());
+        if (conf.inline_cntpct_rdtsc_factor) {
+            jit_state.cntpct_rdtsc_factor = *conf.inline_cntpct_rdtsc_factor;
+        }
+        jit_state.cntpct_tight_streak = 0;
+        jit_state.entered_kernel_ptr = conf.entered_kernel_ptr;
+    }
+
     static CodePtr GetCurrentBlockThunk(void* thisptr) {
         Jit::Impl* this_ = static_cast<Jit::Impl*>(thisptr);
         return this_->GetCurrentBlock();
@@ -280,7 +340,28 @@ private:
         // LocationDescriptor ctor() does important ops (like tflags) do not skip
         auto const arch_descriptor = A64::LocationDescriptor{descriptor};
         ir_block.Reset(arch_descriptor);
-        A64::Translate(ir_block, arch_descriptor, get_code, {conf.define_unpredictable_behaviour, conf.wall_clock_cntpct});
+        A64::TranslationOptions translate_options{};
+        translate_options.define_unpredictable_behaviour = conf.define_unpredictable_behaviour;
+        translate_options.wall_clock_cntpct = conf.wall_clock_cntpct;
+        translate_options.native_lse_atomics =
+            conf.HasOptimization(OptimizationFlag::Unsafe_IgnoreGlobalMonitor) &&
+            conf.fastmem_pointer.has_value() &&
+            conf.fastmem_address_space_bits == 64 &&
+            conf.fastmem_exclusive_access &&
+            !conf.check_halt_on_memory_access;
+        translate_options.inline_fast_svcs = conf.inline_fast_svcs;
+        translate_options.core_index = conf.core_index;
+        translate_options.fast_svc_0b = conf.fast_svc_0b != nullptr;
+        translate_options.fast_svc_1a = conf.fast_svc_1a != nullptr;
+        translate_options.fast_svc_1b = conf.fast_svc_1b != nullptr;
+        translate_options.fast_svc_1d = conf.fast_svc_1d != nullptr;
+        translate_options.dead_nzcv_lookahead =
+            conf.reuse_host_flags &&
+            !conf.enable_cycle_counting &&
+            !conf.check_halt_on_memory_access &&
+            conf.HasOptimization(OptimizationFlag::BlockLinking);
+        translate_options.hook_isb = conf.hook_isb;
+        A64::Translate(ir_block, arch_descriptor, get_code, translate_options);
         Optimization::Optimize(ir_block, conf, polyfill_options);
         if (conf.counters) {
             ++conf.counters->blocks_compiled;
@@ -390,6 +471,14 @@ void Jit::SetRegisters(const std::array<u64, 31>& value) {
     impl->SetRegisters(value);
 }
 
+u64* Jit::RegistersData() noexcept {
+    return impl->RegistersData();
+}
+
+const u64* Jit::RegistersData() const noexcept {
+    return impl->RegistersData();
+}
+
 Vector Jit::GetVector(size_t index) const {
     return impl->GetVector(index);
 }
@@ -404,6 +493,14 @@ std::array<Vector, 32> Jit::GetVectors() const {
 
 void Jit::SetVectors(const std::array<Vector, 32>& value) {
     impl->SetVectors(value);
+}
+
+u64* Jit::VectorsData() noexcept {
+    return impl->VectorsData();
+}
+
+const u64* Jit::VectorsData() const noexcept {
+    return impl->VectorsData();
 }
 
 u32 Jit::GetFpcr() const {
@@ -432,6 +529,22 @@ void Jit::SetPstate(u32 value) {
 
 void Jit::ClearExclusiveState() {
     impl->ClearExclusiveState();
+}
+
+u64 Jit::GetTpidrEl0() const {
+    return impl->GetTpidrEl0();
+}
+
+void Jit::SetTpidrEl0(u64 value) {
+    impl->SetTpidrEl0(value);
+}
+
+void Jit::SetTpidrroEl0(u64 value) {
+    impl->SetTpidrroEl0(value);
+}
+
+void Jit::SetEnteredKernelPtr(u8* ptr) {
+    impl->SetEnteredKernelPtr(ptr);
 }
 
 bool Jit::IsExecuting() const {

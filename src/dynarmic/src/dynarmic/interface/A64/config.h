@@ -99,6 +99,10 @@ struct UserCallbacks {
 
     // Writes through these callbacks may not be aligned.
     virtual void MemoryWrite(VAddr vaddr, std::uint64_t value, std::size_t size) = 0;
+    virtual void MemoryWrite8(VAddr vaddr, std::uint8_t value) { MemoryWrite(vaddr, value, sizeof(std::uint8_t)); }
+    virtual void MemoryWrite16(VAddr vaddr, std::uint16_t value) { MemoryWrite(vaddr, value, sizeof(std::uint16_t)); }
+    virtual void MemoryWrite32(VAddr vaddr, std::uint32_t value) { MemoryWrite(vaddr, value, sizeof(std::uint32_t)); }
+    virtual void MemoryWrite64(VAddr vaddr, std::uint64_t value) { MemoryWrite(vaddr, value, sizeof(std::uint64_t)); }
     virtual void MemoryWrite128(VAddr vaddr, Vector value) = 0;
 
     // Writes through these callbacks may not be aligned.
@@ -364,6 +368,33 @@ struct UserConfig {
     /// This tells the translator a wall clock will be used, thus allowing it
     /// to avoid writting certain unnecessary code only needed for cycle timers.
     bool wall_clock_cntpct = false;
+
+    /// x64 only. When non-null (with wall_clock_cntpct), EmitA64GetCNTPCT reads RDTSC inline
+    /// and multiplies high by *inline_cntpct_rdtsc_factor instead of making a C++ HostCall.
+    const std::uint64_t* inline_cntpct_rdtsc_factor = nullptr;
+    std::uint64_t* inline_cntpct_last = nullptr;
+    std::uint64_t inline_cntpct_spin_ticks = 0;
+    std::uint32_t inline_cntpct_pause_streak = 4;
+    std::uint8_t inline_cntpct_pause_count = 1;
+
+    /// x64 only. When true, inline pure read-only SVCs (0x10 GetCurrentProcessorNumber,
+    /// 0x1E GetSystemTick) directly in JIT code without breaking the basic block.
+    bool inline_fast_svcs = false;
+    std::uint32_t core_index = 0;
+    /// Optional pointer to a per-core/thread byte set to 1 when an inlined fast SVC executes.
+    /// Can also be updated dynamically per thread via Jit::SetEnteredKernelPtr.
+    std::uint8_t* entered_kernel_ptr = nullptr;
+    /// Optional direct C thunks invoked with `callbacks` for hot SVCs instead of virtual CallSVC.
+    /// When non-null and followed on the same 4 KiB page by `RET X30`, `SVC; RET` co-emits in one block.
+    void (*fast_svc_0b)(void*) = nullptr;
+    void (*fast_svc_1a)(void*) = nullptr;
+    void (*fast_svc_1b)(void*) = nullptr;
+    void (*fast_svc_1d)(void*) = nullptr;
+
+    /// x64 only. When true, TPIDRRO_EL0 and TPIDR_EL0 are read/written directly inside
+    /// A64JitState ([r15 + off]) instead of dereferencing tpidrro_el0 / tpidr_el0 pointers.
+    /// Callers must synchronize via Jit::SetTpidrroEl0 / Jit::SetTpidrEl0 / Jit::GetTpidrEl0.
+    bool inline_tpidr_in_jit_state = false;
 
     /// This allows accurately emulating protection fault handlers. If true, we check
     /// for exit after every data memory access by the emulated program.

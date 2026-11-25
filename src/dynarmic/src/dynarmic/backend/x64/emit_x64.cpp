@@ -56,7 +56,7 @@ std::optional<EmitX64::BlockDescriptor> EmitX64::GetBasicBlock(IR::LocationDescr
     return iter->second;
 }
 
-void EmitX64::EmitInvalid(EmitContext&, IR::Inst* inst) {
+void EmitX64::EmitInvalid(EmitContext&, IR::Inst*) {
     UNREACHABLE();
 }
 
@@ -65,22 +65,87 @@ void EmitX64::EmitVoid(EmitContext&, IR::Inst*) {
 
 bool IsZeroExtendedU32Producer(const IR::Inst* inst) noexcept {
     switch (inst->GetOpcode()) {
-    case IR::Opcode::A64GetW:              // mov r32, [mem]
-    case IR::Opcode::A64ReadMemory32:      // mov r32, [mem]; the fallbacks zero-extend
-    case IR::Opcode::LeastSignificantWord: // mov r32, r32
-    case IR::Opcode::Add32:                // add/adc/lea r32
-    case IR::Opcode::Sub32:                // sub/sbb/add/lea r32
-    case IR::Opcode::ConditionalSelect32:  // cmovcc r32 always clears the upper half
+    case IR::Opcode::A64GetW:                     // mov r32, [mem]
+    case IR::Opcode::A64ReadMemory8:              // movzx r32, byte[mem]; fallbacks zero-extend
+    case IR::Opcode::A64ReadMemory16:             // movzx r32, word[mem]; fallbacks zero-extend
+    case IR::Opcode::A64ReadMemory32:             // mov r32, [mem]; fallbacks zero-extend
+    case IR::Opcode::A64ExclusiveReadMemory8:     // movzx r32; fallbacks zero-extend
+    case IR::Opcode::A64ExclusiveReadMemory16:    // movzx r32; fallbacks zero-extend
+    case IR::Opcode::A64ExclusiveReadMemory32:    // mov r32; fallbacks zero-extend
+    case IR::Opcode::A64ExclusiveWriteMemory8:    // status is mov r32, 1 / xor r32 + setcc / u32 return
+    case IR::Opcode::A64ExclusiveWriteMemory16:
+    case IR::Opcode::A64ExclusiveWriteMemory32:
+    case IR::Opcode::A64ExclusiveWriteMemory64:
+    case IR::Opcode::A64ExclusiveWriteMemory128:
+    case IR::Opcode::A64AtomicAdd32:              // lock xadd dword[mem], r32 zero-extends; fallback returns u32->u64
+    case IR::Opcode::A64AtomicSwap32:             // xchg dword[mem], r32 zero-extends; fallback returns u32->u64
+    case IR::Opcode::A64AtomicClear32:            // mov eax, dword[mem] + lock cmpxchg dword zero-extends
+    case IR::Opcode::A64AtomicSet32:              // mov eax, dword[mem] + lock cmpxchg dword zero-extends
+    case IR::Opcode::A64AtomicEor32:              // mov eax, dword[mem] + lock cmpxchg dword zero-extends
+    case IR::Opcode::LeastSignificantWord:        // mov r32, r32
+    case IR::Opcode::Add32:                       // add/adc/lea r32
+    case IR::Opcode::Sub32:                       // sub/sbb/add/lea r32
+    case IR::Opcode::ConditionalSelect32:         // cmovcc r32 always clears the upper half
+    case IR::Opcode::And32:
+    case IR::Opcode::AndNot32:
+    case IR::Opcode::Or32:
+    case IR::Opcode::Eor32:
+    case IR::Opcode::Not32:
+    case IR::Opcode::Mul32:
+    case IR::Opcode::UnsignedDiv32:
+    case IR::Opcode::IsZero32:                    // movzx r32, r8
+    case IR::Opcode::IsZero64:                    // movzx r64, r8
+    case IR::Opcode::LogicalShiftLeftMasked32:
+    case IR::Opcode::LogicalShiftRightMasked32:
+    case IR::Opcode::ArithmeticShiftRightMasked32:
+    case IR::Opcode::RotateRightMasked32:
+    case IR::Opcode::ExtractRegister32:
+    case IR::Opcode::ReplicateBit32:
+    case IR::Opcode::ByteReverseWord:
+    case IR::Opcode::CountLeadingZeros32:
+    case IR::Opcode::MostSignificantWord:
+    case IR::Opcode::ZeroExtendByteToWord:
+    case IR::Opcode::ZeroExtendHalfToWord:
+    case IR::Opcode::SignExtendByteToWord:
+    case IR::Opcode::SignExtendHalfToWord:
+    case IR::Opcode::MaxSigned32:
+    case IR::Opcode::MaxUnsigned32:
+    case IR::Opcode::MinSigned32:
+    case IR::Opcode::MinUnsigned32:
+    case IR::Opcode::VectorGetElement8:           // pextrb / pextrw+shr+and into r32
+    case IR::Opcode::VectorGetElement16:          // pextrw into r32
+    case IR::Opcode::FPSingleToFixedS32:
+    case IR::Opcode::FPSingleToFixedU32:
+    case IR::Opcode::FPDoubleToFixedS32:
+    case IR::Opcode::FPDoubleToFixedU32:
+    case IR::Opcode::A64GetCFlag:                 // mov r32; shr r32; and r32, 1
+    case IR::Opcode::A64GetFPCR:
+    case IR::Opcode::A64GetFPSR:                  // GetFPSRImpl returns u32
+    case IR::Opcode::A64GetCNTFRQ:
+    case IR::Opcode::A64GetCTR:
+    case IR::Opcode::A64GetDCZID:
+    case IR::Opcode::A64GetNZCVRaw:
         return true;
+    case IR::Opcode::LogicalShiftLeft32:
+    case IR::Opcode::LogicalShiftRight32:
+    case IR::Opcode::ArithmeticShiftRight32:
+    case IR::Opcode::BitRotateRight32:
+        return !inst->HasAssociatedPseudoOperation();
     default:
         return false;
     }
 }
 
 void EmitX64::EmitIdentity(EmitContext& ctx, IR::Inst* inst) {
+    PreserveLiveFlags preserve_flags{code};
     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
     if (!args[0].IsImmediate()) {
         ctx.reg_alloc.DefineValue(code, inst, args[0]);
+        if (code.IsUpper96Zero(args[0].GetInst())) {
+            code.MarkUpper96Zero(inst);
+        } else if (code.IsUpper64Zero(args[0].GetInst())) {
+            code.MarkUpper64Zero(inst);
+        }
     }
 }
 
@@ -115,7 +180,11 @@ void EmitX64::PushRSBHelper(Xbyak::Reg64 loc_desc_reg, Xbyak::Reg64 index_reg, I
                                 : code.GetReturnFromRunCodeAddress();
 
     code.mov(index_reg.cvt32(), dword[code.ABI_JIT_PTR + code.GetJitStateInfo().offsetof_rsb_ptr]);
-    code.mov(loc_desc_reg, target.Value());
+    if (target.Value() <= 0xFFFF'FFFFULL) {
+        code.mov(loc_desc_reg.cvt32(), static_cast<u32>(target.Value()));
+    } else {
+        code.mov(loc_desc_reg, target.Value());
+    }
     AddPatchLocation(target, PatchKind::MovRcx);
     EmitPatchMovRcx(target_code_ptr);
     code.mov(qword[code.ABI_JIT_PTR + index_reg * 8 + code.GetJitStateInfo().offsetof_rsb_location_descriptors], loc_desc_reg);
@@ -228,6 +297,10 @@ void EmitX64::EmitGetNZFromOp(EmitContext& ctx, IR::Inst* inst) {
 }
 
 void EmitX64::EmitGetNZCVFromOp(EmitContext& ctx, IR::Inst* inst) {
+    if (code.IsDeadNZCV(inst)) {
+        ctx.reg_alloc.ConsumeDeadPseudoOp(inst);
+        return;
+    }
     if (ctx.reg_alloc.IsValueLive(inst)) {
         ctx.reg_alloc.RegisterPseudoOperation(inst);
         return;
@@ -252,10 +325,12 @@ void EmitX64::EmitGetNZCVFromOp(EmitContext& ctx, IR::Inst* inst) {
 
     const Xbyak::Reg64 nzcv = ctx.reg_alloc.ScratchGpr(code, HostLoc::RAX);
     const Xbyak::Reg value = ctx.reg_alloc.UseGpr(code, args[0]).changeBit(bitsize);
+    code.xor_(eax, eax);
     code.test(value, value);
     code.lahf();
-    code.xor_(al, al);
     ctx.reg_alloc.DefineValue(code, inst, nzcv);
+    code.nzcv_flags_pos = code.getCurr();
+    code.nzcv_flags_inst = inst;
 }
 
 void EmitX64::EmitGetCFlagFromNZCV(EmitContext& ctx, IR::Inst* inst) {
@@ -313,12 +388,77 @@ void EmitX64::EmitAddCycles(size_t cycles) {
 Xbyak::Label EmitX64::EmitCond(IR::Cond cond) {
     Xbyak::Label pass;
 
+    if (code.nzcv_fp_live_pos != nullptr && code.nzcv_fp_live_pos == code.getCurr()) {
+        // Host flags still hold raw ucomiss/ucomisd ZF/PF/CF (GT:000 LT:001 EQ:100 UN:111).
+        code.nzcv_fp_live_pos = nullptr;
+        switch (cond) {
+        case IR::Cond::EQ: {
+            Xbyak::Label fail;
+            code.jp(fail);
+            code.jz(pass);
+            code.L(fail);
+            return pass;
+        }
+        case IR::Cond::NE:
+            code.jp(pass);
+            code.jnz(pass);
+            return pass;
+        case IR::Cond::CS:
+        case IR::Cond::PL:
+            code.jnc(pass);
+            code.jp(pass);
+            return pass;
+        case IR::Cond::CC:
+        case IR::Cond::MI: {
+            Xbyak::Label fail;
+            code.jp(fail);
+            code.jc(pass);
+            code.L(fail);
+            return pass;
+        }
+        case IR::Cond::VS:
+            code.jp(pass);
+            return pass;
+        case IR::Cond::VC:
+            code.jnp(pass);
+            return pass;
+        case IR::Cond::HI:
+            code.ja(pass);
+            code.jp(pass);
+            return pass;
+        case IR::Cond::LS: {
+            Xbyak::Label fail;
+            code.jp(fail);
+            code.jna(pass);
+            code.L(fail);
+            return pass;
+        }
+        case IR::Cond::GE:
+            code.jae(pass);
+            return pass;
+        case IR::Cond::LT:
+            code.jb(pass);
+            return pass;
+        case IR::Cond::GT:
+            code.ja(pass);
+            return pass;
+        case IR::Cond::LE:
+            code.jbe(pass);
+            return pass;
+        default:
+            UNREACHABLE();
+        }
+    }
+
+    bool cf_inverted = false;
     if (code.nzcv_live_pos != nullptr && code.nzcv_live_pos == code.getCurr()) {
-        // The host flags still hold the guest NZCV with CF in ARM polarity, as after sahf.
-        if (cond == IR::Cond::HI || cond == IR::Cond::LS) {
+        // The host flags still hold the guest NZCV (with CF inverted if from dead SUB/CMP without cmc).
+        cf_inverted = code.nzcv_live_cf_inverted;
+        if (!cf_inverted && (cond == IR::Cond::HI || cond == IR::Cond::LS)) {
             code.cmc();
         }
         code.nzcv_live_pos = nullptr;
+        code.nzcv_live_cf_inverted = false;
     } else {
         code.mov(eax, dword[code.ABI_JIT_PTR + code.GetJitStateInfo().offsetof_cpsr_nzcv]);
         code.LoadRequiredFlagsForCondFromRax(cond);
@@ -332,10 +472,18 @@ Xbyak::Label EmitX64::EmitCond(IR::Cond cond) {
         code.jnz(pass);
         break;
     case IR::Cond::CS:
-        code.jc(pass);
+        if (cf_inverted) {
+            code.jnc(pass);
+        } else {
+            code.jc(pass);
+        }
         break;
     case IR::Cond::CC:
-        code.jnc(pass);
+        if (cf_inverted) {
+            code.jc(pass);
+        } else {
+            code.jnc(pass);
+        }
         break;
     case IR::Cond::MI:
         code.js(pass);

@@ -66,6 +66,7 @@ void Block::Reset(LocationDescriptor location_) noexcept {
     location = location_;
     end_location = location_;
     cond = Cond::AL;
+    dead_nzcv_at_exit = false;
     terminal = std::monostate{};
     cond_failed_cycle_count = 0;
     cycle_count = 0;
