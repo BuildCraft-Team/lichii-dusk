@@ -126,6 +126,44 @@ TEST_CASE("MemoryTracker: Large region", "[video_core]") {
     REQUIRE(memory_track->ModifiedCpuRegion(c, WORD * 32) == Range{0, 0});
 }
 
+TEST_CASE("Large upload scans see writes to clean managers", "[video_core][dirty_managers]") {
+    RasterizerInterface rasterizer;
+    auto tracker = std::make_unique<MemoryTracker>(rasterizer);
+    constexpr DAddr start = 63 * HIGH_PAGE_SIZE;
+    constexpr u64 size = 4 * HIGH_PAGE_SIZE;
+    constexpr DAddr boundary = start + HIGH_PAGE_SIZE;
+    tracker->UnmarkRegionAsCpuModified(start, size);
+
+    const auto uploads = [&] {
+        std::vector<Range> ranges;
+        tracker->ForEachDirtyUploadRange(start, size, [&](VAddr address, u64 length) {
+            ranges.emplace_back(address, length);
+        });
+        REQUIRE(tracker->CleanWordsHold(start, size));
+        return ranges;
+    };
+    REQUIRE(uploads().empty());
+
+    tracker->MarkRegionAsCpuModified(boundary - PAGE, 2 * PAGE);
+    REQUIRE(uploads() == std::vector<Range>{{boundary - PAGE, PAGE}, {boundary, PAGE}});
+    REQUIRE(uploads().empty());
+
+    tracker->MarkRegionAsWrittenTracked(start + PAGE, PAGE);
+    REQUIRE(uploads() == std::vector<Range>{{start + PAGE, PAGE}});
+    REQUIRE(uploads().empty());
+
+    tracker->CachedCpuWrite(boundary + PAGE, PAGE);
+    REQUIRE(uploads().empty()); // Scanning has tracked the page, but its cached write is pending.
+    SECTION("Flush all cached writes") {
+        tracker->FlushCachedWrites();
+    }
+    SECTION("Flush cached writes in a range") {
+        tracker->FlushCachedWrites(boundary + PAGE, PAGE);
+    }
+    REQUIRE(uploads() == std::vector<Range>{{boundary + PAGE, PAGE}});
+    REQUIRE(uploads().empty());
+}
+
 TEST_CASE("MemoryTracker: Rasterizer counting", "[video_core]") {
     RasterizerInterface rasterizer;
     std::optional<MemoryTracker> memory_track(rasterizer);

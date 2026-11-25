@@ -6,6 +6,8 @@
 #pragma once
 
 #include <array>
+#include <condition_variable>
+#include <mutex>
 #include <span>
 #include <thread>
 #include <SDL3/SDL_hidapi.h>
@@ -64,6 +66,9 @@ public:
     MotionMapping GetMotionMappingForDevice(const Common::ParamPackage& params) override;
     Common::Input::ButtonNames GetUIName(const Common::ParamPackage& params) const override;
 
+protected:
+    void OnBeginConfiguration() override;
+
 private:
     static constexpr std::size_t MaxSupportedControllers = 8;
 
@@ -116,6 +121,9 @@ private:
     Common::Input::NfcState TranslateDriverResult(Common::Input::DriverResult result) const;
 
     std::jthread scan_thread;
+    std::mutex scan_wake_mutex;
+    std::condition_variable_any scan_wake_cv;
+    bool scan_requested{false};
 
     // Joycon types are split by type to ease supporting dualjoycon configurations
     std::array<std::shared_ptr<Joycon::JoyconDriver>, MaxSupportedControllers> left_joycons{};

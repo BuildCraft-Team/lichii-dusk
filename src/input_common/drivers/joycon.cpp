@@ -3,6 +3,8 @@
 
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <algorithm>
+#include <chrono>
 #include <fmt/ranges.h>
 
 #include "common/param_package.h"
@@ -78,13 +80,24 @@ void Joycons::Setup() {
     scan_thread = std::jthread([this](std::stop_token stop_token) { ScanThread(stop_token); });
 }
 
+void Joycons::OnBeginConfiguration() {
+    {
+        std::scoped_lock lock{scan_wake_mutex};
+        scan_requested = true;
+    }
+    scan_wake_cv.notify_one();
+}
+
 void Joycons::ScanThread(std::stop_token stop_token) {
     constexpr u16 nintendo_vendor_id = 0x057e;
     Common::SetCurrentThreadName("JoyconScanThread");
 
-    do {
+    auto interval = std::chrono::seconds{5};
+    constexpr auto max_interval = std::chrono::seconds{60};
+    while (!stop_token.stop_requested()) {
         SDL_hid_device_info* devs = SDL_hid_enumerate(nintendo_vendor_id, 0x0);
         SDL_hid_device_info* cur_dev = devs;
+        const bool any_found = (devs != nullptr);
 
         while (cur_dev) {
             if (IsDeviceNew(cur_dev)) {
@@ -96,7 +109,19 @@ void Joycons::ScanThread(std::stop_token stop_token) {
         }
 
         SDL_hid_free_enumeration(devs);
-    } while (Common::StoppableTimedWait(stop_token, std::chrono::seconds{5}));
+
+        if (any_found) {
+            interval = std::chrono::seconds{5};
+        }
+        std::unique_lock lock{scan_wake_mutex};
+        if (scan_wake_cv.wait_for(lock, stop_token, interval,
+                                  [this] { return scan_requested; })) {
+            scan_requested = false;
+            interval = std::chrono::seconds{5};
+        } else if (!any_found) {
+            interval = (std::min)(interval * 2, max_interval);
+        }
+    }
 }
 
 bool Joycons::IsDeviceNew(SDL_hid_device_info* device_info) const {

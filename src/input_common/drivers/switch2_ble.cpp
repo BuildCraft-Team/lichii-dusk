@@ -28,6 +28,7 @@
 #include <winrt/Windows.Storage.Streams.h>
 
 #include "common/logging.h"
+#include "common/thread.h"
 #include "input_common/drivers/switch2_ble.h"
 #include "input_common/helpers/switch2_protocol.h"
 
@@ -694,6 +695,7 @@ struct Switch2Ble::Impl : std::enable_shared_from_this<Impl> {
     // Connecting blocks for seconds on GATT replies, so it has its own thread and the pads that
     // are already connected keep being serviced.
     void RunConnector() {
+        Common::SetCurrentThreadName("Switch2BleConn");
         winrt::init_apartment(winrt::apartment_type::multi_threaded);
         while (true) {
             auto pad = std::make_shared<Pad>();
@@ -723,16 +725,21 @@ struct Switch2Ble::Impl : std::enable_shared_from_this<Impl> {
     }
 
     void Run() {
+        Common::SetCurrentThreadName("Switch2BleWorker");
         winrt::init_apartment(winrt::apartment_type::multi_threaded);
         bool logged_unavailable = false;
         auto watcher = StartWatcher(logged_unavailable);
-        auto next_watcher_check = Clock::now() + WatcherCheckInterval;
+        constexpr auto NoAdapterRetryInterval = std::chrono::seconds{10};
+        auto next_watcher_check =
+            Clock::now() + (watcher ? WatcherCheckInterval : NoAdapterRetryInterval);
         while (true) {
             std::vector<std::shared_ptr<Pad>> current;
             {
                 std::unique_lock lock{mutex};
-                cv.wait_for(lock, pads.empty() ? WatcherCheckInterval : RumbleInterval,
-                            [&] { return stopping; });
+                const auto wait_interval =
+                    !pads.empty() ? RumbleInterval
+                                  : (watcher ? WatcherCheckInterval : NoAdapterRetryInterval);
+                cv.wait_for(lock, wait_interval, [&] { return stopping; });
                 if (stopping) {
                     break;
                 }
@@ -743,11 +750,13 @@ struct Switch2Ble::Impl : std::enable_shared_from_this<Impl> {
                 ServiceOrClose(*pad, now);
             }
             if (now >= next_watcher_check) {
-                next_watcher_check = now + WatcherCheckInterval;
                 if (watcher) {
                     RestartWatcher(watcher);
+                    next_watcher_check = now + WatcherCheckInterval;
                 } else {
                     watcher = StartWatcher(logged_unavailable);
+                    next_watcher_check =
+                        now + (watcher ? WatcherCheckInterval : NoAdapterRetryInterval);
                 }
             }
         }

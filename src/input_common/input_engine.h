@@ -272,6 +272,8 @@ protected:
         return "Unknown";
     }
 
+    virtual void OnBeginConfiguration() {}
+
 private:
     struct ControllerData {
         ::Common::unordered_map<int, bool> buttons;

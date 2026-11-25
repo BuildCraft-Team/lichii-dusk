@@ -460,9 +460,12 @@ bool InputEngine::IsInputIdentifierEqual(const InputIdentifier& input_identifier
 }
 
 void InputEngine::BeginConfiguration() {
-    std::scoped_lock lock{mutex_callback};
-    motion_baselines.clear();
-    configuring = true;
+    {
+        std::scoped_lock lock{mutex_callback};
+        motion_baselines.clear();
+        configuring = true;
+    }
+    OnBeginConfiguration();
 }
 
 void InputEngine::EndConfiguration() {
