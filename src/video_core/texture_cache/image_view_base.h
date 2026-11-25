@@ -19,6 +19,7 @@ enum class ImageViewFlagBits : u16 {
     PreemtiveDownload = 1 << 0,
     Strong = 1 << 1,
     Slice = 1 << 2,
+    Rescaled = 1 << 3,
 };
 DECLARE_ENUM_FLAG_OPERATORS(ImageViewFlagBits)
 
@@ -41,6 +42,7 @@ struct ImageViewBase {
     SubresourceRange range;
     Extent3D size{0, 0, 0};
     ImageViewFlagBits flags{};
+    u32 framebuffer_ref_count = 0;
 
     u64 invalidation_tick = 0;
     u64 modification_tick = 0;

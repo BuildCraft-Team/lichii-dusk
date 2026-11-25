@@ -6,6 +6,8 @@
 #pragma once
 
 #include <algorithm>
+#include <array>
+#include <bit>
 #include <functional>
 #include <mutex>
 #include <optional>
@@ -44,6 +46,27 @@ class QueryCacheBase : public VideoCommon::ChannelSetupCaches<VideoCommon::Chann
 public:
     /// Device pages this cache ever registered objects on (InnerInvalidation skips the rest).
     VideoCommon::PageFilter page_filter;
+
+    void SetPageFilterEpoch(std::atomic<u64>* epoch) noexcept {
+        page_filter.SetOnMarkEpoch(epoch);
+    }
+
+    [[nodiscard]] bool HasCachedPages(DAddr addr, u64 size) const noexcept {
+        return page_filter.Any(addr, size);
+    }
+
+    [[nodiscard]] bool HasConditionalRendering() const noexcept {
+        return hcr_active;
+    }
+
+    void CounterEnableFast(QueryType counter_type, bool is_enabled) {
+        if (counter_type == QueryType::ZPassPixelCount64 && is_enabled == zpass_active) [[likely]] {
+            return;
+        }
+        CounterEnable(counter_type, is_enabled);
+    }
+
+    void OnBufferCreated(DAddr cpu_addr, u64 size);
 
     union QueryLocation {
         BitField<27, 5, u32> stream_id;
@@ -118,10 +141,31 @@ public:
             if (it == cached_queries.end()) {
                 continue;
             }
+            const CachedPage& page_entry = it->second;
+            if (page_entry.queries.empty()) {
+                continue;
+            }
             const u64 page_start = page << Core::DEVICE_PAGEBITS;
-            for (const auto& entry : it->second) {
-                const u64 query = page_start + entry.first;
-                if (query >= begin && query < end) {
+            const u32 lo = static_cast<u32>((std::max)(begin, page_start) - page_start);
+            const u32 hi = static_cast<u32>(
+                (std::min)(end, page_start + Core::DEVICE_PAGESIZE) - page_start);
+            if (page_entry.non_16b_aligned_count == 0) [[likely]] {
+                if (page_entry.AnyIn16BitRange(lo, hi)) {
+                    return true;
+                }
+                continue;
+            }
+            if (page_entry.non_4b_aligned_count == 0 && (hi - lo) <= 64U) {
+                const u32 first_4b = (lo + 3U) & ~3U;
+                for (u32 offset = first_4b; offset < hi; offset += 4U) {
+                    if (page_entry.queries.contains(offset)) {
+                        return true;
+                    }
+                }
+                continue;
+            }
+            for (const auto& entry : page_entry.queries) {
+                if (entry.first >= lo && entry.first < hi) {
                     return true;
                 }
             }
@@ -152,6 +196,8 @@ public:
                        u32 payload, u32 subreport);
 
     void NotifyWFI();
+
+    [[nodiscard]] bool HasPendingSync() const;
 
     bool AccelerateHostConditionalRendering();
 
@@ -192,7 +238,7 @@ protected:
         if (addr_end > probe_first && addr_end - probe_first <= MaxProbes) {
             std::scoped_lock lock(cache_mutex);
             u64 cached_page = ~u64{0};
-            ::Common::unordered_map<u32, QueryLocation>* contents = nullptr;
+            CachedPage* contents = nullptr;
             for (u64 query_addr = probe_first; query_addr < addr_end; ++query_addr) {
                 const u64 page = query_addr >> Core::DEVICE_PAGEBITS;
                 if (page != cached_page) {
@@ -204,8 +250,8 @@ protected:
                     continue;
                 }
                 const auto query =
-                    contents->find(static_cast<u32>(query_addr & Core::DEVICE_PAGEMASK));
-                if (query == contents->end()) {
+                    contents->queries.find(static_cast<u32>(query_addr & Core::DEVICE_PAGEMASK));
+                if (query == contents->queries.end()) {
                     continue;
                 }
                 if constexpr (RETURNS_BOOL) {
@@ -216,7 +262,7 @@ protected:
                     func(query->second);
                 }
                 if constexpr (remove_from_cache) {
-                    contents->erase(query);
+                    contents->Erase(query);
                 }
             }
             return;
@@ -237,7 +283,7 @@ protected:
             }
             auto& contents = it->second;
             bool matched = false;
-            for (auto& query : contents) {
+            for (auto& query : contents.queries) {
                 if (!in_range(query.first)) {
                     continue;
                 }
@@ -255,15 +301,97 @@ protected:
                 if (!matched) {
                     continue;
                 }
-                const auto in_range2 = [&](const std::pair<u32, QueryLocation>& pair) {
+                const auto in_range2 = [&](const std::pair<const u32, QueryLocation>& pair) {
                     return in_range(pair.first);
                 };
-                erase_if(contents, in_range2);
+                contents.EraseIf(in_range2);
             }
         }
     }
 
-    using ContentCache = ::Common::unordered_map<u64, ::Common::unordered_map<u32, QueryLocation>>;
+    struct CachedPage {
+        ::Common::unordered_map<u32, QueryLocation> queries;
+        std::array<u64, 4> mask16{};
+        u32 non_16b_aligned_count{};
+        u32 non_4b_aligned_count{};
+
+        void InsertOrAssign(u32 base, QueryLocation loc) {
+            const auto [it, inserted] = queries.insert_or_assign(base, loc);
+            if (inserted) {
+                if ((base & 15U) == 0) {
+                    const u32 slot = base >> 4;
+                    mask16[slot >> 6] |= u64{1} << (slot & 63U);
+                } else {
+                    ++non_16b_aligned_count;
+                    if ((base & 3U) != 0) {
+                        ++non_4b_aligned_count;
+                    }
+                }
+            }
+        }
+
+        void Erase(typename ::Common::unordered_map<u32, QueryLocation>::iterator it) {
+            const u32 base = it->first;
+            queries.erase(it);
+            if ((base & 15U) == 0) {
+                const u32 slot = base >> 4;
+                mask16[slot >> 6] &= ~(u64{1} << (slot & 63U));
+            } else {
+                --non_16b_aligned_count;
+                if ((base & 3U) != 0) {
+                    --non_4b_aligned_count;
+                }
+            }
+        }
+
+        template <typename Pred>
+        void EraseIf(Pred&& pred) {
+            for (auto it = queries.begin(); it != queries.end();) {
+                if (pred(*it)) {
+                    const u32 base = it->first;
+                    it = queries.erase(it);
+                    if ((base & 15U) == 0) {
+                        const u32 slot = base >> 4;
+                        mask16[slot >> 6] &= ~(u64{1} << (slot & 63U));
+                    } else {
+                        --non_16b_aligned_count;
+                        if ((base & 3U) != 0) {
+                            --non_4b_aligned_count;
+                        }
+                    }
+                } else {
+                    ++it;
+                }
+            }
+        }
+
+        [[nodiscard]] bool AnyIn16BitRange(u32 lo, u32 hi) const noexcept {
+            const u32 first_aligned = (lo + 15U) & ~15U;
+            if (first_aligned >= hi) {
+                return false;
+            }
+            const u32 first_slot = first_aligned >> 4;
+            const u32 last_slot = (hi - 1U) >> 4;
+            const u32 w0 = first_slot >> 6;
+            const u32 w1 = last_slot >> 6;
+            const u64 lo_mask = ~u64{0} << (first_slot & 63U);
+            const u64 hi_mask = ~u64{0} >> (63U - (last_slot & 63U));
+            if (w0 == w1) [[likely]] {
+                return (mask16[w0] & lo_mask & hi_mask) != 0;
+            }
+            if ((mask16[w0] & lo_mask) != 0) {
+                return true;
+            }
+            for (u32 w = w0 + 1; w < w1; ++w) {
+                if (mask16[w] != 0) {
+                    return true;
+                }
+            }
+            return (mask16[w1] & hi_mask) != 0;
+        }
+    };
+
+    using ContentCache = ::Common::unordered_map<u64, CachedPage>;
 
     void InvalidateQuery(QueryLocation location);
     bool IsQueryDirty(QueryLocation location);
@@ -274,8 +402,11 @@ protected:
     /// would write the GPU's older copy over them later (as MemoryManager::Write).
     void FinishReads(DAddr address, size_t size);
 
-    ::Common::unordered_map<u64, ::Common::unordered_map<u32, QueryLocation>> cached_queries;
+    ::Common::unordered_map<u64, CachedPage> cached_queries;
     std::mutex cache_mutex;
+
+    bool hcr_active{false};
+    bool zpass_active{false};
 
     struct QueryCacheBaseImpl;
     friend struct QueryCacheBaseImpl;

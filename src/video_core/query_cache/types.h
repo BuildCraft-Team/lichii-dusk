@@ -2,10 +2,30 @@
 
 #pragma once
 
+#include <cstdlib>
+
 #include "common/common_funcs.h"
 #include "common/common_types.h"
+#include "common/settings.h"
 
 namespace VideoCommon {
+
+/// Whether fence-flagged payload reports stay synchronized (written inside SignalFence)
+/// instead of waiting for an asynchronous host fence completion.
+[[nodiscard]] inline bool SyncPayloadReleasesEnabled() {
+    static const int sync_releases_switch = [] {
+        const char* value = std::getenv("EDEN_NX2_SYNC_PAYLOAD_RELEASES");
+        return value == nullptr || value[0] == '\0' ? -1 : (value[0] != '0' ? 1 : 0);
+    }();
+    const bool sync_releases =
+        sync_releases_switch == 1 ||
+        (sync_releases_switch == -1 &&
+         Settings::GetCurrentProgramID() == 0x0400D1D02399A000ULL);
+    return sync_releases && (Settings::IsGPUFenceBehaviorDefault()
+                                 ? !Settings::IsGPULevelHigh()
+                                 : !Settings::IsGPUFenceBehaviorBalanced() &&
+                                       !Settings::IsGPUFenceBehaviorAccurate());
+}
 
 enum class QueryPropertiesFlags : u32 {
     HasTimeout = 1 << 0,

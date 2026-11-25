@@ -6,12 +6,15 @@
 #pragma once
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <bit>
 #include <limits>
 #include <span>
 #include <utility>
 #include <vector>
+
+#include <boost/container/small_vector.hpp>
 
 #include "common/alignment.h"
 #include "common/assert.h"
@@ -47,7 +50,8 @@ public:
     using Ranges = std::vector<std::pair<VAddr, size_t>>;
     using Apply = void (*)(void* tracker, std::span<const std::pair<VAddr, size_t>>, s32 delta);
 
-    void Add(void* tracker, Apply apply, const Ranges& ranges, s32 delta) {
+    void Add(void* tracker, Apply apply, std::span<const std::pair<VAddr, size_t>> ranges,
+             s32 delta) {
         batches.push_back(Batch{tracker, apply, delta, collected.size(), ranges.size()});
         collected.insert(collected.end(), ranges.begin(), ranges.end());
     }
@@ -83,14 +87,200 @@ private:
 /// Set while the calling thread collects its page tracking changes instead of applying them.
 inline thread_local DeferredPageCaching* t_deferred_page_caching{};
 
+/// Lock-free atomic bitmap of 4 KiB device pages currently tracked (+1 in cached_pages) by a
+/// BufferCache's MemoryTracker. Allows guest CPU threads in RasterizerVulkan::OnCPUWrite to
+/// atomically claim the -1 untrack ownership and perform VirtualProtect without acquiring
+/// buffer_cache.mutex, while preserving the exact invariant:
+///   C_bc(page) == bit(page) + in_flight_untracks(page).
+class TrackedPagesBitmap {
+public:
+    static constexpr size_t MAX_CPU_PAGE_BITS = 36;
+    static constexpr size_t NUM_PAGES = 1ULL << (MAX_CPU_PAGE_BITS - Core::DEVICE_PAGEBITS);
+    static constexpr size_t NUM_WORDS = NUM_PAGES / 64;
+
+    void SetRange(VAddr addr, size_t size) noexcept {
+        if (size == 0) {
+            return;
+        }
+        const u64 first_page = addr >> Core::DEVICE_PAGEBITS;
+        const u64 end_page =
+            (std::min<u64>)(Common::DivCeil(addr + size, BYTES_PER_PAGE), NUM_PAGES);
+        if (first_page >= end_page) {
+            return;
+        }
+        u64 page = first_page;
+        while (page < end_page) {
+            const size_t word_idx = static_cast<size_t>(page >> 6);
+            const u64 bit_start = page & 63;
+            const u64 bit_count = (std::min<u64>)(64 - bit_start, end_page - page);
+            const u64 mask =
+                bit_count == 64 ? ~u64{0} : (((u64{1} << bit_count) - 1) << bit_start);
+            words[word_idx].fetch_or(mask, std::memory_order_release);
+            page += bit_count;
+        }
+    }
+
+    void SetRanges(std::span<const std::pair<VAddr, size_t>> ranges) noexcept {
+        for (const auto& [addr, size] : ranges) {
+            SetRange(addr, size);
+        }
+    }
+
+    [[nodiscard]] bool TestAndClearPage(VAddr page_addr) noexcept {
+        const u64 page = page_addr >> Core::DEVICE_PAGEBITS;
+        if (page >= NUM_PAGES) [[unlikely]] {
+            return false;
+        }
+        const size_t word_idx = static_cast<size_t>(page >> 6);
+        const u64 mask = u64{1} << (page & 63);
+        if ((words[word_idx].load(std::memory_order_acquire) & mask) == 0) {
+            return false;
+        }
+        return (words[word_idx].fetch_and(~mask, std::memory_order_acq_rel) & mask) != 0;
+    }
+
+    /// Atomically clears all bits in `mask` for 64-page word `leaf_idx`, returning the bits that
+    /// were previously 1. Zero atomic RMWs on the 99%+ fast path where none are set.
+    [[nodiscard]] u64 TestAndClearWord(size_t leaf_idx, u64 mask) noexcept {
+        if (mask == 0 || leaf_idx >= NUM_WORDS) [[unlikely]] {
+            return 0;
+        }
+        if ((words[leaf_idx].load(std::memory_order_acquire) & mask) == 0) [[likely]] {
+            return 0;
+        }
+        return words[leaf_idx].fetch_and(~mask, std::memory_order_acq_rel) & mask;
+    }
+
+    /// Atomically clears bits for all pages in `ranges`, replacing `ranges` with only the
+    /// sub-ranges whose bits were previously 1 (still owned by this tracker).
+    template <typename Vec>
+    void FilterAndClearRanges(Vec& ranges) noexcept {
+        Vec filtered;
+        filtered.reserve(ranges.size());
+        const auto append_run = [&](VAddr run_addr, size_t run_size) {
+            if (!filtered.empty() && filtered.back().first + filtered.back().second == run_addr) {
+                filtered.back().second += run_size;
+            } else {
+                filtered.emplace_back(run_addr, run_size);
+            }
+        };
+        for (const auto& [addr, size] : ranges) {
+            if (size == 0) {
+                continue;
+            }
+            const u64 first_page = addr >> Core::DEVICE_PAGEBITS;
+            const u64 end_page =
+                (std::min<u64>)(Common::DivCeil(addr + size, BYTES_PER_PAGE), NUM_PAGES);
+            u64 page = first_page;
+            while (page < end_page) {
+                const size_t word_idx = static_cast<size_t>(page >> 6);
+                const u64 bit_start = page & 63;
+                const u64 bit_count = (std::min<u64>)(64 - bit_start, end_page - page);
+                const u64 mask =
+                    bit_count == 64 ? ~u64{0} : (((u64{1} << bit_count) - 1) << bit_start);
+                if ((words[word_idx].load(std::memory_order_acquire) & mask) != 0) {
+                    u64 owned = words[word_idx].fetch_and(~mask, std::memory_order_acq_rel) & mask;
+                    if (owned == mask) {
+                        append_run(page << Core::DEVICE_PAGEBITS,
+                                   static_cast<size_t>(bit_count) * BYTES_PER_PAGE);
+                    } else if (owned != 0) {
+                        const u64 word_base = static_cast<u64>(word_idx) << 6;
+                        size_t offset = 0;
+                        while (owned != 0) {
+                            const size_t empty_bits = std::countr_zero(owned);
+                            offset += empty_bits;
+                            owned >>= empty_bits;
+                            const size_t ones = std::countr_one(owned);
+                            append_run((word_base + offset) << Core::DEVICE_PAGEBITS,
+                                       ones * BYTES_PER_PAGE);
+                            owned = ones < 64 ? (owned >> ones) : 0;
+                            offset += ones;
+                        }
+                    }
+                }
+                page += bit_count;
+            }
+        }
+        ranges.swap(filtered);
+    }
+
+private:
+    std::array<std::atomic<u64>, NUM_WORDS> words{};
+};
+
+/// Lock-free 3-level hierarchical dirty-page bitmap for async guest CPU writes
+/// (TryAsyncOnCPUWrite -> DrainPendingCpuWrites). Matches TrackedPagesBitmap's 36-bit / 4 KiB
+/// address geometry and drains in strictly ascending page order with zero locks and zero sorting.
+class PendingOcwBitmap {
+public:
+    static constexpr size_t NUM_PAGES = TrackedPagesBitmap::NUM_PAGES; // 1 << 24
+    static constexpr size_t NUM_LEAF = NUM_PAGES / 64;                 // 262,144 (2 MiB)
+    static constexpr size_t NUM_L1 = NUM_LEAF / 64;                    // 4,096   (32 KiB)
+    static constexpr size_t NUM_L0 = NUM_L1 / 64;                      // 64      (512 B)
+    static_assert(NUM_L0 == 64, "root u64 must cover all L0 summary words");
+
+    [[nodiscard]] bool Empty() const noexcept {
+        return root.load(std::memory_order_acquire) == 0;
+    }
+
+    /// Lock-free multi-producer publish of up to 64 pages in one leaf word.
+    /// MUST be called AFTER device_memory.UpdatePagesCachedBatch(runs, -1) (Round 2.6 invariant).
+    void MarkLeafWord(size_t leaf_idx, u64 page_mask) noexcept {
+        if (page_mask == 0 || leaf_idx >= NUM_LEAF) [[unlikely]] {
+            return;
+        }
+        const size_t l1_idx = leaf_idx >> 6;
+        const size_t l0_idx = l1_idx >> 6;
+        leaf[leaf_idx].fetch_or(page_mask, std::memory_order_seq_cst);
+        l1[l1_idx].fetch_or(u64{1} << (leaf_idx & 63), std::memory_order_seq_cst);
+        l0[l0_idx].fetch_or(u64{1} << (l1_idx & 63), std::memory_order_seq_cst);
+        root.fetch_or(u64{1} << l0_idx, std::memory_order_seq_cst);
+    }
+
+    /// Single-consumer drain (under buffer_cache.mutex) in STRICTLY ASCENDING word order.
+    /// Calls func(size_t leaf_idx, u64 dirty_mask) for every non-zero 64-page word.
+    template <typename Func>
+    void Drain(Func&& func) noexcept {
+        u64 r = root.exchange(0, std::memory_order_seq_cst);
+        while (r != 0) {
+            const size_t l0_idx = static_cast<size_t>(std::countr_zero(r));
+            r &= r - 1;
+            u64 w0 = l0[l0_idx].exchange(0, std::memory_order_seq_cst);
+            while (w0 != 0) {
+                const size_t l1_bit = static_cast<size_t>(std::countr_zero(w0));
+                w0 &= w0 - 1;
+                const size_t l1_idx = (l0_idx << 6) | l1_bit;
+                u64 w1 = l1[l1_idx].exchange(0, std::memory_order_seq_cst);
+                while (w1 != 0) {
+                    const size_t lf_bit = static_cast<size_t>(std::countr_zero(w1));
+                    w1 &= w1 - 1;
+                    const size_t leaf_idx = (l1_idx << 6) | lf_bit;
+                    const u64 bits = leaf[leaf_idx].exchange(0, std::memory_order_seq_cst);
+                    if (bits != 0) {
+                        func(leaf_idx, bits);
+                    }
+                }
+            }
+        }
+    }
+
+private:
+    alignas(64) std::atomic<u64> root{0};
+    alignas(64) std::array<std::atomic<u64>, NUM_L0> l0{};
+    std::array<std::atomic<u64>, NUM_L1> l1{};
+    std::array<std::atomic<u64>, NUM_LEAF> leaf{};
+};
+
 template <class DeviceTracker, size_t stack_words, size_t size_bytes>
 struct WordManager {
-    using CollectedRanges = std::vector<std::pair<VAddr, size_t>>;
+    using CollectedRanges = boost::container::small_vector<std::pair<VAddr, size_t>, 16>;
 
     static constexpr size_t num_words = Common::DivCeil(size_bytes, BYTES_PER_WORD);
     static_assert(num_words <= 64, "clean_words holds a bit per word");
 
-    explicit WordManager(VAddr cpu_addr_, DeviceTracker& tracker_) : tracker{&tracker_}, cpu_addr{cpu_addr_} {
+    explicit WordManager(VAddr cpu_addr_, DeviceTracker& tracker_,
+                         TrackedPagesBitmap* tracked_pages_ = nullptr)
+        : tracker{&tracker_}, tracked_pages{tracked_pages_}, cpu_addr{cpu_addr_} {
         std::fill_n(heap.data() + size_t(Type::CPU) * num_words, num_words, ~u64{0});
         std::fill_n(heap.data() + size_t(Type::Untracked) * num_words, num_words, ~u64{0});
         // Clean up tailing bits
@@ -177,6 +367,32 @@ struct WordManager {
         });
     }
 
+    /// Marks one 4 KiB page CPU-modified and Untracked without notifying DeviceTracker (the caller
+    /// already claimed and applied the -1 untrack via TrackedPagesBitmap).
+    void MarkPageCpuModifiedAlreadyUntracked(VAddr page_addr) noexcept {
+        const auto [word_index, bit_index] = GetWordPage(page_addr - cpu_addr);
+        if (word_index >= num_words) [[unlikely]] {
+            return;
+        }
+        const u64 mask = u64{1} << bit_index;
+        Span(Type::CPU)[word_index] |= mask;
+        Span(Type::Untracked)[word_index] |= mask;
+        Span(Type::CachedCPU)[word_index] &= ~mask;
+        NoteCleanWord(word_index);
+    }
+
+    /// Marks up to 64 pages in one word CPU-modified and Untracked without notifying DeviceTracker
+    /// (the caller already claimed and applied the -1 untrack via TrackedPagesBitmap).
+    void MarkWordCpuModifiedAlreadyUntracked(size_t word_index, u64 dirty_mask) noexcept {
+        if (word_index >= num_words || dirty_mask == 0) [[unlikely]] {
+            return;
+        }
+        Span(Type::CPU)[word_index] |= dirty_mask;
+        Span(Type::Untracked)[word_index] |= dirty_mask;
+        Span(Type::CachedCPU)[word_index] &= ~dirty_mask;
+        NoteCleanWord(word_index);
+    }
+
     /// @brief Change the state of a range of pages
     /// @param type          Type of the page
     /// @param enable        If enabling or disabling
@@ -206,6 +422,8 @@ struct WordManager {
             }
             if (type == Type::CPU || type == Type::CachedCPU) {
                 NoteCleanWord(index);
+            } else if (type == Type::GPU) {
+                NoteGpuDirtyWord(index);
             }
         });
         if (!ranges.empty()) {
@@ -221,7 +439,8 @@ struct WordManager {
     /// @param size            Size in bytes of the CPU range to loop over
     /// @param func            Function to call for each turned off region
     template <typename Func>
-    void ForEachModifiedRange(Type type, bool clear, VAddr query_cpu_range, s64 size, Func&& func) {
+    void ForEachModifiedRange(Type type, bool clear, VAddr query_cpu_range, s64 size, Func&& func,
+                              CollectedRanges* external_ranges = nullptr) {
         //static_assert(type != Type::Untracked);
         std::span<u64> state_words = Span(type);
         std::span<u64> untracked_words = Span(Type::Untracked);
@@ -234,7 +453,8 @@ struct WordManager {
             func(cpu_addr + pending_offset * BYTES_PER_PAGE,
                  (pending_pointer - pending_offset) * BYTES_PER_PAGE);
         };
-        CollectedRanges ranges;
+        CollectedRanges local_ranges;
+        CollectedRanges& ranges = external_ranges ? *external_ranges : local_ranges;
         IterateWords(offset, size, [&](size_t index, u64 mask) {
             if (type == Type::GPU)
                 mask &= ~untracked_words[index];
@@ -255,6 +475,8 @@ struct WordManager {
                     cached_words[index] &= ~word;
                 if (type == Type::CPU || type == Type::CachedCPU)
                     NoteCleanWord(index);
+                else if (type == Type::GPU)
+                    NoteGpuDirtyWord(index);
             }
             const size_t base_offset = index * PAGES_PER_WORD;
             IteratePages(word, [&](size_t pages_offset, size_t pages_size) {
@@ -274,7 +496,7 @@ struct WordManager {
         if (pending) {
             release();
         }
-        if (!ranges.empty()) {
+        if (!external_ranges && !ranges.empty()) {
             ApplyCollectedRanges(ranges, 1);
         }
     }
@@ -352,12 +574,19 @@ struct WordManager {
         });
     }
 
-    void ApplyCollectedRanges(CollectedRanges& ranges, int delta) const {
+    static void ApplyRanges(DeviceTracker* tracker, TrackedPagesBitmap* tracked_pages,
+                            CollectedRanges& ranges, int delta) {
         if (ranges.empty())
             return;
         std::sort(ranges.begin(), ranges.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
         if (!Nx2Perf::Slow(Nx2Perf::Site::TrackerRuns)) {
             CoalesceInPlace(ranges);
+            if (delta < 0 && tracked_pages != nullptr) {
+                tracked_pages->FilterAndClearRanges(ranges);
+                if (ranges.empty()) {
+                    return;
+                }
+            }
             if (t_deferred_page_caching != nullptr) {
                 ASSERT_MSG(delta < 0, "deferred page caching was asked to track pages");
                 if (delta < 0) {
@@ -368,13 +597,18 @@ struct WordManager {
                             static_cast<DeviceTracker*>(deferred_tracker)
                                 ->UpdatePagesCachedBatch(runs, run_delta);
                         },
-                        ranges, delta);
+                        std::span<const std::pair<VAddr, size_t>>(ranges.data(), ranges.size()),
+                        delta);
                     ranges.clear();
                     return;
                 }
             }
             tracker->UpdatePagesCachedBatch(
                 std::span<const std::pair<VAddr, size_t>>(ranges.data(), ranges.size()), delta);
+            if (delta > 0 && tracked_pages != nullptr) {
+                tracked_pages->SetRanges(
+                    std::span<const std::pair<VAddr, size_t>>(ranges.data(), ranges.size()));
+            }
             ranges.clear();
             return;
         }
@@ -400,9 +634,23 @@ struct WordManager {
             LOG_ERROR(HW_GPU, "Nx2Perf texture-writes: tracker runs from {:#x} coalesced differently",
                       coalesced.front().first);
         }
+        if (delta < 0 && tracked_pages != nullptr) {
+            tracked_pages->FilterAndClearRanges(coalesced);
+            if (coalesced.empty()) {
+                ranges.clear();
+                return;
+            }
+        }
         // Use batch API to reduce lock acquisitions and contention.
         tracker->UpdatePagesCachedBatch(coalesced, delta);
+        if (delta > 0 && tracked_pages != nullptr) {
+            tracked_pages->SetRanges(coalesced);
+        }
         ranges.clear();
+    }
+
+    void ApplyCollectedRanges(CollectedRanges& ranges, int delta) const {
+        ApplyRanges(tracker, tracked_pages, ranges, delta);
     }
 
     /// Merges the contiguous neighbours of sorted, disjoint runs where they lie (no copy).
@@ -464,11 +712,23 @@ struct WordManager {
         clean_words = (clean_words & ~(u64{1} << index)) | (u64{clean} << index);
     }
 
+    void NoteGpuDirtyWord(size_t index) noexcept {
+        const bool dirty = heap[num_words * size_t(Type::GPU) + index] != 0;
+        gpu_dirty_words = (gpu_dirty_words & ~(u64{1} << index)) | (u64{dirty} << index);
+    }
+
+    [[nodiscard]] bool HasGpuModifiedWords() const noexcept {
+        return gpu_dirty_words != 0;
+    }
+
     std::array<u64, size_t(Type::Max) * num_words> heap = {};
     /// Bit per word, set while the word has no CPU and no Untracked page (DirtyWords). Every
     /// change to those words updates it: a per-word form of PR #161's upload_words count.
     u64 clean_words = 0;
+    /// Bit per word, set while the corresponding Type::GPU word is non-zero.
+    u64 gpu_dirty_words = 0;
     DeviceTracker* tracker = nullptr;
+    TrackedPagesBitmap* tracked_pages = nullptr;
     VAddr cpu_addr = 0;
 };
 
