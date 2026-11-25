@@ -9,6 +9,7 @@
 #include <string>
 #include <variant>
 
+#include "video_core/vulkan_common/streamline_build.h"
 #include "common/dynamic_library.h"
 #include "video_core/host1x/gpu_device_memory_manager.h"
 #include "video_core/renderer_base.h"

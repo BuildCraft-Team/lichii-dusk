@@ -46,6 +46,8 @@
 #include "shader_recompiler/frontend/maxwell/translate_program.h"
 #include "shader_recompiler/ir_opt/passes.h"
 #include "shader_recompiler/program_header.h"
+#include "shader_recompiler/storage_write_extent.h"
+#include "video_core/dirty_flags.h"
 #include "video_core/engines/kepler_compute.h"
 #include "video_core/engines/maxwell_3d.h"
 #include "video_core/gpu_logging/gpu_logging.h"
@@ -542,7 +544,9 @@ size_t GraphicsPipelineCacheKey::Hash() const noexcept {
 }
 
 bool GraphicsPipelineCacheKey::operator==(const GraphicsPipelineCacheKey& rhs) const noexcept {
-    if (unique_hashes != rhs.unique_hashes) {
+    if (unique_hashes[5] != rhs.unique_hashes[5] || unique_hashes[1] != rhs.unique_hashes[1] ||
+        state.raw1 != rhs.state.raw1 || state.raw2 != rhs.state.raw2 ||
+        unique_hashes != rhs.unique_hashes) {
         return false;
     }
     return std::memcmp(reinterpret_cast<const char*>(this) + sizeof(unique_hashes),
@@ -850,6 +854,86 @@ PipelineCache::PipelineCache(Tegra::MaxwellDeviceMemoryManager& device_memory_,
         device.SupportsProvokingVertexLastMode();
     dynamic_features.has_provoking_vertex_tf_preserve =
         device.SupportsTransformFeedbackProvokingVertexPreservation();
+    dynamic_features.InitPrecomputed();
+
+    pipekey_verify = [] {
+        const char* value = std::getenv("EDEN_NX2_PIPEKEY_VERIFY");
+        return value != nullptr && value[0] != '\0' && value[0] != '0';
+    }();
+    for (const u8 bit : {static_cast<u8>(VideoCommon::Dirty::PipelineKeyCore),
+                         static_cast<u8>(VideoCommon::Dirty::ZetaBuffer),
+                         static_cast<u8>(Dirty::FrontFace),
+                         static_cast<u8>(Dirty::StateEnable),
+                         static_cast<u8>(Dirty::DepthBounds),
+                         static_cast<u8>(Dirty::ConservativeRasterizationMode),
+                         static_cast<u8>(Dirty::LineStippleParams),
+                         static_cast<u8>(Dirty::AlphaToCoverageEnable),
+                         static_cast<u8>(Dirty::AlphaToOneEnable),
+                         static_cast<u8>(Dirty::LineRasterizationMode)}) {
+        pipe_core_mask.SetBit(bit);
+    }
+    pipe_color_mask.SetBit(VideoCommon::Dirty::RenderTargets);
+    pipe_color_mask.SetBit(VideoCommon::Dirty::RenderTargetControl);
+    for (size_t i = 0; i < Maxwell::NumRenderTargets; ++i) {
+        pipe_color_mask.SetBit(VideoCommon::Dirty::ColorBuffer0 + i);
+    }
+    for (const u8 bit : {static_cast<u8>(Dirty::Blending), static_cast<u8>(Dirty::BlendEnable),
+                         static_cast<u8>(Dirty::BlendEquations),
+                         static_cast<u8>(Dirty::ColorMask)}) {
+        pipe_blend_mask.SetBit(bit);
+    }
+    if (!dynamic_features.has_extended_dynamic_state) {
+        for (const u8 bit : {static_cast<u8>(Dirty::CullMode),
+                             static_cast<u8>(Dirty::DepthBoundsEnable),
+                             static_cast<u8>(Dirty::DepthTestEnable),
+                             static_cast<u8>(Dirty::DepthWriteEnable),
+                             static_cast<u8>(Dirty::DepthCompareOp),
+                             static_cast<u8>(Dirty::FrontFace),
+                             static_cast<u8>(Dirty::StencilOp),
+                             static_cast<u8>(Dirty::StencilTestEnable),
+                             static_cast<u8>(Dirty::StateEnable),
+                             static_cast<u8>(VideoCommon::Dirty::VertexBuffers)}) {
+            pipe_dyn_mask.SetBit(bit);
+        }
+    }
+    if (!dynamic_features.has_extended_dynamic_state_2_logic_op) {
+        for (const u8 bit : {static_cast<u8>(Dirty::PrimitiveRestartEnable),
+                             static_cast<u8>(Dirty::RasterizerDiscardEnable),
+                             static_cast<u8>(Dirty::DepthBiasEnable),
+                             static_cast<u8>(Dirty::LogicOp),
+                             static_cast<u8>(Dirty::StateEnable)}) {
+            pipe_dyn_mask.SetBit(bit);
+        }
+    }
+    if (!dynamic_features.has_dynamic_state3_logic_op_enable ||
+        !dynamic_features.has_dynamic_state3_depth_clamp_enable ||
+        !dynamic_features.has_dynamic_state3_line_stipple_enable) {
+        for (const u8 bit : {static_cast<u8>(Dirty::LogicOpEnable),
+                             static_cast<u8>(Dirty::DepthClampEnable),
+                             static_cast<u8>(Dirty::LineStippleEnable),
+                             static_cast<u8>(Dirty::StateEnable)}) {
+            pipe_dyn_mask.SetBit(bit);
+        }
+    }
+    pipe_relevant_shadow_mask = VideoCommon::PipeDirty::All;
+    if (dynamic_features.has_extended_dynamic_state &&
+        dynamic_features.has_extended_dynamic_state_2 &&
+        dynamic_features.has_extended_dynamic_state_2_logic_op &&
+        dynamic_features.has_dynamic_state3_logic_op_enable &&
+        dynamic_features.has_dynamic_state3_depth_clamp_enable &&
+        dynamic_features.has_dynamic_state3_line_stipple_enable &&
+        (dynamic_features.has_dynamic_vertex_input || !dynamic_features.has_static_vertex_repack)) {
+        pipe_relevant_shadow_mask &= ~VideoCommon::PipeDirty::DynState;
+    }
+    pipe_any_flags_mask = pipe_core_mask;
+    pipe_any_flags_mask |= pipe_color_mask;
+    pipe_any_flags_mask |= pipe_blend_mask;
+    pipe_any_flags_mask |= pipe_dyn_mask;
+    pipe_any_flags_mask.SetBit(Dirty::VertexInput);
+    pipe_any_flags_mask.SetBit(Dirty::ViewportSwizzles);
+    if (!dynamic_features.has_dynamic_vertex_input && dynamic_features.has_static_vertex_repack) {
+        pipe_any_flags_mask.SetBit(VideoCommon::Dirty::VertexBuffers);
+    }
 
     const size_t cpu_threads = GetTotalPipelineWorkers();
     const size_t driver_threads =
@@ -1014,12 +1098,69 @@ void PipelineCache::SaveUsedPipelines() {
                               VideoCommon::ShaderCacheV2::EncodeUsed(record));
 }
 
-GraphicsPipeline* PipelineCache::CurrentGraphicsPipeline() {
+namespace {
+constexpr std::array TOPOLOGY_CLASS_REPRESENTATIVE_LUT = {
+    Maxwell::PrimitiveTopology::Points,              // Points
+    Maxwell::PrimitiveTopology::Lines,               // Lines
+    Maxwell::PrimitiveTopology::LineLoop,            // LineLoop
+    Maxwell::PrimitiveTopology::LineStrip,           // LineStrip
+    Maxwell::PrimitiveTopology::Triangles,           // Triangles
+    Maxwell::PrimitiveTopology::Triangles,           // TriangleStrip
+    Maxwell::PrimitiveTopology::Triangles,           // TriangleFan
+    Maxwell::PrimitiveTopology::Triangles,           // Quads
+    Maxwell::PrimitiveTopology::Triangles,           // QuadStrip
+    Maxwell::PrimitiveTopology::Triangles,           // Polygon
+    Maxwell::PrimitiveTopology::LinesAdjacency,      // LinesAdjacency
+    Maxwell::PrimitiveTopology::LinesAdjacency,      // LineStripAdjacency
+    Maxwell::PrimitiveTopology::TrianglesAdjacency,  // TrianglesAdjacency
+    Maxwell::PrimitiveTopology::TrianglesAdjacency,  // TriangleStripAdjacency
+    Maxwell::PrimitiveTopology::Patches,             // Patches
+};
 
+template <typename DirtyStateT>
+[[nodiscard]] inline u8 ReadPipelineDirtyShadow(const DirtyStateT& dirty) noexcept {
+    if constexpr (requires { dirty.pipeline_dirty_shadow; }) {
+        return dirty.pipeline_dirty_shadow;
+    } else {
+        return VideoCommon::PipeDirty::All;
+    }
+}
+
+template <typename DirtyStateT>
+inline void WritePipelineDirtyShadow(DirtyStateT& dirty, u8 value) noexcept {
+    if constexpr (requires { dirty.pipeline_dirty_shadow; }) {
+        dirty.pipeline_dirty_shadow = value;
+    }
+}
+} // Anonymous namespace
+
+void PipelineCache::InvalidateRegion(VAddr addr, size_t size) {
+    VideoCommon::ShaderCache::InvalidateRegion(addr, size);
+    code_invalidation_epoch.fetch_add(1, std::memory_order_relaxed);
+    Tegra::Engines::FrontComputeWriteRegistry::Get().InvalidateCode();
+}
+
+void PipelineCache::InvalidateRegions(std::span<const std::pair<VAddr, size_t>> sequences) {
+    VideoCommon::ShaderCache::InvalidateRegions(sequences);
+    code_invalidation_epoch.fetch_add(1, std::memory_order_relaxed);
+    Tegra::Engines::FrontComputeWriteRegistry::Get().InvalidateCode();
+}
+
+void PipelineCache::OnCacheInvalidation(VAddr addr, size_t size) {
+    VideoCommon::ShaderCache::OnCacheInvalidation(addr, size);
+    code_invalidation_epoch.fetch_add(1, std::memory_order_relaxed);
+    Tegra::Engines::FrontComputeWriteRegistry::Get().InvalidateCode();
+}
+
+GraphicsPipeline* PipelineCache::CurrentGraphicsPipeline() {
+    const bool shaders_dirty = maxwell3d->dirty.flags[VideoCommon::Dirty::Shaders];
+    const auto prev_hashes = graphics_key.unique_hashes;
     if (!RefreshStages(graphics_key.unique_hashes)) {
         current_pipeline = nullptr;
+        graphics_key_valid = false;
         return nullptr;
     }
+    const bool shaders_changed = shaders_dirty || graphics_key.unique_hashes != prev_hashes;
     const bool mesh_draw =
         maxwell3d->GetNativeMacroEngine().native_turing && maxwell3d->regs.IsMeshEnabled();
     if (vertex_input_lent && !mesh_draw) {
@@ -1027,7 +1168,113 @@ GraphicsPipeline* PipelineCache::CurrentGraphicsPipeline() {
         vertex_input_lent = false;
         maxwell3d->dirty.flags[Dirty::VertexInput] = true;
     }
-    graphics_key.state.Refresh(*maxwell3d, dynamic_features);
+
+    const auto raw_topo = maxwell3d->draw_manager.draw_state.topology;
+    const bool can_collapse_topo =
+        dynamic_features.has_extended_dynamic_state &&
+        dynamic_features.has_extended_dynamic_state_2;
+    const auto cur_topo_class =
+        can_collapse_topo &&
+                static_cast<size_t>(raw_topo) < TOPOLOGY_CLASS_REPRESENTATIVE_LUT.size()
+            ? TOPOLOGY_CLASS_REPRESENTATIVE_LUT[static_cast<size_t>(raw_topo)]
+            : raw_topo;
+    const auto cur_engine_state = maxwell3d->engine_state;
+    const bool cur_squashed_blend =
+        static_cast<bool>(Settings::values.use_squashed_iterated_blend);
+
+    u8 pdirty = 0;
+    if (!graphics_key_valid || maxwell3d != last_key_maxwell3d) [[unlikely]] {
+        pdirty = VideoCommon::PipeDirty::All;
+    } else {
+        pdirty = ReadPipelineDirtyShadow(maxwell3d->dirty) & pipe_relevant_shadow_mask;
+        const auto& flags = maxwell3d->dirty.flags;
+        if (flags.Intersects(pipe_any_flags_mask)) [[unlikely]] {
+            if (flags.Intersects(pipe_core_mask)) {
+                pdirty |= VideoCommon::PipeDirty::Core;
+            }
+            if (flags.Intersects(pipe_color_mask)) {
+                pdirty |= VideoCommon::PipeDirty::ColorFormats;
+            }
+            if (flags.Intersects(pipe_blend_mask)) {
+                pdirty |= VideoCommon::PipeDirty::Blend;
+            }
+            if (flags[Dirty::VertexInput] ||
+                (!dynamic_features.has_dynamic_vertex_input &&
+                 dynamic_features.has_static_vertex_repack &&
+                 flags[VideoCommon::Dirty::VertexBuffers])) {
+                pdirty |= VideoCommon::PipeDirty::VertexInput;
+            }
+            if (flags[Dirty::ViewportSwizzles]) {
+                pdirty |= VideoCommon::PipeDirty::ViewportSwizzles;
+            }
+            if (flags.Intersects(pipe_dyn_mask)) {
+                pdirty |= VideoCommon::PipeDirty::DynState;
+            }
+        }
+        if (cur_squashed_blend != last_squashed_iterated_blend) [[unlikely]] {
+            pdirty |= VideoCommon::PipeDirty::Blend;
+        }
+    }
+
+    const bool topo_or_stage_changed =
+        !graphics_key_valid || cur_topo_class != last_key_topology ||
+        cur_engine_state != last_key_engine_state;
+
+    if (!pipekey_verify && pdirty == 0 && !topo_or_stage_changed && !shaders_changed &&
+        !mesh_draw && !vertex_input_lent && current_pipeline != nullptr) [[likely]] {
+        WritePipelineDirtyShadow(maxwell3d->dirty, 0);
+        current_pipeline->MarkUsed(frame_count);
+        return BuiltPipeline(current_pipeline);
+    }
+
+    if (pipekey_verify) [[unlikely]] {
+        const u8 saved_shadow = ReadPipelineDirtyShadow(maxwell3d->dirty);
+        const bool saved_pkc = maxwell3d->dirty.flags[VideoCommon::Dirty::PipelineKeyCore];
+        const bool saved_vs = maxwell3d->dirty.flags[Dirty::ViewportSwizzles];
+        const bool saved_bl = maxwell3d->dirty.flags[Dirty::Blending];
+        const bool saved_vi = maxwell3d->dirty.flags[Dirty::VertexInput];
+
+        if (pdirty != 0 || topo_or_stage_changed) {
+            graphics_key.state.Refresh(*maxwell3d, dynamic_features, &graphics_state_refresh_cache,
+                                       pdirty);
+        } else {
+            WritePipelineDirtyShadow(maxwell3d->dirty, 0);
+        }
+
+        WritePipelineDirtyShadow(maxwell3d->dirty, saved_shadow);
+        maxwell3d->dirty.flags[VideoCommon::Dirty::PipelineKeyCore] = saved_pkc;
+        maxwell3d->dirty.flags[Dirty::ViewportSwizzles] = saved_vs;
+        maxwell3d->dirty.flags[Dirty::Blending] = saved_bl;
+        maxwell3d->dirty.flags[Dirty::VertexInput] = saved_vi;
+
+        FixedPipelineState full_state{};
+        full_state.Refresh(*maxwell3d, dynamic_features, nullptr, VideoCommon::PipeDirty::All);
+        if (!vertex_input_lent && graphics_key.state != full_state) {
+            static u32 mismatch_logs = 0;
+            if (mismatch_logs++ < 64) {
+                LOG_ERROR(Render_Vulkan,
+                          "EDEN_NX2_PIPEKEY_VERIFY mismatch #{}: pdirty={:#x} shadow={:#x} "
+                          "topo_stage={} shaders={} raw1={:#x}/{:#x} raw2={:#x}/{:#x} "
+                          "attr_types={:#x}/{:#x}",
+                          mismatch_logs, pdirty, saved_shadow, topo_or_stage_changed,
+                          shaders_changed, graphics_key.state.raw1, full_state.raw1,
+                          graphics_key.state.raw2, full_state.raw2,
+                          graphics_key.state.attribute_types, full_state.attribute_types);
+            }
+            graphics_key.state = full_state;
+        }
+    } else if (pdirty != 0 || topo_or_stage_changed) {
+        graphics_key.state.Refresh(*maxwell3d, dynamic_features, &graphics_state_refresh_cache,
+                                   pdirty);
+    } else {
+        WritePipelineDirtyShadow(maxwell3d->dirty, 0);
+    }
+    last_key_maxwell3d = maxwell3d;
+    last_key_topology = cur_topo_class;
+    last_key_engine_state = cur_engine_state;
+    last_squashed_iterated_blend = cur_squashed_blend;
+    graphics_key_valid = true;
+
     if (mesh_draw) {
         // Before the transitions, which hold the lender's key
         if (!mesh_vertex_inputs_seeded) {
@@ -1098,6 +1345,69 @@ void OrderComputeTranslations(std::vector<CachedComputeTranslation>& candidates)
         ordered.push_back(std::move(candidates[index]));
     }
     candidates = std::move(ordered);
+}
+
+Tegra::Engines::FrontProgramWriteSchema BuildFrontProgramWriteSchema(
+    const Shader::Info& info, std::span<const std::pair<u32, u32>> null_pointer_slots) {
+    using Schema = Tegra::Engines::FrontProgramWriteSchema;
+    using Slot = Tegra::Engines::WrittenSsboSlot;
+    Schema schema{};
+    if (info.stores_global_memory || info.has_unrouted_global_write) {
+        schema.kind = Schema::Kind::Unplaced;
+        return schema;
+    }
+    for (const auto& img_buf : info.image_buffer_descriptors) {
+        if (img_buf.is_written) {
+            schema.kind = Schema::Kind::Unplaced;
+            return schema;
+        }
+    }
+    const auto add_slot = [&](u32 cbuf_index, u32 cbuf_offset, u32 indirect_offset,
+                              const Shader::StorageWriteExtent& write_extent) -> bool {
+        if (cbuf_index >= Tegra::Engines::KeplerCompute::NumConstBuffers || cbuf_offset > 0xFFFFU) {
+            return false;
+        }
+        const Slot slot{
+            .cbuf_index = static_cast<u8>(cbuf_index),
+            .cbuf_offset = static_cast<u16>(cbuf_offset),
+            .indirect_offset = indirect_offset,
+            .write_extent = write_extent,
+        };
+        for (u8 i = 0; i < schema.count; ++i) {
+            auto& existing = schema.slots[i];
+            if (existing.cbuf_index == slot.cbuf_index &&
+                existing.cbuf_offset == slot.cbuf_offset &&
+                existing.indirect_offset == slot.indirect_offset) {
+                Shader::MergeStorageWriteExtent(existing.write_extent, slot.write_extent);
+                return true;
+            }
+        }
+        if (schema.count >= Schema::MaxPlacedSlots) {
+            return false;
+        }
+        schema.slots[schema.count++] = slot;
+        return true;
+    };
+    for (const auto& desc : info.storage_buffers_descriptors) {
+        if (!desc.is_written) {
+            continue;
+        }
+        if (desc.count != 1 ||
+            !add_slot(desc.cbuf_index, desc.cbuf_offset, desc.indirect_offset, desc.write_extent)) {
+            schema.kind = Schema::Kind::Unplaced;
+            schema.count = 0;
+            return schema;
+        }
+    }
+    for (const auto& [index, offset] : null_pointer_slots) {
+        if (!add_slot(index, offset, ~0U, Shader::StorageWriteExtent{})) {
+            schema.kind = Schema::Kind::Unplaced;
+            schema.count = 0;
+            return schema;
+        }
+    }
+    schema.kind = schema.count == 0 ? Schema::Kind::NoBufferWrites : Schema::Kind::PlacedSsbos;
+    return schema;
 }
 } // Anonymous namespace
 
@@ -1200,8 +1510,37 @@ ComputePipeline* PipelineCache::CurrentComputePipeline(u64& native_key) {
             is_new ? VideoCommon::StutterTrace::Lookup::ComputeNew
                    : VideoCommon::StutterTrace::Lookup::ComputePrebuilt);
     }
-    return entry.Get(kepler_compute->IsNativeMode(),
-                     kepler_compute->regs.code_loc.Address() + qmd.program_start, key);
+    const GPUVAddr program_va = kepler_compute->regs.code_loc.Address() + qmd.program_start;
+    if (kepler_compute->IsNativeMode() && entry.pipeline != nullptr) {
+        if (const auto program_device_addr = gpu_memory->GpuToCpuAddress(program_va)) {
+            struct PublishedSchemaSlot {
+                const ComputePipeline* pipeline{};
+                u64 unique_hash{};
+                u64 asid{};
+                GPUVAddr program_va{};
+                DAddr program_device_addr{};
+                u64 code_epoch{};
+                u32 rebuilds{};
+            };
+            thread_local std::array<PublishedSchemaSlot, 256> published_schemas{};
+            const u64 asid = static_cast<u64>(gpu_memory->GetID());
+            const u64 code_epoch = code_invalidation_epoch.load(std::memory_order_relaxed);
+            const size_t cache_idx =
+                static_cast<size_t>((program_va >> 4) ^ (key.unique_hash >> 8)) & 255U;
+            auto& cached = published_schemas[cache_idx];
+            if (cached.pipeline != entry.pipeline.get() || cached.unique_hash != key.unique_hash ||
+                cached.asid != asid || cached.program_va != program_va ||
+                cached.program_device_addr != *program_device_addr ||
+                cached.code_epoch != code_epoch || cached.rebuilds != entry.rebuilds) [[unlikely]] {
+                Tegra::Engines::FrontComputeWriteRegistry::Get().Publish(
+                    asid, program_va, *program_device_addr,
+                    BuildFrontProgramWriteSchema(entry.pipeline->Info(), entry.null_pointer_slots));
+                cached = {entry.pipeline.get(), key.unique_hash, asid, program_va,
+                          *program_device_addr, code_epoch, entry.rebuilds};
+            }
+        }
+    }
+    return entry.Get(kepler_compute->IsNativeMode(), program_va, key);
 }
 
 void PipelineCache::LoadDiskResources(u64 title_id, std::stop_token stop_loading,

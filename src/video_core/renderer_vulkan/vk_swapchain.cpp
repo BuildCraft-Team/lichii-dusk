@@ -17,6 +17,7 @@
 #include <android/api-level.h>
 #endif
 
+#include "video_core/vulkan_common/streamline_build.h"
 #include "common/display_hdr.h"
 #include "common/logging.h"
 #include "common/settings.h"

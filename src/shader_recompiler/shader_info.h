@@ -383,6 +383,9 @@ struct Info {
     /// Native global accesses whose pointer is chosen at run time: every storage buffer descriptor
     /// is a candidate and its bound length (not an NVN size word) limits the range.
     bool native_global_bounds{};
+    /// A global store or atomic fell back to route 0 (every bound buffer) or stores_global_memory
+    /// without a narrow route, so any bound storage buffer may be written.
+    bool has_unrouted_global_write{false};
     bool uses_atomic_image_u32{};
     bool uses_shadow_lod{};
     bool uses_rescaling_uniform{};

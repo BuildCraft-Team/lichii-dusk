@@ -156,6 +156,7 @@ std::optional<VideoCore::GameDlssProbe> DlssNetworkProbe::Probe(VkImageView inpu
         return result;
     }
     scheduler.RequestOutsideRenderPassOperationContext();
+    scheduler.InvalidateComputePipeline();
     descriptor_queue.Acquire(scheduler, 3);
     descriptor_queue.AddSampledImage(input, *sampler);
     descriptor_queue.AddSampledImage(output, *sampler);

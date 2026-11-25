@@ -142,6 +142,9 @@ struct StorageInfo {
     StorageBufferSet unbounded_writes;
     /// A store or atomic stayed global without a buffer: it may land in any written buffer
     bool untracked_writes{};
+    /// A multi-candidate global store or atomic could not bind all candidates and fell back to
+    /// route 0 (every bound storage buffer).
+    bool unrouted_writes{};
     /// Set while loads through one loaded pointer are rebased (Environment::RebasesLoadedPointers)
     const Dominance* dominance{};
 };
@@ -1746,6 +1749,8 @@ bool CollectStorageBuffers(IR::Block& block, IR::Inst& inst, StorageInfo& info, 
                 info.native_runtime_bounds = true;
                 if (all_bound) {
                     info.routed.push_back(std::move(routed));
+                } else if (IsGlobalMemoryWrite(inst)) {
+                    info.unrouted_writes = true;
                 }
                 return true;
             }
@@ -2470,6 +2475,8 @@ void GlobalMemoryToStorageBufferPass(Environment& env, IR::Program& program,
                                       info.set.size(), max_ssbos);
     }
     program.info.native_global_bounds |= info.native_runtime_bounds;
+    program.info.has_unrouted_global_write |=
+        info.untracked_writes || info.unrouted_writes || program.info.stores_global_memory;
     // Store extents, before the accesses are rebased (the analysis reads the guest addresses).
     // None while a store stays global: the backend routes it to the descriptor whose pointer is the
     // closest one at or below the address, which need not be one of the store's candidates.
@@ -2522,12 +2529,22 @@ void GlobalMemoryToStorageBufferPass(Environment& env, IR::Program& program,
                 }
             }
         }
+        const bool is_write{IsGlobalMemoryWrite(*routed.inst)};
         if (routed.buffers.size() == info.set.size()) {
+            if (is_write) {
+                program.info.has_unrouted_global_write = true;
+            }
             continue;
         }
         std::vector<u32> buffers;
         for (const StorageBufferAddr& buffer : routed.buffers) {
-            buffers.push_back(static_cast<u32>(info.set.index_of(info.set.find(buffer))));
+            const u32 idx{static_cast<u32>(info.set.index_of(info.set.find(buffer)))};
+            buffers.push_back(idx);
+            if (is_write) {
+                auto& desc = program.info.storage_buffers_descriptors[idx];
+                desc.is_written = true;
+                desc.write_extent = {};
+            }
         }
         const auto [route, inserted] = route_indices.try_emplace(
             buffers, static_cast<u32>(program.global_memory_routes.size()));
@@ -2563,6 +2580,7 @@ size_t StorageBufferLimit(const HostTranslateInfo& host_info) {
 std::vector<u32> JoinStorageInfo(Info& base, Info& source, size_t limit) {
     base.requires_coherent_global_memory |= source.requires_coherent_global_memory;
     base.native_global_bounds |= source.native_global_bounds;
+    base.has_unrouted_global_write |= source.has_unrouted_global_write;
     auto& descriptors = base.storage_buffers_descriptors;
     std::vector<u32> bindings;
     for (auto& desc : source.storage_buffers_descriptors) {

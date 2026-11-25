@@ -29,7 +29,7 @@ namespace {
 using namespace Common::Literals;
 
 // Maximum potential alignment of a Vulkan buffer
-constexpr VkDeviceSize MAX_ALIGNMENT = 256;
+constexpr VkDeviceSize MAX_ALIGNMENT = StagingBufferPool::MAX_ALIGNMENT;
 
 // Stream buffer size in bytes
 // *NIX drivers are more sensitive to increased buffers for streaming.
@@ -114,6 +114,7 @@ StagingBufferPool::StagingBufferPool(const Device& device_, MemoryAllocator& mem
         stream_ci.usage |= VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
     }
     stream_buffer = memory_allocator.CreateBuffer(stream_ci, MemoryUsage::Stream);
+    stream_buffer_handle = *stream_buffer;
     if (device.NamesObjects()) {
         stream_buffer.SetObjectNameEXT("Stream Buffer");
     }
@@ -122,16 +123,12 @@ StagingBufferPool::StagingBufferPool(const Device& device_, MemoryAllocator& mem
     }
     stream_pointer = stream_buffer.Mapped();
     ASSERT_MSG(!stream_pointer.empty(), "Stream buffer must be host visible!");
+    region_is_pow2 = std::has_single_bit(region_size);
+    region_shift = region_is_pow2 ? static_cast<u32>(std::countr_zero(region_size)) : 0;
+    UpdateRegionEndLimit();
 }
 
 StagingBufferPool::~StagingBufferPool() = default;
-
-StagingBufferRef StagingBufferPool::Request(size_t size, MemoryUsage usage, bool deferred) {
-    if (!deferred && usage == MemoryUsage::Upload && size <= region_size) {
-        return GetStreamBuffer(size);
-    }
-    return GetStagingBuffer(size, usage, deferred);
-}
 
 void StagingBufferPool::FreeDeferred(StagingBufferRef& ref) {
     StagingBuffers& cache_level = GetCache(ref.usage)[ref.log2_level];
@@ -149,7 +146,7 @@ void StagingBufferPool::TickFrame() {
     ReleaseCache(MemoryUsage::Download);
 }
 
-StagingBufferRef StagingBufferPool::GetStreamBuffer(size_t size) {
+StagingBufferRef StagingBufferPool::GetStreamBufferSlow(size_t size) {
     if (AreRegionsActive(Region(free_iterator) + 1,
                          (std::min)(Region(iterator + size) + 1, NUM_SYNCS))) {
         // Avoid waiting for the previous usages to be free
@@ -170,13 +167,15 @@ StagingBufferRef StagingBufferPool::GetStreamBuffer(size_t size) {
 
         if (AreRegionsActive(0, Region(size) + 1)) {
             // Avoid waiting for the previous usages to be free
+            region_end_limit = 0;
             return GetStagingBuffer(size, MemoryUsage::Upload);
         }
     }
     const size_t offset = iterator;
     iterator = Common::AlignUp(iterator + size, MAX_ALIGNMENT);
+    UpdateRegionEndLimit();
     return StagingBufferRef{
-        .buffer = *stream_buffer,
+        .buffer = stream_buffer_handle,
         .device_address = stream_buffer_address,
         .offset = static_cast<VkDeviceSize>(offset),
         .mapped_span = stream_pointer.subspan(offset, size),
@@ -288,8 +287,9 @@ StagingBufferRef StagingBufferPool::CreateStagingBuffer(size_t size, MemoryUsage
         const size_t offset = iterator;
         free_iterator = (std::max)(free_iterator, offset + size);
         iterator = Common::AlignUp(offset + size, MAX_ALIGNMENT);
+        region_end_limit = 0;
         return StagingBufferRef{
-            .buffer = *stream_buffer,
+            .buffer = stream_buffer_handle,
             .device_address = stream_buffer_address,
             .offset = static_cast<VkDeviceSize>(offset),
             .mapped_span = stream_pointer.subspan(offset, size),

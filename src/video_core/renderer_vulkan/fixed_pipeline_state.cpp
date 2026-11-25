@@ -9,6 +9,9 @@
 #include <bit>
 #include <numeric>
 #include <ranges>
+#if defined(__AVX2__) || defined(__SSE2__) || defined(_M_X64) || (defined(_M_IX86_FP) && _M_IX86_FP >= 2)
+#include <immintrin.h>
+#endif
 #include "common/cityhash.h"
 #include "common/common_types.h"
 #include "common/settings.h"
@@ -103,122 +106,239 @@ void RefreshXfbState(VideoCommon::TransformFeedbackState& state, const Maxwell& 
 } // Anonymous namespace
 
 u64 FixedPipelineState::DynamicAttributeTypes(const Maxwell& regs) noexcept {
-    static constexpr std::array LUT{
-        0u, // Invalid
-        1u, // SignedNorm
-        1u, // UnsignedNorm
-        2u, // SignedInt
-        3u, // UnsignedInt
-        1u, // UnsignedScaled
-        1u, // SignedScaled
-        1u, // Float
-    };
     const auto& attrs = regs.vertex_attrib_format;
+    static_assert(Maxwell::NumVertexAttributes == 32);
+    static_assert(sizeof(attrs) == 32 * sizeof(u32));
+#if defined(__AVX2__)
+    const auto* const raw = reinterpret_cast<const __m256i*>(attrs.data());
+    const __m256i zero = _mm256_setzero_si256();
+    const __m256i c40 = _mm256_set1_epi32(0x40);
+    const __m256i c7 = _mm256_set1_epi32(7);
+    const __m256i c3 = _mm256_set1_epi32(3);
+    const __m256i c4 = _mm256_set1_epi32(4);
+    u32 lo = 0;
+    u32 hi = 0;
+    for (int g = 0; g < 4; ++g) {
+        const __m256i v = _mm256_loadu_si256(raw + g);
+        const __m256i not_const = _mm256_cmpeq_epi32(_mm256_and_si256(v, c40), zero);
+        const __m256i t = _mm256_and_si256(_mm256_srli_epi32(v, 27), c7);
+        const __m256i is_3 = _mm256_cmpeq_epi32(t, c3);
+        const __m256i is_4 = _mm256_cmpeq_epi32(t, c4);
+        const __m256i is_0 = _mm256_cmpeq_epi32(t, zero);
+        const __m256i b1 = _mm256_and_si256(_mm256_or_si256(is_3, is_4), not_const);
+        const __m256i b0 = _mm256_andnot_si256(_mm256_or_si256(is_0, is_3), not_const);
+        lo |= static_cast<u32>(_mm256_movemask_ps(_mm256_castsi256_ps(b0))) << (g * 8);
+        hi |= static_cast<u32>(_mm256_movemask_ps(_mm256_castsi256_ps(b1))) << (g * 8);
+    }
+#if defined(__BMI2__)
+    return _pdep_u64(lo, 0x5555555555555555ULL) | _pdep_u64(hi, 0xAAAAAAAAAAAAAAAAULL);
+#else
+    const auto spread = [](u32 x) noexcept -> u64 {
+        u64 v = x;
+        v = (v | (v << 16)) & 0x0000FFFF0000FFFFULL;
+        v = (v | (v << 8)) & 0x00FF00FF00FF00FFULL;
+        v = (v | (v << 4)) & 0x0F0F0F0F0F0F0F0FULL;
+        v = (v | (v << 2)) & 0x3333333333333333ULL;
+        v = (v | (v << 1)) & 0x5555555555555555ULL;
+        return v;
+    };
+    return spread(lo) | (spread(hi) << 1);
+#endif
+#elif defined(__SSE2__) || defined(_M_X64) || (defined(_M_IX86_FP) && _M_IX86_FP >= 2)
+    const auto* const raw = reinterpret_cast<const __m128i*>(attrs.data());
+    const __m128i zero = _mm_setzero_si128();
+    const __m128i c40 = _mm_set1_epi32(0x40);
+    const __m128i c7 = _mm_set1_epi32(7);
+    const __m128i c3 = _mm_set1_epi32(3);
+    const __m128i c4 = _mm_set1_epi32(4);
+    u32 lo = 0;
+    u32 hi = 0;
+    for (int g = 0; g < 8; ++g) {
+        const __m128i v = _mm_loadu_si128(raw + g);
+        const __m128i not_const = _mm_cmpeq_epi32(_mm_and_si128(v, c40), zero);
+        const __m128i t = _mm_and_si128(_mm_srli_epi32(v, 27), c7);
+        const __m128i is_3 = _mm_cmpeq_epi32(t, c3);
+        const __m128i is_4 = _mm_cmpeq_epi32(t, c4);
+        const __m128i is_0 = _mm_cmpeq_epi32(t, zero);
+        const __m128i b1 = _mm_and_si128(_mm_or_si128(is_3, is_4), not_const);
+        const __m128i b0 = _mm_andnot_si128(_mm_or_si128(is_0, is_3), not_const);
+        lo |= static_cast<u32>(_mm_movemask_ps(_mm_castsi128_ps(b0))) << (g * 4);
+        hi |= static_cast<u32>(_mm_movemask_ps(_mm_castsi128_ps(b1))) << (g * 4);
+    }
+    const auto spread = [](u32 x) noexcept -> u64 {
+        u64 v = x;
+        v = (v | (v << 16)) & 0x0000FFFF0000FFFFULL;
+        v = (v | (v << 8)) & 0x00FF00FF00FF00FFULL;
+        v = (v | (v << 4)) & 0x0F0F0F0F0F0F0F0FULL;
+        v = (v | (v << 2)) & 0x3333333333333333ULL;
+        v = (v | (v << 1)) & 0x5555555555555555ULL;
+        return v;
+    };
+    return spread(lo) | (spread(hi) << 1);
+#else
+    constexpr u32 PACKED_LUT = 0x5794U;
     u64 types = 0;
     for (size_t i = 0; i < Maxwell::NumVertexAttributes; ++i) {
-        const u32 mask = attrs[i].constant != 0 ? 0 : 3;
-        const u32 type = LUT[static_cast<size_t>(attrs[i].type.Value())];
-        types |= static_cast<u64>(type & mask) << (i * 2);
+        const u32 hex = attrs[i].hex;
+        const u32 mask = (hex & 0x40U) != 0 ? 0U : 3U;
+        const u32 t = (hex >> 27) & 7U;
+        const u32 type = (PACKED_LUT >> (t * 2U)) & mask;
+        types |= static_cast<u64>(type) << (i * 2U);
     }
     return types;
+#endif
 }
 
-void FixedPipelineState::Refresh(Tegra::Engines::Maxwell3D& maxwell3d, DynamicFeatures& features) {
+void FixedPipelineState::Refresh(Tegra::Engines::Maxwell3D& maxwell3d, DynamicFeatures& features,
+                                 RefreshCache* cache, u8 pdirty) {
+    if (!features.precomputed_ready) [[unlikely]] {
+        features.InitPrecomputed();
+    }
     const Maxwell& regs = maxwell3d.regs;
     const auto topology_ = maxwell3d.draw_manager.draw_state.topology;
-
-    driver_id = features.driver_id;
-    driver_version = features.driver_version;
-
-    raw1 = 0;
-    extended_dynamic_state.Assign(features.has_extended_dynamic_state ? 1 : 0);
-    extended_dynamic_state_2.Assign(features.has_extended_dynamic_state_2 ? 1 : 0);
-    extended_dynamic_state_2_logic_op.Assign(features.has_extended_dynamic_state_2_logic_op ? 1 : 0);
-    extended_dynamic_state_3_blend.Assign(features.has_extended_dynamic_state_3_blend ? 1 : 0);
-    extended_dynamic_state_3_enables.Assign(features.has_extended_dynamic_state_3_enables ? 1 : 0);
-    color_write_enable_dynamic.Assign(features.has_color_write_enable ? 1 : 0);
-    dynamic_vertex_input.Assign(features.has_dynamic_vertex_input ? 1 : 0);
-    xfb_enabled.Assign(regs.transform_feedback_enabled != 0);
-    ndc_minus_one_to_one.Assign(regs.depth_mode == Maxwell::DepthMode::MinusOneToOne ? 1 : 0);
-    polygon_mode.Assign(PackPolygonMode(regs.polygon_mode_front));
-    tessellation_primitive.Assign(static_cast<u32>(regs.tessellation.params.domain_type.Value()));
-    tessellation_spacing.Assign(static_cast<u32>(regs.tessellation.params.spacing.Value()));
-    tessellation_clockwise.Assign(regs.tessellation.params.output_primitives.Value() ==
-                                  Maxwell::Tessellation::OutputPrimitives::Triangles_CW);
-    // The field holds 1..32 points; an unset (0) or oversized register would wrap or truncate.
-    patch_control_points_minus_one.Assign(std::clamp<u32>(regs.patch_vertices, 1, 32) - 1);
     const bool can_collapse_topology_class =
         features.has_extended_dynamic_state && features.has_extended_dynamic_state_2;
-    topology.Assign(can_collapse_topology_class
-                        ? TOPOLOGY_CLASS_REPRESENTATIVE_LUT[static_cast<size_t>(topology_)]
-                        : topology_);
-    msaa_mode.Assign(regs.anti_alias_samples_mode);
-    attachment0_dual_source_blend.Assign(ComputeAttachment0DualSourceBlend(regs) ? 1 : 0);
+    const auto resolved_topology =
+        can_collapse_topology_class
+            ? TOPOLOGY_CLASS_REPRESENTATIVE_LUT[static_cast<size_t>(topology_)]
+            : topology_;
 
-    raw2 = 0;
-
-    const auto test_func =
-        regs.alpha_test_enabled != 0 ? regs.alpha_test_func : Maxwell::ComparisonOp::Always_GL;
-    alpha_test_func.Assign(PackComparisonOp(test_func));
-    early_z.Assign(regs.mandated_early_z != 0 ? 1 : 0);
-    depth_enabled.Assign(regs.zeta_enable != 0 ? 1 : 0);
-    depth_format.Assign(static_cast<u32>(regs.zeta.format));
-    y_negate.Assign(regs.window_origin.mode != Maxwell::WindowOrigin::Mode::UpperLeft ? 1 : 0);
-
-    bool use_last_provoking_vertex = false;
-    const bool provoking_vertex_available = features.has_provoking_vertex;
-    const bool supports_first_mode = features.has_provoking_vertex_first_mode;
-    const bool supports_last_mode = features.has_provoking_vertex_last_mode;
-    const bool transform_feedback_active = regs.transform_feedback_enabled != 0;
-    const bool tf_preserves_provoking_vertex = features.has_provoking_vertex_tf_preserve;
-
-    if (provoking_vertex_available && (supports_first_mode || supports_last_mode)) {
-        use_last_provoking_vertex = regs.provoking_vertex == Maxwell::ProvokingVertex::Last;
-
-        if (transform_feedback_active && !tf_preserves_provoking_vertex) {
-            use_last_provoking_vertex = false;
+    const u8 shadow_before = [](const auto& dirty) noexcept -> u8 {
+        if constexpr (requires { dirty.pipeline_dirty_shadow; }) {
+            return dirty.pipeline_dirty_shadow;
+        } else {
+            return VideoCommon::PipeDirty::All;
         }
+    }(maxwell3d.dirty);
 
-        if (use_last_provoking_vertex && !supports_last_mode) {
-            use_last_provoking_vertex = false;
-        } else if (!use_last_provoking_vertex && !supports_first_mode) {
-            use_last_provoking_vertex = true;
+    if ((pdirty & VideoCommon::PipeDirty::Core) != 0) {
+        driver_id = features.driver_id;
+        driver_version = features.driver_version;
+
+        raw1 = features.fixed_features_raw1;
+        xfb_enabled.Assign(regs.transform_feedback_enabled != 0);
+        ndc_minus_one_to_one.Assign(regs.depth_mode == Maxwell::DepthMode::MinusOneToOne ? 1 : 0);
+        polygon_mode.Assign(PackPolygonMode(regs.polygon_mode_front));
+        tessellation_primitive.Assign(
+            static_cast<u32>(regs.tessellation.params.domain_type.Value()));
+        tessellation_spacing.Assign(static_cast<u32>(regs.tessellation.params.spacing.Value()));
+        tessellation_clockwise.Assign(regs.tessellation.params.output_primitives.Value() ==
+                                      Maxwell::Tessellation::OutputPrimitives::Triangles_CW);
+        // The field holds 1..32 points; an unset (0) or oversized register would wrap or truncate.
+        patch_control_points_minus_one.Assign(std::clamp<u32>(regs.patch_vertices, 1, 32) - 1);
+        topology.Assign(resolved_topology);
+        msaa_mode.Assign(regs.anti_alias_samples_mode);
+        attachment0_dual_source_blend.Assign(ComputeAttachment0DualSourceBlend(regs) ? 1 : 0);
+
+        raw2 = 0;
+
+        const auto test_func =
+            regs.alpha_test_enabled != 0 ? regs.alpha_test_func : Maxwell::ComparisonOp::Always_GL;
+        alpha_test_func.Assign(PackComparisonOp(test_func));
+        early_z.Assign(regs.mandated_early_z != 0 ? 1 : 0);
+        depth_enabled.Assign(regs.zeta_enable != 0 ? 1 : 0);
+        depth_format.Assign(static_cast<u32>(regs.zeta.format));
+        y_negate.Assign(regs.window_origin.mode != Maxwell::WindowOrigin::Mode::UpperLeft ? 1 : 0);
+
+        const u32 is_last = regs.provoking_vertex == Maxwell::ProvokingVertex::Last ? 1u : 0u;
+        const u32 tf_active = regs.transform_feedback_enabled != 0 ? 1u : 0u;
+        provoking_vertex_last.Assign(features.provoking_lut[is_last][tf_active]);
+        conservative_raster_enable.Assign(regs.conservative_raster_enable != 0 ? 1 : 0);
+        smooth_lines.Assign(regs.line_anti_alias_enable != 0 ? 1 : 0);
+        alpha_to_coverage_enabled.Assign(
+            regs.anti_alias_alpha_control.alpha_to_coverage != 0 ? 1 : 0);
+        alpha_to_one_enabled.Assign(regs.anti_alias_alpha_control.alpha_to_one != 0 ? 1 : 0);
+        app_stage.Assign(maxwell3d.engine_state);
+
+        depth_bounds_min = static_cast<u32>(regs.depth_bounds[0]);
+        depth_bounds_max = static_cast<u32>(regs.depth_bounds[1]);
+
+        line_stipple_factor = regs.line_stipple_params.factor;
+        line_stipple_pattern = regs.line_stipple_params.pattern;
+
+        // The reference is part of the pipeline only while the test compares with it: title 1
+        // animates the register with the test off (text fading in and out), which made a new
+        // pipeline, translated on the GPU thread, for every value (~84% of its runtime pipelines).
+        // Other titles fade with the test on, moving the reference by less than one step of 8-bit
+        // alpha per frame. Rounding it to 1/255 keeps those fades to one pipeline per step that
+        // the textures can tell apart, instead of one per frame and a new set every run.
+        const u32 packed_alpha_test = alpha_test_func.Value();
+        alpha_test_ref = packed_alpha_test != PackComparisonOp(Maxwell::ComparisonOp::Never_GL) &&
+                                 packed_alpha_test !=
+                                     PackComparisonOp(Maxwell::ComparisonOp::Always_GL)
+                             ? std::bit_cast<u32>(std::round(regs.alpha_test_ref * 255.0f) / 255.0f)
+                             : 0;
+        point_size = std::bit_cast<u32>(regs.point_size);
+    } else {
+        topology.Assign(resolved_topology);
+        app_stage.Assign(maxwell3d.engine_state);
+        if ((pdirty & VideoCommon::PipeDirty::Blend) != 0) {
+            attachment0_dual_source_blend.Assign(ComputeAttachment0DualSourceBlend(regs) ? 1 : 0);
         }
     }
 
-    provoking_vertex_last.Assign(use_last_provoking_vertex ? 1 : 0);
-    conservative_raster_enable.Assign(regs.conservative_raster_enable != 0 ? 1 : 0);
-    smooth_lines.Assign(regs.line_anti_alias_enable != 0 ? 1 : 0);
-    alpha_to_coverage_enabled.Assign(regs.anti_alias_alpha_control.alpha_to_coverage != 0 ? 1 : 0);
-    alpha_to_one_enabled.Assign(regs.anti_alias_alpha_control.alpha_to_one != 0 ? 1 : 0);
-    app_stage.Assign(maxwell3d.engine_state);
-
-    depth_bounds_min = static_cast<u32>(regs.depth_bounds[0]);
-    depth_bounds_max = static_cast<u32>(regs.depth_bounds[1]);
-
-    line_stipple_factor = regs.line_stipple_params.factor;
-    line_stipple_pattern = regs.line_stipple_params.pattern;
-
-    for (size_t i = 0; i < regs.rt.size(); ++i) {
-        color_formats[i] = static_cast<u8>(regs.rt[i].format);
+    if ((pdirty & VideoCommon::PipeDirty::ColorFormats) != 0) {
+        for (size_t i = 0; i < regs.rt.size(); ++i) {
+            color_formats[i] = static_cast<u8>(regs.rt[i].format);
+        }
     }
-    // The reference is part of the pipeline only while the test compares with it: title 1
-    // animates the register with the test off (text fading in and out), which made a new
-    // pipeline, translated on the GPU thread, for every value (~84% of its runtime pipelines).
-    // Other titles fade with the test on, moving the reference by less than one step of 8-bit
-    // alpha per frame. Rounding it to 1/255 keeps those fades to one pipeline per step that
-    // the textures can tell apart, instead of one per frame and a new set every run.
-    const u32 packed_alpha_test = alpha_test_func.Value();
-    alpha_test_ref = packed_alpha_test != PackComparisonOp(Maxwell::ComparisonOp::Never_GL) &&
-                             packed_alpha_test != PackComparisonOp(Maxwell::ComparisonOp::Always_GL)
-                         ? std::bit_cast<u32>(std::round(regs.alpha_test_ref * 255.0f) / 255.0f)
-                         : 0;
-    point_size = std::bit_cast<u32>(regs.point_size);
 
-    if (maxwell3d.dirty.flags[Dirty::VertexInput]) {
+    const bool vi_dirty =
+        (pdirty & VideoCommon::PipeDirty::VertexInput) != 0 || maxwell3d.dirty.flags[Dirty::VertexInput];
+    if (vi_dirty) {
         if (features.has_dynamic_vertex_input) {
             // Dirty flag will be reset by the command buffer update
-            attribute_types = DynamicAttributeTypes(regs);
+            static_assert(sizeof(regs.vertex_attrib_format) ==
+                          Maxwell::NumVertexAttributes * sizeof(u32));
+            bool updated_incremental = false;
+            if (cache != nullptr && cache->has_attrs &&
+                (shadow_before & VideoCommon::PipeDirty::VertexInput) == 0 &&
+                maxwell3d.dirty.flags[Dirty::VertexInput]) {
+                static constexpr size_t attr_bit = Dirty::VertexAttribute0;
+                static constexpr size_t attr_word = attr_bit / 64;
+                static constexpr size_t attr_shift = attr_bit % 64;
+                u32 attr_dirty;
+                if constexpr (attr_shift + 32 <= 64) {
+                    attr_dirty =
+                        static_cast<u32>(maxwell3d.dirty.flags.Word(attr_word) >> attr_shift);
+                } else {
+                    const u64 lo = maxwell3d.dirty.flags.Word(attr_word) >> attr_shift;
+                    const u64 hi = maxwell3d.dirty.flags.Word(attr_word + 1) << (64 - attr_shift);
+                    attr_dirty = static_cast<u32>(lo | hi);
+                }
+                if (attr_dirty != 0 && std::popcount(attr_dirty) <= 4) {
+                    constexpr u32 PACKED_LUT = 0x5794U;
+                    u64 types = cache->last_attr_types;
+                    for (u32 m = attr_dirty; m != 0; m &= m - 1) {
+                        const size_t i = static_cast<size_t>(std::countr_zero(m));
+                        const u32 hex = regs.vertex_attrib_format[i].hex;
+                        cache->last_attrs[i] = hex;
+                        const u32 mask = (hex & 0x40U) != 0 ? 0U : 3U;
+                        const u32 t = (hex >> 27) & 7U;
+                        const u32 type = (PACKED_LUT >> (t * 2U)) & mask;
+                        const u32 shift = static_cast<u32>(i * 2U);
+                        types = (types & ~(u64{3} << shift)) | (u64{type} << shift);
+                    }
+                    cache->last_attr_types = types;
+                    attribute_types = types;
+                    updated_incremental = true;
+                }
+            }
+            if (!updated_incremental) {
+                if (cache != nullptr && cache->has_attrs &&
+                    std::memcmp(cache->last_attrs.data(), regs.vertex_attrib_format.data(),
+                                sizeof(cache->last_attrs)) == 0) [[likely]] {
+                    attribute_types = cache->last_attr_types;
+                } else {
+                    attribute_types = DynamicAttributeTypes(regs);
+                    if (cache != nullptr) {
+                        std::memcpy(cache->last_attrs.data(), regs.vertex_attrib_format.data(),
+                                    sizeof(cache->last_attrs));
+                        cache->last_attr_types = attribute_types;
+                        cache->has_attrs = true;
+                    }
+                }
+            }
         } else {
             maxwell3d.dirty.flags[Dirty::VertexInput] = false;
             enabled_divisors = 0;
@@ -239,49 +359,263 @@ void FixedPipelineState::Refresh(Tegra::Engines::Maxwell3D& maxwell3d, DynamicFe
             }
         }
     }
-    if (maxwell3d.dirty.flags[Dirty::ViewportSwizzles]) {
+    if ((pdirty & VideoCommon::PipeDirty::ViewportSwizzles) != 0 ||
+        maxwell3d.dirty.flags[Dirty::ViewportSwizzles]) {
         maxwell3d.dirty.flags[Dirty::ViewportSwizzles] = false;
         const auto& transform = regs.viewport_transform;
         std::ranges::transform(transform, viewport_swizzles.begin(), [](const auto& viewport) {
             return static_cast<u16>(viewport.swizzle.raw);
         });
     }
-    dynamic_state.raw1 = 0;
-    dynamic_state.raw2 = 0;
-    if (!extended_dynamic_state) {
-        dynamic_state.Refresh(regs);
-        std::ranges::transform(regs.vertex_streams, vertex_strides.begin(), [](const auto& array) {
-            return static_cast<u16>(array.stride.Value());
-        });
+    if ((pdirty & VideoCommon::PipeDirty::DynState) != 0) {
+        dynamic_state.raw1 = 0;
+        dynamic_state.raw2 = 0;
+        if (!extended_dynamic_state) {
+            dynamic_state.Refresh(regs);
+            std::ranges::transform(regs.vertex_streams, vertex_strides.begin(),
+                                   [](const auto& array) {
+                                       return static_cast<u16>(array.stride.Value());
+                                   });
+        }
+        if (!extended_dynamic_state_2_logic_op) {
+            dynamic_state.Refresh2(regs, topology_, extended_dynamic_state_2);
+        }
+    } else if (!extended_dynamic_state_2) {
+        dynamic_state.Refresh2(regs, topology_, false);
     }
-    if (!extended_dynamic_state_2_logic_op) {
-        dynamic_state.Refresh2(regs, topology_, extended_dynamic_state_2);
-    }
-    if (!extended_dynamic_state_3_blend) {
-        // Always rebuilt: a blend register written without raising Dirty::Blending (native
-        // Switch 2 command paths) left a stale state in the key (Ocarina forest fog drawn
-        // without blending = black screen on GPUs without dynamic blend state, e.g. AMD).
-        {
-            maxwell3d.dirty.flags[Dirty::Blending] = false;
-            for (size_t index = 0; index < attachments.size(); ++index) {
-                attachments[index].Refresh(regs, index);
-                auto& attachment = attachments[index];
-                if (color_write_enable_dynamic && attachment.mask_r == 0 &&
-                    attachment.mask_g == 0 && attachment.mask_b == 0 &&
-                    attachment.mask_a == 0) {
-                    attachment.mask_r.Assign(1);
-                    attachment.mask_g.Assign(1);
-                    attachment.mask_b.Assign(1);
-                    attachment.mask_a.Assign(1);
+    if (!extended_dynamic_state_3_blend && (pdirty & VideoCommon::PipeDirty::Blend) != 0) {
+        // Always validated against raw guest blend registers (never gated solely on
+        // Dirty::Blending: native Switch 2 paths can write blend registers without raising it).
+        maxwell3d.dirty.flags[Dirty::Blending] = false;
+        static_assert(Maxwell::NumRenderTargets == 8);
+        static_assert(sizeof(regs.blend.enable) == 32);
+        static_assert(sizeof(regs.color_mask) == 32);
+        const bool color_write_dyn = features.has_color_write_enable;
+        const bool color_mask_common = regs.color_mask_common != 0;
+        const bool blend_per_target = regs.blend_per_target_enabled != 0;
+        const bool iterated_squashed =
+            !blend_per_target && regs.iterated_blend.enable != 0 &&
+            static_cast<bool>(Settings::values.use_squashed_iterated_blend);
+        const u32 blend_ctrl = (color_mask_common ? 1U : 0U) | (blend_per_target ? 2U : 0U) |
+                               (iterated_squashed ? 4U : 0U) | (color_write_dyn ? 8U : 0U);
+        const auto pack_raw_blend = [](const auto& src) noexcept -> RefreshCache::RawBlend {
+            return {
+                static_cast<u32>(src.color_op),     static_cast<u32>(src.alpha_op),
+                static_cast<u32>(src.color_source), static_cast<u32>(src.color_dest),
+                static_cast<u32>(src.alpha_source), static_cast<u32>(src.alpha_dest),
+            };
+        };
+        bool mru_hit = false;
+        if (cache != nullptr && cache->has_blend_mru && cache->last_blend_ctrl == blend_ctrl)
+            [[likely]] {
+            bool raw_match = false;
+#if defined(__AVX2__)
+            const __m256i cur_en =
+                _mm256_loadu_si256(reinterpret_cast<const __m256i*>(regs.blend.enable));
+            const __m256i prev_en = _mm256_loadu_si256(
+                reinterpret_cast<const __m256i*>(cache->last_blend_enable.data()));
+            __m256i diff = _mm256_xor_si256(cur_en, prev_en);
+            if (!color_mask_common) {
+                const __m256i cur_cm =
+                    _mm256_loadu_si256(reinterpret_cast<const __m256i*>(regs.color_mask.data()));
+                const __m256i prev_cm = _mm256_loadu_si256(
+                    reinterpret_cast<const __m256i*>(cache->last_color_mask.data()));
+                diff = _mm256_or_si256(diff, _mm256_xor_si256(cur_cm, prev_cm));
+                raw_match = _mm256_testz_si256(diff, diff) != 0;
+            } else {
+                raw_match = _mm256_testz_si256(diff, diff) != 0 &&
+                            regs.color_mask[0].raw == cache->last_color_mask[0];
+            }
+#else
+            raw_match = std::memcmp(regs.blend.enable, cache->last_blend_enable.data(),
+                                    sizeof(cache->last_blend_enable)) == 0 &&
+                        (color_mask_common
+                             ? (regs.color_mask[0].raw == cache->last_color_mask[0])
+                             : (std::memcmp(regs.color_mask.data(), cache->last_color_mask.data(),
+                                            sizeof(cache->last_color_mask)) == 0));
+#endif
+            if (raw_match) [[likely]] {
+                const u32 prev_mask = cache->last_blend_enable_mask;
+                if (prev_mask == 0 || iterated_squashed) {
+                    attachments = cache->last_blend_attachments;
+                    mru_hit = true;
+                } else if (!blend_per_target) {
+                    if (pack_raw_blend(regs.blend) == cache->last_common_blend) [[likely]] {
+                        attachments = cache->last_blend_attachments;
+                        mru_hit = true;
+                    }
+                } else {
+                    bool match = true;
+                    for (u32 mask = prev_mask; mask != 0; mask &= mask - 1) {
+                        const size_t idx = static_cast<size_t>(std::countr_zero(mask));
+                        if (pack_raw_blend(regs.blend_per_target[idx]) !=
+                            cache->last_per_target_blend[idx]) {
+                            match = false;
+                            break;
+                        }
+                    }
+                    if (match) [[likely]] {
+                        attachments = cache->last_blend_attachments;
+                        mru_hit = true;
+                    }
                 }
             }
         }
+        if (!mru_hit) {
+            bool reused_blend = false;
+            u32 blend_enable_mask = 0;
+            u32 color_mask_bits = 0;
+            u32 blend_flags = 0;
+            RefreshCache::RawBlend raw_common{};
+            std::array<RefreshCache::RawBlend, Maxwell::NumRenderTargets> raw_per_target{};
+            if (cache != nullptr) {
+#if defined(__AVX2__)
+                const __m256i en_vec =
+                    _mm256_loadu_si256(reinterpret_cast<const __m256i*>(regs.blend.enable));
+                const __m256i is_zero = _mm256_cmpeq_epi32(en_vec, _mm256_setzero_si256());
+                blend_enable_mask =
+                    static_cast<u32>(~_mm256_movemask_ps(_mm256_castsi256_ps(is_zero))) & 0xFFU;
+#else
+                for (size_t i = 0; i < Maxwell::NumRenderTargets; ++i) {
+                    blend_enable_mask |= (regs.blend.enable[i] ? 1U : 0U) << i;
+                }
+#endif
+                if (color_mask_common) {
+                    const auto& m = regs.color_mask[0];
+                    const u32 nibble = (m.R ? 1U : 0U) | (m.G ? 2U : 0U) | (m.B ? 4U : 0U) |
+                                       (m.A ? 8U : 0U);
+                    color_mask_bits = nibble * 0x11111111U;
+                } else {
+                    for (size_t i = 0; i < Maxwell::NumRenderTargets; ++i) {
+                        const auto& m = regs.color_mask[i];
+                        const u32 nibble = (m.R ? 1U : 0U) | (m.G ? 2U : 0U) | (m.B ? 4U : 0U) |
+                                           (m.A ? 8U : 0U);
+                        color_mask_bits |= nibble << (i * 4);
+                    }
+                }
+                blend_flags = 1U | (color_write_dyn ? 2U : 0U) |
+                              (blend_enable_mask != 0
+                                   ? ((blend_per_target ? 4U : 0U) | (iterated_squashed ? 8U : 0U))
+                                   : 0U);
+                const bool compare_raw = blend_enable_mask != 0 && !iterated_squashed;
+                if (compare_raw) {
+                    if (!blend_per_target) {
+                        raw_common = pack_raw_blend(regs.blend);
+                    } else {
+                        for (u32 mask = blend_enable_mask; mask != 0; mask &= mask - 1) {
+                            const size_t idx = static_cast<size_t>(std::countr_zero(mask));
+                            raw_per_target[idx] = pack_raw_blend(regs.blend_per_target[idx]);
+                        }
+                    }
+                }
+                const size_t count = cache->blend_count;
+                for (size_t entry = 0; entry < count; ++entry) {
+                    const auto& meta = cache->blend_meta[entry];
+                    if (meta.blend_enable_mask != blend_enable_mask ||
+                        meta.color_mask_bits != color_mask_bits || meta.flags != blend_flags) {
+                        continue;
+                    }
+                    const auto& payload = cache->blend_payloads[entry];
+                    bool matched_entry = false;
+                    if (!compare_raw) {
+                        matched_entry = true;
+                    } else if (!blend_per_target) {
+                        matched_entry = payload.common_blend == raw_common;
+                    } else {
+                        matched_entry = true;
+                        for (u32 mask = blend_enable_mask; mask != 0; mask &= mask - 1) {
+                            const size_t idx = static_cast<size_t>(std::countr_zero(mask));
+                            if (payload.per_target_blend[idx] != raw_per_target[idx]) {
+                                matched_entry = false;
+                                break;
+                            }
+                        }
+                    }
+                    if (matched_entry) {
+                        attachments = payload.attachments;
+                        if (entry != 0) {
+                            std::swap(cache->blend_meta[0], cache->blend_meta[entry]);
+                            std::swap(cache->blend_payloads[0], cache->blend_payloads[entry]);
+                        }
+                        reused_blend = true;
+                        break;
+                    }
+                }
+            }
+            if (!reused_blend) {
+                for (size_t index = 0; index < attachments.size(); ++index) {
+                    attachments[index].Refresh(regs, index);
+                    auto& attachment = attachments[index];
+                    if (color_write_dyn && (attachment.raw & 0xFU) == 0) {
+                        attachment.raw |= 0xFU;
+                    }
+                }
+                if (cache != nullptr) {
+                    size_t slot;
+                    if (cache->blend_count < RefreshCache::BLEND_CACHE_SIZE) {
+                        slot = cache->blend_count++;
+                    } else {
+                        slot = cache->blend_victim;
+                        cache->blend_victim =
+                            static_cast<u8>((slot + 1) & (RefreshCache::BLEND_CACHE_SIZE - 1));
+                    }
+                    cache->blend_meta[slot] = RefreshCache::BlendMeta{
+                        .blend_enable_mask = blend_enable_mask,
+                        .color_mask_bits = color_mask_bits,
+                        .flags = blend_flags,
+                    };
+                    auto& payload = cache->blend_payloads[slot];
+                    if (blend_enable_mask != 0 && !iterated_squashed) {
+                        if (!blend_per_target) {
+                            payload.common_blend = raw_common;
+                        } else {
+                            for (u32 mask = blend_enable_mask; mask != 0; mask &= mask - 1) {
+                                const size_t idx = static_cast<size_t>(std::countr_zero(mask));
+                                payload.per_target_blend[idx] = raw_per_target[idx];
+                            }
+                        }
+                    }
+                    payload.attachments = attachments;
+                }
+            }
+            if (cache != nullptr) {
+                cache->has_blend_mru = true;
+                cache->last_blend_ctrl = blend_ctrl;
+                cache->last_blend_enable_mask = blend_enable_mask;
+                std::memcpy(cache->last_blend_enable.data(), regs.blend.enable,
+                            sizeof(cache->last_blend_enable));
+                if (color_mask_common) {
+                    cache->last_color_mask[0] = regs.color_mask[0].raw;
+                } else {
+                    std::memcpy(cache->last_color_mask.data(), regs.color_mask.data(),
+                                sizeof(cache->last_color_mask));
+                }
+                if (blend_enable_mask != 0 && !iterated_squashed) {
+                    if (!blend_per_target) {
+                        cache->last_common_blend = raw_common;
+                    } else {
+                        for (u32 mask = blend_enable_mask; mask != 0; mask &= mask - 1) {
+                            const size_t idx = static_cast<size_t>(std::countr_zero(mask));
+                            cache->last_per_target_blend[idx] = raw_per_target[idx];
+                        }
+                    }
+                }
+                cache->last_blend_attachments = attachments;
+            }
+        }
     }
-    dynamic_state.Refresh3(regs, features);
-    if (xfb_enabled) {
+    if ((pdirty & VideoCommon::PipeDirty::DynState) != 0 &&
+        (!features.has_dynamic_state3_logic_op_enable ||
+         !features.has_dynamic_state3_depth_clamp_enable ||
+         !features.has_dynamic_state3_line_stipple_enable)) {
+        dynamic_state.Refresh3(regs, features);
+    }
+    if ((pdirty & VideoCommon::PipeDirty::Core) != 0 && xfb_enabled) {
         RefreshXfbState(xfb_state, regs);
     }
-    if (!dynamic_vertex_input && features.has_static_vertex_repack) {
+    if (!dynamic_vertex_input && features.has_static_vertex_repack &&
+        ((pdirty & (VideoCommon::PipeDirty::VertexInput | VideoCommon::PipeDirty::DynState)) != 0 ||
+         maxwell3d.dirty.flags[VideoCommon::Dirty::VertexBuffers])) {
         const u32 repack_mask = VertexRepackMask(regs);
         // Refresh from guest values even when only the stride changed: offsets must not accumulate.
         for (size_t index = 0; index < attributes.size(); ++index) {
@@ -293,50 +627,60 @@ void FixedPipelineState::Refresh(Tegra::Engines::Maxwell3D& maxwell3d, DynamicFe
                 repack_mask, binding, regs.vertex_streams[binding].stride));
         }
     }
+    maxwell3d.dirty.flags[VideoCommon::Dirty::PipelineKeyCore] = false;
+    [](auto& dirty) noexcept {
+        if constexpr (requires { dirty.pipeline_dirty_shadow; }) {
+            dirty.pipeline_dirty_shadow = 0;
+        }
+    }(maxwell3d.dirty);
 }
 
 void FixedPipelineState::BlendingAttachment::Refresh(const Maxwell& regs, size_t index) {
     const auto& mask = regs.color_mask[regs.color_mask_common ? 0 : index];
 
-    raw = 0;
-    mask_r.Assign(mask.R);
-    mask_g.Assign(mask.G);
-    mask_b.Assign(mask.B);
-    mask_a.Assign(mask.A);
+    BlendingAttachment packed{};
+    packed.raw = 0;
+    packed.mask_r.Assign(mask.R);
+    packed.mask_g.Assign(mask.G);
+    packed.mask_b.Assign(mask.B);
+    packed.mask_a.Assign(mask.A);
 
-    // TODO: C++20 Use templated lambda to deduplicate code
     if (!regs.blend.enable[index]) {
+        raw = packed.raw;
         return;
     }
 
     const auto setup_blend = [&]<typename T>(const T& src) {
-        equation_rgb.Assign(PackBlendEquation(src.color_op));
-        equation_a.Assign(PackBlendEquation(src.alpha_op));
-        factor_source_rgb.Assign(PackBlendFactor(src.color_source));
-        factor_dest_rgb.Assign(PackBlendFactor(src.color_dest));
-        factor_source_a.Assign(PackBlendFactor(src.alpha_source));
-        factor_dest_a.Assign(PackBlendFactor(src.alpha_dest));
-        enable.Assign(1);
+        packed.equation_rgb.Assign(PackBlendEquation(src.color_op));
+        packed.equation_a.Assign(PackBlendEquation(src.alpha_op));
+        packed.factor_source_rgb.Assign(PackBlendFactor(src.color_source));
+        packed.factor_dest_rgb.Assign(PackBlendFactor(src.color_dest));
+        packed.factor_source_a.Assign(PackBlendFactor(src.alpha_source));
+        packed.factor_dest_a.Assign(PackBlendFactor(src.alpha_dest));
+        packed.enable.Assign(1);
     };
 
     if (!regs.blend_per_target_enabled) {
         // Temporary workaround for games that use iterated blending
         // even when dynamic blending is off so overrides work with EDS = 0 as well
         if (regs.iterated_blend.enable && Settings::values.use_squashed_iterated_blend) {
-            equation_rgb.Assign(PackBlendEquation(Maxwell::Blend::Equation::Add_GL));
-            equation_a.Assign(PackBlendEquation(Maxwell::Blend::Equation::Add_GL));
-            factor_source_rgb.Assign(PackBlendFactor(Maxwell::Blend::Factor::One_GL));
-            factor_dest_rgb.Assign(PackBlendFactor(Maxwell::Blend::Factor::One_GL));
-            factor_source_a.Assign(
+            packed.equation_rgb.Assign(PackBlendEquation(Maxwell::Blend::Equation::Add_GL));
+            packed.equation_a.Assign(PackBlendEquation(Maxwell::Blend::Equation::Add_GL));
+            packed.factor_source_rgb.Assign(PackBlendFactor(Maxwell::Blend::Factor::One_GL));
+            packed.factor_dest_rgb.Assign(PackBlendFactor(Maxwell::Blend::Factor::One_GL));
+            packed.factor_source_a.Assign(
                 PackBlendFactor(Maxwell::Blend::Factor::OneMinusSourceColor_GL));
-            factor_dest_a.Assign(PackBlendFactor(Maxwell::Blend::Factor::Zero_GL));
-            enable.Assign(1);
+            packed.factor_dest_a.Assign(PackBlendFactor(Maxwell::Blend::Factor::Zero_GL));
+            packed.enable.Assign(1);
+            raw = packed.raw;
             return;
         }
         setup_blend(regs.blend);
+        raw = packed.raw;
         return;
     }
     setup_blend(regs.blend_per_target[index]);
+    raw = packed.raw;
 }
 
 void FixedPipelineState::DynamicState::Refresh(const Maxwell& regs) {
@@ -416,7 +760,7 @@ size_t FixedPipelineState::Hash() const noexcept {
 }
 
 bool FixedPipelineState::operator==(const FixedPipelineState& rhs) const noexcept {
-    return std::memcmp(this, &rhs, Size()) == 0;
+    return raw1 == rhs.raw1 && raw2 == rhs.raw2 && std::memcmp(this, &rhs, Size()) == 0;
 }
 
 u32 FixedPipelineState::PackComparisonOp(Maxwell::ComparisonOp op) noexcept {
@@ -509,22 +853,13 @@ Maxwell::LogicOp::Op FixedPipelineState::UnpackLogicOp(u32 packed) noexcept {
 }
 
 u32 FixedPipelineState::PackBlendEquation(Maxwell::Blend::Equation equation) noexcept {
-    switch (equation) {
-    case Maxwell::Blend::Equation::Add_D3D:
-    case Maxwell::Blend::Equation::Add_GL:
-        return 0;
-    case Maxwell::Blend::Equation::Subtract_D3D:
-    case Maxwell::Blend::Equation::Subtract_GL:
-        return 1;
-    case Maxwell::Blend::Equation::ReverseSubtract_D3D:
-    case Maxwell::Blend::Equation::ReverseSubtract_GL:
-        return 2;
-    case Maxwell::Blend::Equation::Min_D3D:
-    case Maxwell::Blend::Equation::Min_GL:
-        return 3;
-    case Maxwell::Blend::Equation::Max_D3D:
-    case Maxwell::Blend::Equation::Max_GL:
-        return 4;
+    const u32 v = static_cast<u32>(equation);
+    if (v >= 1U && v <= 5U) {
+        return v - 1U;
+    }
+    if (v >= 0x8006U && v <= 0x800BU) {
+        static constexpr std::array<u8, 6> GL_LUT{0, 3, 4, 0, 1, 2};
+        return GL_LUT[v - 0x8006U];
     }
     return 0;
 }
@@ -538,66 +873,26 @@ Maxwell::Blend::Equation FixedPipelineState::UnpackBlendEquation(u32 packed) noe
 }
 
 u32 FixedPipelineState::PackBlendFactor(Maxwell::Blend::Factor factor) noexcept {
-    switch (factor) {
-    case Maxwell::Blend::Factor::Zero_D3D:
-    case Maxwell::Blend::Factor::Zero_GL:
-        return 0;
-    case Maxwell::Blend::Factor::One_D3D:
-    case Maxwell::Blend::Factor::One_GL:
-        return 1;
-    case Maxwell::Blend::Factor::SourceColor_D3D:
-    case Maxwell::Blend::Factor::SourceColor_GL:
-        return 2;
-    case Maxwell::Blend::Factor::OneMinusSourceColor_D3D:
-    case Maxwell::Blend::Factor::OneMinusSourceColor_GL:
-        return 3;
-    case Maxwell::Blend::Factor::SourceAlpha_D3D:
-    case Maxwell::Blend::Factor::SourceAlpha_GL:
-        return 4;
-    case Maxwell::Blend::Factor::OneMinusSourceAlpha_D3D:
-    case Maxwell::Blend::Factor::OneMinusSourceAlpha_GL:
-        return 5;
-    case Maxwell::Blend::Factor::DestAlpha_D3D:
-    case Maxwell::Blend::Factor::DestAlpha_GL:
-        return 6;
-    case Maxwell::Blend::Factor::OneMinusDestAlpha_D3D:
-    case Maxwell::Blend::Factor::OneMinusDestAlpha_GL:
-        return 7;
-    case Maxwell::Blend::Factor::DestColor_D3D:
-    case Maxwell::Blend::Factor::DestColor_GL:
-        return 8;
-    case Maxwell::Blend::Factor::OneMinusDestColor_D3D:
-    case Maxwell::Blend::Factor::OneMinusDestColor_GL:
-        return 9;
-    case Maxwell::Blend::Factor::SourceAlphaSaturate_D3D:
-    case Maxwell::Blend::Factor::SourceAlphaSaturate_GL:
-        return 10;
-    case Maxwell::Blend::Factor::Source1Color_D3D:
-    case Maxwell::Blend::Factor::Source1Color_GL:
-        return 11;
-    case Maxwell::Blend::Factor::OneMinusSource1Color_D3D:
-    case Maxwell::Blend::Factor::OneMinusSource1Color_GL:
-        return 12;
-    case Maxwell::Blend::Factor::Source1Alpha_D3D:
-    case Maxwell::Blend::Factor::Source1Alpha_GL:
-        return 13;
-    case Maxwell::Blend::Factor::OneMinusSource1Alpha_D3D:
-    case Maxwell::Blend::Factor::OneMinusSource1Alpha_GL:
-        return 14;
-    case Maxwell::Blend::Factor::BlendFactor_D3D:
-    case Maxwell::Blend::Factor::ConstantColor_GL:
-        return 15;
-    case Maxwell::Blend::Factor::OneMinusBlendFactor_D3D:
-    case Maxwell::Blend::Factor::OneMinusConstantColor_GL:
-        return 16;
-    case Maxwell::Blend::Factor::BothSourceAlpha_D3D:
-    case Maxwell::Blend::Factor::ConstantAlpha_GL:
-        return 17;
-    case Maxwell::Blend::Factor::OneMinusBothSourceAlpha_D3D:
-    case Maxwell::Blend::Factor::OneMinusConstantAlpha_GL:
-        return 18;
+    const u32 v = static_cast<u32>(factor);
+    if (v >= 0x1U && v <= 0x13U) {
+        static constexpr std::array<u8, 19> D3D_LUT{
+            0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 17, 18, 15, 16, 11, 12, 13, 14,
+        };
+        return D3D_LUT[v - 0x1U];
     }
-    UNIMPLEMENTED_MSG("Unknown blend factor {}", static_cast<u32>(factor));
+    if (v >= 0x4300U && v <= 0x4308U) {
+        return (v - 0x4300U) + 2U;
+    }
+    if (v == 0x4000U || v == 0x4001U) {
+        return v - 0x4000U;
+    }
+    if (v >= 0xC001U && v <= 0xC004U) {
+        return (v - 0xC001U) + 15U;
+    }
+    if (v >= 0xC900U && v <= 0xC903U) {
+        return (v - 0xC900U) + 11U;
+    }
+    UNIMPLEMENTED_MSG("Unknown blend factor {}", v);
     return 0;
 }
 

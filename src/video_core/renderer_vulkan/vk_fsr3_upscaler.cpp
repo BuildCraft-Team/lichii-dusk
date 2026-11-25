@@ -608,6 +608,7 @@ void Fsr3Upscaler::Upscale(const Inputs& in) {
         std::memcpy(lut_upload->mapped_span.data(), weights.data(), sizeof(weights));
     }
     scheduler.RequestOutsideRenderPassOperationContext();
+    scheduler.InvalidateComputePipeline();
     scheduler.Record([initialize, clear_zero, clear_frame_info,
                       nearest_depth = *previous_nearest_depth.image,
                       unit = *unit_exposure.image, first, standard_depth = profile == Profile::OcarinaLdr,

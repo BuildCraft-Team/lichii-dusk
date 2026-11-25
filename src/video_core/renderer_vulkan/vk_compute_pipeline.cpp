@@ -245,6 +245,8 @@ ComputePipeline::ComputePipeline(const Device& device_, Scheduler& scheduler, vk
             uses_descriptor_buffer = false;
             descriptor_buffer_layout = {};
             layout = &builder.GetLayouts(layouts, false);
+        } else {
+            last_descriptor_bytes.resize(descriptor_buffer_layout.size);
         }
     }
     descriptor_set_layout = *layout->set;
@@ -440,7 +442,8 @@ ComputePipeline::ConfigureResult ComputePipeline::Configure(
     Tegra::Engines::KeplerCompute& kepler_compute, Tegra::MemoryManager& gpu_memory,
     Scheduler& scheduler, BufferCache& buffer_cache, TextureCache& texture_cache,
     TextureCacheRuntime& texture_runtime, PipelineCache& pipelines,
-    std::optional<ByteAddressedShadow>& shadow, BindCommand* deferred_bind) {
+    std::optional<ByteAddressedShadow>& shadow, BindCommand* deferred_bind,
+    PendingComputeBind* pending_bind) {
     shadow.reset();
     guest_descriptor_queue.Acquire(scheduler, num_descriptor_entries, uses_descriptor_buffer);
 
@@ -473,6 +476,26 @@ ComputePipeline::ConfigureResult ComputePipeline::Configure(
                    ? cbufs[cbuf].Address()
                    : GPUVAddr{};
     }};
+    GPUVAddr cached_handle_page{~GPUVAddr{0}};
+    const u8* cached_handle_host{};
+    const auto read_u32{[&](GPUVAddr addr) -> u32 {
+        const GPUVAddr page{addr & ~GPUVAddr{0xFFF}};
+        const u32 page_off{static_cast<u32>(addr & 0xFFF)};
+        if (page_off <= 0xFFC) [[likely]] {
+            if (page != cached_handle_page) {
+                cached_handle_page = page;
+                cached_handle_host = gpu_memory.OverlapsSyncpointShim(page, 0x1000)
+                                         ? nullptr
+                                         : gpu_memory.GetPointer(page);
+            }
+            if (cached_handle_host != nullptr) [[likely]] {
+                u32 val;
+                std::memcpy(&val, cached_handle_host + page_off, sizeof(val));
+                return val;
+            }
+        }
+        return gpu_memory.Read<u32>(addr);
+    }};
     const auto read_handle{[&](const auto& desc, u32 index) {
         if (desc.handle_program != ~0U) {
             // Read by the shader from a storage buffer: computed for this dispatch.
@@ -492,12 +515,12 @@ ComputePipeline::ConfigureResult ComputePipeline::Configure(
                 const u32 secondary_offset{desc.secondary_cbuf_offset};
                 const GPUVAddr separate_addr{cbufs[desc.secondary_cbuf_index].Address() +
                                              secondary_offset};
-                const u32 lhs_raw{gpu_memory.Read<u32>(addr) << desc.shift_left};
-                const u32 rhs_raw{gpu_memory.Read<u32>(separate_addr) << desc.secondary_shift_left};
+                const u32 lhs_raw{read_u32(addr) << desc.shift_left};
+                const u32 rhs_raw{read_u32(separate_addr) << desc.secondary_shift_left};
                 return TexturePair(lhs_raw | rhs_raw, via_header_index);
             }
         }
-        return TexturePair(gpu_memory.Read<u32>(addr), via_header_index);
+        return TexturePair(read_u32(addr), via_header_index);
     }};
     const auto add_image{[&](const auto& desc, bool blacklist) {
         for (u32 index = 0; index < desc.count; ++index) {
@@ -516,23 +539,23 @@ ComputePipeline::ConfigureResult ComputePipeline::Configure(
         add_image(desc, false);
     }
     u32 texture{};
+    u32 last_sampler_index{~0U};
+    VideoCommon::SamplerId last_sampler{};
     for (const auto& desc : info.texture_descriptors) {
         if (desc.count > 1 && desc.handle_program != ~0U) {
             // A table of handles the shader indexes, read in one go; elements repeating a
             // sampler share its lookup.
             const size_t first{views.size()};
-            u32 last_sampler_index{~0U};
-            VideoCommon::SamplerId sampler{};
             VideoCommon::EvaluateTextureHandles(
                 info, desc.handle_program, gpu_memory, cbuf_address,
                 device.GetStorageBufferAlignment(), desc.count, [&](u32, u32 raw) {
                     const auto handle{TexturePair(raw, via_header_index)};
                     views.push_back({handle.first});
                     if (handle.second != last_sampler_index) {
-                        sampler = texture_cache.GetSamplerId(handle.second, true);
+                        last_sampler = texture_cache.GetSamplerId(handle.second, true);
                         last_sampler_index = handle.second;
                     }
-                    samplers.push_back(sampler);
+                    samplers.push_back(last_sampler);
                 });
             if (VideoCommon::HandleTableNotes::Wanted()) {
                 std::vector<u32> tics(desc.count);
@@ -550,8 +573,11 @@ ComputePipeline::ConfigureResult ComputePipeline::Configure(
                                   : read_handle(desc, index)};
             views.push_back({handle.first});
 
-            VideoCommon::SamplerId sampler = texture_cache.GetSamplerId(handle.second, true);
-            samplers.push_back(sampler);
+            if (handle.second != last_sampler_index) {
+                last_sampler = texture_cache.GetSamplerId(handle.second, true);
+                last_sampler_index = handle.second;
+            }
+            samplers.push_back(last_sampler);
         }
         ++texture;
     }
@@ -696,7 +722,11 @@ ComputePipeline::ConfigureResult ComputePipeline::Configure(
     buffer_cache.UpdateComputeBuffers();
     buffer_cache.BindHostComputeBuffers();
     if (buffer_cache.any_buffer_uploaded) {
-        buffer_cache.runtime.PostCopyBarrier();
+        if (pending_bind != nullptr && deferred_bind == nullptr) {
+            pending_bind->needs_post_copy_barrier = true;
+        } else {
+            buffer_cache.runtime.PostCopyBarrier();
+        }
         buffer_cache.any_buffer_uploaded = false;
     }
     part.reset();
@@ -729,6 +759,10 @@ ComputePipeline::ConfigureResult ComputePipeline::Configure(
     if (guest_descriptor_queue.UpdateCount() != num_descriptor_entries) {
         LOG_CRITICAL(Render_Vulkan, "Compute descriptor count mismatch: expected {}, got {}",
                      num_descriptor_entries, guest_descriptor_queue.UpdateCount());
+        if (pending_bind != nullptr && pending_bind->needs_post_copy_barrier) {
+            buffer_cache.runtime.PostCopyBarrier();
+            pending_bind->needs_post_copy_barrier = false;
+        }
         return ConfigureResult::Failed;
     }
 
@@ -769,16 +803,45 @@ ComputePipeline::ConfigureResult ComputePipeline::Configure(
     const DescriptorUpdateEntry* const descriptor_data{guest_descriptor_queue.UpdateData()};
     VkDeviceSize descriptor_buffer_offset{};
     u32 descriptor_buffer_chunk{};
+    const u64 destroy_epoch = DescriptorHandleDestroyEpoch();
     if (uses_descriptor_buffer) {
-        const DescriptorBufferRing::Allocation alloc{
-            descriptor_buffer_ring.Allocate(scheduler, descriptor_buffer_layout.size)};
-        if (!alloc.host) {
-            LOG_DEBUG(Render_Vulkan, "Failed to reserve descriptor memory, skipping dispatch");
-            return ConfigureResult::Failed;
+        const bool handles_valid = has_last_descriptor_buffer &&
+                                   last_handle_destroy_epoch == destroy_epoch &&
+                                   last_descriptor_payload.size() == num_descriptor_entries;
+        if (last_descriptor_bytes.size() != descriptor_buffer_layout.size) [[unlikely]] {
+            last_descriptor_bytes.resize(descriptor_buffer_layout.size);
         }
-        WriteDescriptorBuffer(device, descriptor_buffer_layout, descriptor_data, alloc.host);
-        descriptor_buffer_offset = alloc.offset;
-        descriptor_buffer_chunk = alloc.chunk;
+        if (last_descriptor_payload.size() != num_descriptor_entries) [[unlikely]] {
+            last_descriptor_payload.resize(num_descriptor_entries);
+        }
+        const bool any_changed = UpdateDescriptorMirrorIncremental(
+            device, descriptor_buffer_layout, descriptor_data, last_descriptor_payload.data(),
+            handles_valid, false, last_descriptor_bytes.data());
+        last_handle_destroy_epoch = destroy_epoch;
+        has_last_descriptor_buffer = true;
+        if (!any_changed && handles_valid &&
+            last_descriptor_buffer_generation == descriptor_buffer_ring.CurrentGeneration()) {
+            descriptor_buffer_offset = last_descriptor_buffer_offset;
+            descriptor_buffer_chunk = last_descriptor_buffer_chunk;
+            descriptor_buffer_ring.TouchFrame(scheduler);
+        } else {
+            const DescriptorBufferRing::Allocation alloc{
+                descriptor_buffer_ring.Allocate(scheduler, descriptor_buffer_layout.size)};
+            if (!alloc.host) {
+                LOG_DEBUG(Render_Vulkan, "Failed to reserve descriptor memory, skipping dispatch");
+                if (pending_bind != nullptr && pending_bind->needs_post_copy_barrier) {
+                    buffer_cache.runtime.PostCopyBarrier();
+                    pending_bind->needs_post_copy_barrier = false;
+                }
+                return ConfigureResult::Failed;
+            }
+            std::memcpy(alloc.host, last_descriptor_bytes.data(), descriptor_buffer_layout.size);
+            descriptor_buffer_offset = alloc.offset;
+            descriptor_buffer_chunk = alloc.chunk;
+            last_descriptor_buffer_offset = alloc.offset;
+            last_descriptor_buffer_chunk = alloc.chunk;
+            last_descriptor_buffer_generation = alloc.generation;
+        }
     }
 
     // A deferred bind always binds its chunk, and the tracker still learns it: a later bind of
@@ -786,6 +849,37 @@ ComputePipeline::ConfigureResult ComputePipeline::Configure(
     const bool bind_descriptor_buffer{
         uses_descriptor_buffer &&
         (scheduler.UpdateDescriptorBufferChunk(descriptor_buffer_chunk) || deferred_bind)};
+    const bool built_ready =
+        is_built.load(std::memory_order::relaxed) && static_cast<bool>(pipeline);
+    if (deferred_bind != nullptr || !built_ready) {
+        scheduler.InvalidateComputePipeline();
+    }
+    const bool bind_pipeline =
+        deferred_bind != nullptr || !built_ready || scheduler.UpdateComputePipeline(this);
+
+    bool update_push_descriptors = true;
+    if (descriptor_set_layout && uses_push_descriptor && !uses_descriptor_buffer &&
+        deferred_bind == nullptr) {
+        const u64 rec_epoch = scheduler.RecordingEpoch();
+        const bool same_payload =
+            !bind_pipeline && last_push_descriptor_epoch == rec_epoch &&
+            last_handle_destroy_epoch == destroy_epoch &&
+            last_descriptor_payload.size() == num_descriptor_entries &&
+            (num_descriptor_entries == 0 ||
+             std::memcmp(last_descriptor_payload.data(), descriptor_data,
+                         num_descriptor_entries * sizeof(DescriptorUpdateEntry)) == 0);
+        update_push_descriptors = !same_payload;
+        if (update_push_descriptors) {
+            if (num_descriptor_entries != 0) {
+                last_descriptor_payload.assign(descriptor_data,
+                                               descriptor_data + num_descriptor_entries);
+            } else {
+                last_descriptor_payload.clear();
+            }
+            last_push_descriptor_epoch = rec_epoch;
+            last_handle_destroy_epoch = destroy_epoch;
+        }
+    }
 
     if (shadow) {
         image_index = Shader::NumDescriptors(info.texture_buffer_descriptors) +
@@ -800,10 +894,50 @@ ComputePipeline::ConfigureResult ComputePipeline::Configure(
         }
     }
 
-    const bool is_rescaling = !info.texture_descriptors.empty() || !info.image_descriptors.empty();
-    auto bind = [this, descriptor_data, is_rescaling, descriptor_buffer_offset,
-                      descriptor_buffer_chunk, bind_descriptor_buffer,
-                      rescaling_data = rescaling.Data()](vk::CommandBuffer cmdbuf) {
+    const bool has_rescaling_descriptors =
+        !info.texture_descriptors.empty() || !info.image_descriptors.empty();
+    const bool push_rescaling =
+        descriptor_set_layout && has_rescaling_descriptors &&
+        (deferred_bind != nullptr || !built_ready ||
+         scheduler.UpdateComputeRescalingWords(rescaling.Data()));
+    if (pending_bind != nullptr && deferred_bind == nullptr &&
+        is_built.load(std::memory_order::relaxed)) {
+        pending_bind->pipeline_obj = this;
+        pending_bind->pipeline = pipeline ? *pipeline : VK_NULL_HANDLE;
+        pending_bind->layout = pipeline_layout;
+        pending_bind->bind_pipeline = bind_pipeline;
+        pending_bind->bind_descriptor_buffer = bind_descriptor_buffer;
+        if (bind_descriptor_buffer) {
+            pending_bind->desc_buf_binding_info =
+                descriptor_buffer_ring.BindingInfo(descriptor_buffer_chunk);
+        }
+        pending_bind->push_rescaling = push_rescaling;
+        if (push_rescaling) {
+            pending_bind->rescaling_words = rescaling.Data();
+        }
+        if (!descriptor_set_layout) {
+            pending_bind->mode = PendingComputeBind::Mode::None;
+        } else if (uses_descriptor_buffer) {
+            pending_bind->mode = PendingComputeBind::Mode::DescriptorBuffer;
+            pending_bind->descriptor_buffer_offset = descriptor_buffer_offset;
+        } else if (uses_push_descriptor) {
+            pending_bind->mode = PendingComputeBind::Mode::PushDescriptor;
+            pending_bind->update_template = *descriptor_update_template;
+            pending_bind->descriptor_data = descriptor_data;
+            pending_bind->update_push_descriptors = update_push_descriptors;
+        } else {
+            pending_bind->mode = PendingComputeBind::Mode::DescriptorSet;
+            pending_bind->update_template = *descriptor_update_template;
+            pending_bind->descriptor_data = descriptor_data;
+        }
+        pending_bind->active = true;
+        return ConfigureResult::Ready;
+    }
+
+    auto bind = [this, descriptor_data, push_rescaling, descriptor_buffer_offset,
+                 descriptor_buffer_chunk, bind_descriptor_buffer, bind_pipeline,
+                 update_push_descriptors,
+                 rescaling_data = rescaling.Data()](vk::CommandBuffer cmdbuf) {
         if (bind_descriptor_buffer) {
             const VkDescriptorBufferBindingInfoEXT binding_info{
                 descriptor_buffer_ring.BindingInfo(descriptor_buffer_chunk)};
@@ -812,11 +946,13 @@ ComputePipeline::ConfigureResult ComputePipeline::Configure(
         if (!pipeline) {
             return;
         }
-        cmdbuf.BindPipeline(VK_PIPELINE_BIND_POINT_COMPUTE, *pipeline);
+        if (bind_pipeline) {
+            cmdbuf.BindPipeline(VK_PIPELINE_BIND_POINT_COMPUTE, *pipeline);
+        }
         if (!descriptor_set_layout) {
             return;
         }
-        if (is_rescaling) {
+        if (push_rescaling) {
             cmdbuf.PushConstants(pipeline_layout, VK_SHADER_STAGE_COMPUTE_BIT,
                                  RESCALING_LAYOUT_WORDS_OFFSET, sizeof(rescaling_data),
                                  rescaling_data.data());
@@ -826,8 +962,10 @@ ComputePipeline::ConfigureResult ComputePipeline::Configure(
             cmdbuf.SetDescriptorBufferOffsetsEXT(VK_PIPELINE_BIND_POINT_COMPUTE, pipeline_layout,
                                                  0, buffer_index, descriptor_buffer_offset);
         } else if (uses_push_descriptor) {
-            cmdbuf.PushDescriptorSetWithTemplateKHR(*descriptor_update_template, pipeline_layout,
-                                                    0, descriptor_data);
+            if (update_push_descriptors) {
+                cmdbuf.PushDescriptorSetWithTemplateKHR(*descriptor_update_template, pipeline_layout,
+                                                        0, descriptor_data);
+            }
         } else {
             const VkDescriptorSet descriptor_set{descriptor_allocator.Commit()};
             const vk::Device& dev{device.GetLogical()};
@@ -842,6 +980,48 @@ ComputePipeline::ConfigureResult ComputePipeline::Configure(
         scheduler.Record(std::move(bind));
     }
     return ConfigureResult::Ready;
+}
+
+void ComputePipeline::ExecutePendingBind(vk::CommandBuffer cmdbuf,
+                                         const PendingComputeBind& bind) {
+    if (bind.bind_descriptor_buffer) {
+        cmdbuf.BindDescriptorBuffersEXT(bind.desc_buf_binding_info);
+    }
+    if (bind.pipeline == VK_NULL_HANDLE) {
+        return;
+    }
+    if (bind.bind_pipeline) {
+        cmdbuf.BindPipeline(VK_PIPELINE_BIND_POINT_COMPUTE, bind.pipeline);
+    }
+    if (bind.push_rescaling) {
+        cmdbuf.PushConstants(bind.layout, VK_SHADER_STAGE_COMPUTE_BIT,
+                             RESCALING_LAYOUT_WORDS_OFFSET, sizeof(bind.rescaling_words),
+                             bind.rescaling_words.data());
+    }
+    switch (bind.mode) {
+    case PendingComputeBind::Mode::None:
+        break;
+    case PendingComputeBind::Mode::DescriptorBuffer: {
+        const u32 buffer_index{};
+        cmdbuf.SetDescriptorBufferOffsetsEXT(VK_PIPELINE_BIND_POINT_COMPUTE, bind.layout, 0,
+                                             buffer_index, bind.descriptor_buffer_offset);
+        break;
+    }
+    case PendingComputeBind::Mode::PushDescriptor:
+        if (bind.update_push_descriptors) {
+            cmdbuf.PushDescriptorSetWithTemplateKHR(bind.update_template, bind.layout, 0,
+                                                    bind.descriptor_data);
+        }
+        break;
+    case PendingComputeBind::Mode::DescriptorSet: {
+        const VkDescriptorSet descriptor_set{descriptor_allocator.Commit()};
+        device.GetLogical().UpdateDescriptorSet(descriptor_set, bind.update_template,
+                                                bind.descriptor_data);
+        cmdbuf.BindDescriptorSets(VK_PIPELINE_BIND_POINT_COMPUTE, bind.layout, 0, descriptor_set,
+                                  nullptr);
+        break;
+    }
+    }
 }
 
 } // namespace Vulkan

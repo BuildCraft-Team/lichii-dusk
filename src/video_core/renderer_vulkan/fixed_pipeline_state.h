@@ -11,6 +11,7 @@
 #include "common/bit_field.h"
 #include "common/common_types.h"
 
+#include "video_core/dirty_flags.h"
 #include "video_core/engines/maxwell_3d.h"
 #include "video_core/surface.h"
 #include "video_core/transform_feedback.h"
@@ -38,6 +39,40 @@ struct DynamicFeatures {
     bool has_provoking_vertex_first_mode;
     bool has_provoking_vertex_last_mode;
     bool has_provoking_vertex_tf_preserve;
+
+    // Precomputed helpers (lazily populated by InitPrecomputed() on first Refresh)
+    u32 fixed_features_raw1{};
+    std::array<std::array<u8, 2>, 2> provoking_lut{};
+    bool precomputed_ready{};
+
+    void InitPrecomputed() noexcept {
+        fixed_features_raw1 = (has_extended_dynamic_state ? (1u << 0) : 0u) |
+                              (has_extended_dynamic_state_2 ? (1u << 1) : 0u) |
+                              (has_extended_dynamic_state_2_logic_op ? (1u << 2) : 0u) |
+                              (has_extended_dynamic_state_3_blend ? (1u << 3) : 0u) |
+                              (has_extended_dynamic_state_3_enables ? (1u << 4) : 0u) |
+                              (has_dynamic_vertex_input ? (1u << 5) : 0u) |
+                              (has_color_write_enable ? (1u << 20) : 0u);
+        for (u32 is_last = 0; is_last < 2; ++is_last) {
+            for (u32 tf_active = 0; tf_active < 2; ++tf_active) {
+                bool use_last = false;
+                if (has_provoking_vertex &&
+                    (has_provoking_vertex_first_mode || has_provoking_vertex_last_mode)) {
+                    use_last = is_last != 0;
+                    if (tf_active != 0 && !has_provoking_vertex_tf_preserve) {
+                        use_last = false;
+                    }
+                    if (use_last && !has_provoking_vertex_last_mode) {
+                        use_last = false;
+                    } else if (!use_last && !has_provoking_vertex_first_mode) {
+                        use_last = true;
+                    }
+                }
+                provoking_lut[is_last][tf_active] = use_last ? 1 : 0;
+            }
+        }
+        precomputed_ready = true;
+    }
 };
 
 struct FixedPipelineState {
@@ -260,7 +295,13 @@ struct FixedPipelineState {
     u32 line_stipple_factor;
     u32 line_stipple_pattern;
 
-    void Refresh(Tegra::Engines::Maxwell3D& maxwell3d, DynamicFeatures& features);
+    struct RefreshCache;
+    void Refresh(Tegra::Engines::Maxwell3D& maxwell3d, DynamicFeatures& features,
+                 RefreshCache* cache = nullptr, u8 pdirty = VideoCommon::PipeDirty::All);
+    void RefreshIncremental(Tegra::Engines::Maxwell3D& maxwell3d, DynamicFeatures& features,
+                            u8 pdirty, RefreshCache* cache = nullptr) {
+        Refresh(maxwell3d, features, cache, pdirty);
+    }
 
     /// attribute_types as the registers give it: with VK_EXT_vertex_input_dynamic_state, all that
     /// the vertex attribute formats put in the key.
@@ -301,6 +342,39 @@ struct FixedPipelineState {
 static_assert(std::has_unique_object_representations_v<FixedPipelineState>);
 static_assert(std::is_trivially_copyable_v<FixedPipelineState>);
 static_assert(std::is_trivially_constructible_v<FixedPipelineState>);
+
+/// Sidecar cache held by PipelineCache (outside FixedPipelineState so its binary layout and disk
+/// serialization stay untouched) to avoid re-packing unchanged blend attachments and dynamic
+/// vertex attribute types on every draw.
+struct FixedPipelineState::RefreshCache {
+    static constexpr size_t BLEND_CACHE_SIZE = 8;
+    using RawBlend = std::array<u32, 6>;
+    struct BlendMeta {
+        u32 blend_enable_mask{};
+        u32 color_mask_bits{};
+        u32 flags{}; ///< bit 0: valid, bit 1: color_write_dyn, bit 2: per_target, bit 3: squashed
+    };
+    struct BlendPayload {
+        RawBlend common_blend{};
+        std::array<RawBlend, Maxwell::NumRenderTargets> per_target_blend{};
+        std::array<BlendingAttachment, Maxwell::NumRenderTargets> attachments{};
+    };
+    std::array<BlendMeta, BLEND_CACHE_SIZE> blend_meta{};
+    std::array<BlendPayload, BLEND_CACHE_SIZE> blend_payloads{};
+    u8 blend_count{};
+    u8 blend_victim{};
+    bool has_blend_mru{};
+    u32 last_blend_ctrl{};
+    u32 last_blend_enable_mask{};
+    std::array<u32, Maxwell::NumRenderTargets> last_blend_enable{};
+    std::array<u32, Maxwell::NumRenderTargets> last_color_mask{};
+    RawBlend last_common_blend{};
+    std::array<RawBlend, Maxwell::NumRenderTargets> last_per_target_blend{};
+    std::array<BlendingAttachment, Maxwell::NumRenderTargets> last_blend_attachments{};
+    bool has_attrs{};
+    std::array<u32, Maxwell::NumVertexAttributes> last_attrs{};
+    u64 last_attr_types{};
+};
 
 } // namespace Vulkan
 

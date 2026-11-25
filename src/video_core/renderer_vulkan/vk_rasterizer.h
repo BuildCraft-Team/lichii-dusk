@@ -6,16 +6,21 @@
 #pragma once
 
 #include <array>
+#include <atomic>
+#include <bit>
 #include <chrono>
 #include <optional>
+#include <source_location>
 #include <string_view>
 #include <unordered_set>
+#include <vector>
 
 #include <boost/container/static_vector.hpp>
 
 #include "common/common_types.h"
 #include "common/dkb_cpu_trace.h"
 #include "common/dkb_frame_trace.h"
+#include "common/unique_function.h"
 #include "video_core/control/channel_state_cache.h"
 #include "video_core/engines/maxwell_dma.h"
 #include "video_core/host1x/gpu_device_memory_manager.h"
@@ -60,11 +65,21 @@ namespace Vulkan {
 struct FramebufferTextureInfo;
 
 class StateTracker;
+class RasterizerVulkan;
+
+struct DrawParams {
+    u32 base_instance;
+    u32 num_instances;
+    u32 base_vertex;
+    u32 num_vertices;
+    u32 first_index;
+    bool is_indexed;
+};
 
 class AccelerateDMA : public Tegra::Engines::AccelerateDMAInterface {
 public:
     explicit AccelerateDMA(BufferCache& buffer_cache, TextureCache& texture_cache,
-                           Scheduler& scheduler);
+                           Scheduler& scheduler, RasterizerVulkan& rasterizer);
 
     bool BufferCopy(GPUVAddr start_address, GPUVAddr end_address, u64 amount) override;
 
@@ -85,10 +100,12 @@ private:
     BufferCache& buffer_cache;
     TextureCache& texture_cache;
     Scheduler& scheduler;
+    RasterizerVulkan& rasterizer;
 };
 
 class RasterizerVulkan final : public VideoCore::RasterizerInterface,
                                protected VideoCommon::ChannelSetupCaches<VideoCommon::ChannelInfo> {
+    friend class AccelerateDMA;
 public:
     explicit RasterizerVulkan(Core::Frontend::EmuWindow& emu_window_, Tegra::GPU& gpu_,
                               Tegra::MaxwellDeviceMemoryManager& device_memory_,
@@ -135,9 +152,13 @@ public:
     void InvalidateRegion(DAddr addr, u64 size,
                           VideoCommon::CacheType which = VideoCommon::CacheType::All) override;
     void PrepareRegionWrite(DAddr addr, u64 size, VideoCommon::CacheType which) override;
+    void DiscardPendingBufferDownloads(DAddr cpu_addr, u64 size) override;
     void InnerInvalidation(std::span<const std::pair<DAddr, std::size_t>> sequences) override;
     void InvalidateConstantBufferData(
         std::span<const std::pair<DAddr, std::size_t>> sequences) override;
+    [[nodiscard]] u64 ConstantBufferFilterEpoch() const noexcept override;
+    [[nodiscard]] bool ConstantBufferRangeCleanOfCaches(DAddr device_addr,
+                                                        u64 size) const override;
     void OnCacheInvalidation(DAddr addr, u64 size) override;
     void OnCacheInvalidations(std::span<const std::pair<DAddr, u64>> ranges) override;
     bool TryCacheInvalidation(DAddr addr, u64 size) override;
@@ -210,7 +231,8 @@ private:
     static constexpr VkDeviceSize DEFAULT_BUFFER_SIZE = 4 * sizeof(float);
 
     template <typename Func>
-    void PrepareDraw(bool is_indexed, Func&&, bool is_indirect = false);
+    void PrepareDraw(bool is_indexed, Func&&, bool is_indirect = false,
+                     std::optional<u32> direct_instances = std::nullopt);
 
     void CaptureIndirectTrace();
     void CollectIndirectTrace();
@@ -222,6 +244,7 @@ private:
     void TrackDuskDrawTargets();
 
     void FlushWork();
+    void FlushDeferredQueryWfi();
 
     void TraceRenderState(bool is_indexed, const char* outcome, const Framebuffer* framebuffer);
     [[nodiscard]] bool DebugSkipsDraw(u32 index, const GraphicsPipeline& pipeline) const;
@@ -235,6 +258,13 @@ private:
     /// Records the dynamic state of the draw being prepared with `pipeline` (null for
     /// DrawTexture's blit).
     void UpdateDynamicStates(const GraphicsPipeline* pipeline);
+
+    using DynamicCommands = std::vector<Common::UniqueFunction<void, const vk::CommandBuffer&>>;
+    DynamicCommands* dynamic_commands{};
+
+    template <typename F>
+    void RecordDynamic(F&& command,
+                       std::source_location location = std::source_location::current());
 
     void HandleTransformFeedback();
 
@@ -260,8 +290,10 @@ private:
     void UpdateDepthBiasEnable(Tegra::Engines::Maxwell3D::Regs& regs);
     void UpdateLogicOpEnable(Tegra::Engines::Maxwell3D::Regs& regs);
     void UpdateDepthClampEnable(Tegra::Engines::Maxwell3D::Regs& regs);
-    void UpdateAlphaToCoverageEnable(Tegra::Engines::Maxwell3D::Regs& regs);
-    void UpdateAlphaToOneEnable(Tegra::Engines::Maxwell3D::Regs& regs);
+    void UpdateAlphaToCoverageEnable(Tegra::Engines::Maxwell3D::Regs& regs,
+                                     const GraphicsPipeline* pipeline);
+    void UpdateAlphaToOneEnable(Tegra::Engines::Maxwell3D::Regs& regs,
+                                const GraphicsPipeline* pipeline);
     void UpdateFrontFace(Tegra::Engines::Maxwell3D::Regs& regs);
     void UpdateStencilOp(Tegra::Engines::Maxwell3D::Regs& regs);
     void UpdateStencilTestEnable(Tegra::Engines::Maxwell3D::Regs& regs);
@@ -282,6 +314,585 @@ private:
                           u32 max_bindings, VertexInputState& state);
     /// Dynamic vertex input states built before, by the registers they were built from.
     VideoCommon::VertexInputCache<VertexInputState> vertex_input_cache;
+
+    /// Monotonic storage + fast direct-mapped lookup for dynamic vertex input states (raw stable
+    /// pointers avoid shared_ptr atomic refcount churn on GPUBack and VulkanWorker).
+    struct FastViEntry {
+        VideoCommon::VertexInputKey key{};
+        u64 hash{};
+        const VertexInputState* state{};
+    };
+    std::deque<VertexInputState> vertex_input_storage;
+    std::array<FastViEntry, 1024> fast_vi_table{};
+    ::Common::unordered_map<
+        u64, boost::container::small_vector<std::pair<VideoCommon::VertexInputKey, const VertexInputState*>, 2>>
+        fast_vi_map;
+    const VertexInputState* bound_vertex_input{};
+    u64 bound_vertex_input_epoch{~u64{0}};
+    u32 bound_vi_max_bindings{};
+    u32 bound_vi_repacked_mask{};
+    std::array<u32, 32> bound_vi_strides{};
+    VideoCommon::VertexInputKey cached_vi_key{};
+    bool cached_vi_key_valid{};
+    u32 cached_vi_stride_dirty_mask{};
+
+    /// Coalesced scalar dynamic state packet recorded as one trivially-destructible Scheduler chunk.
+    struct DynamicScalarPacket {
+        enum BitIndex : u32 {
+            DepthBiasIdx = 0,
+            BlendConstantsIdx = 1,
+            DepthBoundsIdx = 2,
+            LineWidthIdx = 3,
+            CullModeIdx = 4,
+            DepthCompareOpIdx = 5,
+            FrontFaceIdx = 6,
+            StencilOpIdx = 7,
+            DepthBoundsTestEnableIdx = 8,
+            DepthTestEnableIdx = 9,
+            DepthWriteEnableIdx = 10,
+            StencilTestEnableIdx = 11,
+            PrimitiveTopologyIdx = 12,
+            PrimitiveRestartEnableIdx = 13,
+            RasterizerDiscardEnableIdx = 14,
+            DepthBiasEnableIdx = 15,
+            LogicOpIdx = 16,
+            LogicOpEnableIdx = 17,
+            DepthClampEnableIdx = 18,
+            LineRasterModeIdx = 19,
+            LineStippleEnableIdx = 20,
+            ConservativeRasterModeIdx = 21,
+            AlphaToCoverageEnableIdx = 22,
+            AlphaToOneEnableIdx = 23,
+            StencilReferenceIdx = 24,
+            StencilWriteMaskIdx = 25,
+            StencilCompareMaskIdx = 26,
+        };
+        enum Bit : u32 {
+            DepthBias = 1U << DepthBiasIdx,
+            BlendConstants = 1U << BlendConstantsIdx,
+            DepthBounds = 1U << DepthBoundsIdx,
+            LineWidth = 1U << LineWidthIdx,
+            CullMode = 1U << CullModeIdx,
+            DepthCompareOp = 1U << DepthCompareOpIdx,
+            FrontFace = 1U << FrontFaceIdx,
+            StencilOp = 1U << StencilOpIdx,
+            DepthBoundsTestEnable = 1U << DepthBoundsTestEnableIdx,
+            DepthTestEnable = 1U << DepthTestEnableIdx,
+            DepthWriteEnable = 1U << DepthWriteEnableIdx,
+            StencilTestEnable = 1U << StencilTestEnableIdx,
+            PrimitiveTopology = 1U << PrimitiveTopologyIdx,
+            PrimitiveRestartEnable = 1U << PrimitiveRestartEnableIdx,
+            RasterizerDiscardEnable = 1U << RasterizerDiscardEnableIdx,
+            DepthBiasEnable = 1U << DepthBiasEnableIdx,
+            LogicOp = 1U << LogicOpIdx,
+            LogicOpEnable = 1U << LogicOpEnableIdx,
+            DepthClampEnable = 1U << DepthClampEnableIdx,
+            LineRasterMode = 1U << LineRasterModeIdx,
+            LineStippleEnable = 1U << LineStippleEnableIdx,
+            ConservativeRasterMode = 1U << ConservativeRasterModeIdx,
+            AlphaToCoverageEnable = 1U << AlphaToCoverageEnableIdx,
+            AlphaToOneEnable = 1U << AlphaToOneEnableIdx,
+            StencilReference = 1U << StencilReferenceIdx,
+            StencilWriteMask = 1U << StencilWriteMaskIdx,
+            StencilCompareMask = 1U << StencilCompareMaskIdx,
+        };
+
+        static constexpr u32 ENABLES_ONLY_MASK =
+            DepthBoundsTestEnable | DepthTestEnable | DepthWriteEnable | StencilTestEnable |
+            PrimitiveRestartEnable | RasterizerDiscardEnable | DepthBiasEnable | LogicOpEnable |
+            DepthClampEnable | LineStippleEnable | AlphaToCoverageEnable | AlphaToOneEnable;
+        static constexpr u32 COMPACT_NO_STENCIL_MASK =
+            ENABLES_ONLY_MASK | CullMode | DepthCompareOp | FrontFace | PrimitiveTopology;
+        static constexpr u32 COMPACT_MASK =
+            COMPACT_NO_STENCIL_MASK | StencilReference | StencilWriteMask | StencilCompareMask;
+        static constexpr u32 COMPACT_DEPTH_BIAS_MASK = COMPACT_NO_STENCIL_MASK | DepthBias;
+        static constexpr u32 COMPACT_DEPTH_BIAS_STENCIL_MASK = COMPACT_MASK | DepthBias;
+        static constexpr u32 COMPACT_STENCIL_FULL_MASK = COMPACT_MASK | StencilOp;
+
+        u32 mask{};
+        u32 enables{};
+        f32 depth_bias_constant{};
+        f32 depth_bias_clamp{};
+        f32 depth_bias_slope{};
+        std::array<f32, 4> blend_constants{};
+        f32 depth_bounds_min{};
+        f32 depth_bounds_max{};
+        f32 line_width{};
+        u32 stencil_ref_front{};
+        u32 stencil_ref_back{};
+        u32 stencil_write_mask_front{};
+        u32 stencil_write_mask_back{};
+        u32 stencil_compare_mask_front{};
+        u32 stencil_compare_mask_back{};
+        u8 cull_mode{};
+        u8 depth_compare_op{};
+        u8 front_face{};
+        u8 primitive_topology{};
+        u8 logic_op{};
+        u8 line_raster_mode{};
+        u8 conservative_raster_mode{};
+        u8 stencil_two_sided{};
+        u8 stencil_front_fail{};
+        u8 stencil_front_pass{};
+        u8 stencil_front_depth_fail{};
+        u8 stencil_front_compare{};
+        u8 stencil_back_fail{};
+        u8 stencil_back_pass{};
+        u8 stencil_back_depth_fail{};
+        u8 stencil_back_compare{};
+    };
+    static_assert(std::is_trivially_destructible_v<DynamicScalarPacket>);
+    static_assert(sizeof(DynamicScalarPacket) <= 96);
+
+    struct CompactEnablesPacket {
+        u32 mask;
+        u32 enables;
+
+        static void ExecuteEnables(vk::CommandBuffer cmdbuf, u32 m, u32 e) {
+            for (; m != 0; m &= m - 1) {
+                switch (static_cast<DynamicScalarPacket::BitIndex>(std::countr_zero(m))) {
+                case DynamicScalarPacket::DepthBoundsTestEnableIdx:
+                    cmdbuf.SetDepthBoundsTestEnableEXT(
+                        (e & DynamicScalarPacket::DepthBoundsTestEnable) != 0);
+                    break;
+                case DynamicScalarPacket::DepthTestEnableIdx:
+                    cmdbuf.SetDepthTestEnableEXT((e & DynamicScalarPacket::DepthTestEnable) != 0);
+                    break;
+                case DynamicScalarPacket::DepthWriteEnableIdx:
+                    cmdbuf.SetDepthWriteEnableEXT((e & DynamicScalarPacket::DepthWriteEnable) != 0);
+                    break;
+                case DynamicScalarPacket::StencilTestEnableIdx:
+                    cmdbuf.SetStencilTestEnableEXT((e & DynamicScalarPacket::StencilTestEnable) !=
+                                                   0);
+                    break;
+                case DynamicScalarPacket::PrimitiveRestartEnableIdx:
+                    cmdbuf.SetPrimitiveRestartEnableEXT(
+                        (e & DynamicScalarPacket::PrimitiveRestartEnable) != 0);
+                    break;
+                case DynamicScalarPacket::RasterizerDiscardEnableIdx:
+                    cmdbuf.SetRasterizerDiscardEnableEXT(
+                        (e & DynamicScalarPacket::RasterizerDiscardEnable) != 0);
+                    break;
+                case DynamicScalarPacket::DepthBiasEnableIdx:
+                    cmdbuf.SetDepthBiasEnableEXT((e & DynamicScalarPacket::DepthBiasEnable) != 0);
+                    break;
+                case DynamicScalarPacket::LogicOpEnableIdx:
+                    cmdbuf.SetLogicOpEnableEXT((e & DynamicScalarPacket::LogicOpEnable) != 0);
+                    break;
+                case DynamicScalarPacket::DepthClampEnableIdx:
+                    cmdbuf.SetDepthClampEnableEXT((e & DynamicScalarPacket::DepthClampEnable) != 0);
+                    break;
+                case DynamicScalarPacket::LineStippleEnableIdx:
+                    cmdbuf.SetLineStippleEnableEXT((e & DynamicScalarPacket::LineStippleEnable) !=
+                                                   0);
+                    break;
+                case DynamicScalarPacket::AlphaToCoverageEnableIdx:
+                    cmdbuf.SetAlphaToCoverageEnableEXT(
+                        (e & DynamicScalarPacket::AlphaToCoverageEnable) != 0 ? VK_TRUE : VK_FALSE);
+                    break;
+                case DynamicScalarPacket::AlphaToOneEnableIdx:
+                    cmdbuf.SetAlphaToOneEnableEXT(
+                        (e & DynamicScalarPacket::AlphaToOneEnable) != 0 ? VK_TRUE : VK_FALSE);
+                    break;
+                default:
+                    break;
+                }
+            }
+        }
+
+        void operator()(vk::CommandBuffer cmdbuf) const {
+            ExecuteEnables(cmdbuf, mask, enables);
+        }
+    };
+    struct CompactBasicPacket {
+        u32 mask;
+        u32 enables;
+        u8 cull_mode;
+        u8 depth_compare_op;
+        u8 front_face;
+        u8 primitive_topology;
+
+        void ExecuteBasic(vk::CommandBuffer cmdbuf) const {
+            if (const u32 enable_bits = mask & DynamicScalarPacket::ENABLES_ONLY_MASK;
+                enable_bits != 0) {
+                CompactEnablesPacket::ExecuteEnables(cmdbuf, enable_bits, enables);
+            }
+            constexpr u32 BASIC_ENUMS_MASK =
+                DynamicScalarPacket::CullMode | DynamicScalarPacket::DepthCompareOp |
+                DynamicScalarPacket::FrontFace | DynamicScalarPacket::PrimitiveTopology;
+            const u32 enum_bits = mask & BASIC_ENUMS_MASK;
+            if (enum_bits == 0) {
+                return;
+            }
+            if ((enum_bits & DynamicScalarPacket::CullMode) != 0) {
+                cmdbuf.SetCullModeEXT(static_cast<VkCullModeFlags>(cull_mode));
+            }
+            if ((enum_bits & DynamicScalarPacket::DepthCompareOp) != 0) {
+                cmdbuf.SetDepthCompareOpEXT(static_cast<VkCompareOp>(depth_compare_op));
+            }
+            if ((enum_bits & DynamicScalarPacket::FrontFace) != 0) {
+                cmdbuf.SetFrontFaceEXT(static_cast<VkFrontFace>(front_face));
+            }
+            if ((enum_bits & DynamicScalarPacket::PrimitiveTopology) != 0) {
+                cmdbuf.SetPrimitiveTopologyEXT(
+                    static_cast<VkPrimitiveTopology>(primitive_topology));
+            }
+        }
+
+        void operator()(vk::CommandBuffer cmdbuf) const {
+            ExecuteBasic(cmdbuf);
+        }
+    };
+    struct CompactStencilPacket {
+        CompactBasicPacket basic;
+        u32 stencil_ref_front;
+        u32 stencil_ref_back;
+        u32 stencil_write_mask_front;
+        u32 stencil_write_mask_back;
+        u32 stencil_compare_mask_front;
+        u32 stencil_compare_mask_back;
+
+        void ExecuteStencilMasks(vk::CommandBuffer cmdbuf) const {
+            const u32 mask = basic.mask;
+            if ((mask & DynamicScalarPacket::StencilReference) != 0) {
+                const bool set_back = stencil_ref_front != stencil_ref_back;
+                cmdbuf.SetStencilReference(
+                    set_back ? VK_STENCIL_FACE_FRONT_BIT : VK_STENCIL_FACE_FRONT_AND_BACK,
+                    stencil_ref_front);
+                if (set_back) {
+                    cmdbuf.SetStencilReference(VK_STENCIL_FACE_BACK_BIT, stencil_ref_back);
+                }
+            }
+            if ((mask & DynamicScalarPacket::StencilWriteMask) != 0) {
+                const bool set_back = stencil_write_mask_front != stencil_write_mask_back;
+                cmdbuf.SetStencilWriteMask(
+                    set_back ? VK_STENCIL_FACE_FRONT_BIT : VK_STENCIL_FACE_FRONT_AND_BACK,
+                    stencil_write_mask_front);
+                if (set_back) {
+                    cmdbuf.SetStencilWriteMask(VK_STENCIL_FACE_BACK_BIT, stencil_write_mask_back);
+                }
+            }
+            if ((mask & DynamicScalarPacket::StencilCompareMask) != 0) {
+                const bool set_back = stencil_compare_mask_front != stencil_compare_mask_back;
+                cmdbuf.SetStencilCompareMask(
+                    set_back ? VK_STENCIL_FACE_FRONT_BIT : VK_STENCIL_FACE_FRONT_AND_BACK,
+                    stencil_compare_mask_front);
+                if (set_back) {
+                    cmdbuf.SetStencilCompareMask(VK_STENCIL_FACE_BACK_BIT,
+                                                 stencil_compare_mask_back);
+                }
+            }
+        }
+
+        void operator()(vk::CommandBuffer cmdbuf) const {
+            basic.ExecuteBasic(cmdbuf);
+            ExecuteStencilMasks(cmdbuf);
+        }
+    };
+    struct CompactDepthBiasPacket {
+        CompactBasicPacket basic;
+        f32 depth_bias_constant;
+        f32 depth_bias_clamp;
+        f32 depth_bias_slope;
+        bool depth_bias_ctrl;
+
+        void ExecuteDepthBias(vk::CommandBuffer cmdbuf) const {
+            if ((basic.mask & DynamicScalarPacket::DepthBias) != 0) {
+                if (depth_bias_ctrl) {
+                    static VkDepthBiasRepresentationInfoEXT bias_info{
+                        .sType = VK_STRUCTURE_TYPE_DEPTH_BIAS_REPRESENTATION_INFO_EXT,
+                        .pNext = nullptr,
+                        .depthBiasRepresentation =
+                            VK_DEPTH_BIAS_REPRESENTATION_LEAST_REPRESENTABLE_VALUE_FORCE_UNORM_EXT,
+                        .depthBiasExact = VK_FALSE,
+                    };
+                    cmdbuf.SetDepthBias(depth_bias_constant, depth_bias_clamp, depth_bias_slope,
+                                        &bias_info);
+                } else {
+                    cmdbuf.SetDepthBias(depth_bias_constant, depth_bias_clamp, depth_bias_slope);
+                }
+            }
+        }
+
+        void operator()(vk::CommandBuffer cmdbuf) const {
+            basic.ExecuteBasic(cmdbuf);
+            ExecuteDepthBias(cmdbuf);
+        }
+    };
+    struct CompactDepthBiasStencilPacket {
+        CompactStencilPacket stencil;
+        f32 depth_bias_constant;
+        f32 depth_bias_clamp;
+        f32 depth_bias_slope;
+        bool depth_bias_ctrl;
+
+        void operator()(vk::CommandBuffer cmdbuf) const {
+            stencil(cmdbuf);
+            if ((stencil.basic.mask & DynamicScalarPacket::DepthBias) != 0) {
+                if (depth_bias_ctrl) {
+                    static VkDepthBiasRepresentationInfoEXT bias_info{
+                        .sType = VK_STRUCTURE_TYPE_DEPTH_BIAS_REPRESENTATION_INFO_EXT,
+                        .pNext = nullptr,
+                        .depthBiasRepresentation =
+                            VK_DEPTH_BIAS_REPRESENTATION_LEAST_REPRESENTABLE_VALUE_FORCE_UNORM_EXT,
+                        .depthBiasExact = VK_FALSE,
+                    };
+                    cmdbuf.SetDepthBias(depth_bias_constant, depth_bias_clamp, depth_bias_slope,
+                                        &bias_info);
+                } else {
+                    cmdbuf.SetDepthBias(depth_bias_constant, depth_bias_clamp, depth_bias_slope);
+                }
+            }
+        }
+    };
+    struct CompactStencilFullPacket {
+        CompactStencilPacket stencil;
+        u8 front_fail;
+        u8 front_pass;
+        u8 front_depth_fail;
+        u8 front_compare;
+        u8 back_fail;
+        u8 back_pass;
+        u8 back_depth_fail;
+        u8 back_compare;
+        bool two_sided;
+
+        void operator()(vk::CommandBuffer cmdbuf) const {
+            stencil(cmdbuf);
+            if ((stencil.basic.mask & DynamicScalarPacket::StencilOp) != 0) {
+                if (two_sided) {
+                    cmdbuf.SetStencilOpEXT(VK_STENCIL_FACE_FRONT_BIT,
+                                           static_cast<VkStencilOp>(front_fail),
+                                           static_cast<VkStencilOp>(front_pass),
+                                           static_cast<VkStencilOp>(front_depth_fail),
+                                           static_cast<VkCompareOp>(front_compare));
+                    cmdbuf.SetStencilOpEXT(VK_STENCIL_FACE_BACK_BIT,
+                                           static_cast<VkStencilOp>(back_fail),
+                                           static_cast<VkStencilOp>(back_pass),
+                                           static_cast<VkStencilOp>(back_depth_fail),
+                                           static_cast<VkCompareOp>(back_compare));
+                } else {
+                    cmdbuf.SetStencilOpEXT(VK_STENCIL_FACE_FRONT_AND_BACK,
+                                           static_cast<VkStencilOp>(front_fail),
+                                           static_cast<VkStencilOp>(front_pass),
+                                           static_cast<VkStencilOp>(front_depth_fail),
+                                           static_cast<VkCompareOp>(front_compare));
+                }
+            }
+        }
+    };
+    static_assert(std::is_trivially_destructible_v<CompactEnablesPacket>);
+    static_assert(std::is_trivially_destructible_v<CompactBasicPacket>);
+    static_assert(std::is_trivially_destructible_v<CompactStencilPacket>);
+    static_assert(std::is_trivially_destructible_v<CompactDepthBiasPacket>);
+    static_assert(std::is_trivially_destructible_v<CompactDepthBiasStencilPacket>);
+    static_assert(std::is_trivially_destructible_v<CompactStencilFullPacket>);
+
+    /// Host-side value deduplication cache for Vulkan dynamic state within a RecordingEpoch.
+    struct DynamicStateCache {
+        enum Bit : u32 {
+            Viewports = 1U << 0,
+            Scissors = 1U << 1,
+            DepthBias = 1U << 2,
+            BlendConstants = 1U << 3,
+            DepthBounds = 1U << 4,
+            LineWidth = 1U << 5,
+            CullMode = 1U << 6,
+            FrontFace = 1U << 7,
+            DepthCompareOp = 1U << 8,
+            StencilOp = 1U << 9,
+            DepthBoundsTestEnable = 1U << 10,
+            DepthTestEnable = 1U << 11,
+            DepthWriteEnable = 1U << 12,
+            StencilTestEnable = 1U << 13,
+            PrimitiveTopology = 1U << 14,
+            PrimitiveRestartEnable = 1U << 15,
+            RasterizerDiscardEnable = 1U << 16,
+            DepthBiasEnable = 1U << 17,
+            LogicOp = 1U << 18,
+            LogicOpEnable = 1U << 19,
+            DepthClampEnable = 1U << 20,
+            LineRasterMode = 1U << 21,
+            LineStippleEnable = 1U << 22,
+            ConservativeRasterMode = 1U << 23,
+            AlphaToCoverageEnable = 1U << 24,
+            AlphaToOneEnable = 1U << 25,
+            ColorWriteMask = 1U << 26,
+            ColorBlendEnable = 1U << 27,
+            ColorBlendEquation = 1U << 28,
+            ColorWriteEnable = 1U << 29,
+        };
+
+        void SyncEpoch(u64 current_epoch) noexcept {
+            if (epoch != current_epoch) {
+                epoch = current_epoch;
+                valid_mask = 0;
+            }
+        }
+        void Invalidate() noexcept {
+            epoch = ~u64{0};
+            valid_mask = 0;
+        }
+        [[nodiscard]] bool CheckOrSetEnable(u32 bit, bool enable) noexcept {
+            const bool valid = (valid_mask & bit) != 0;
+            const bool prev = (enables & bit) != 0;
+            if (valid && prev == enable) {
+                return false;
+            }
+            valid_mask |= bit;
+            if (enable) {
+                enables |= bit;
+            } else {
+                enables &= ~bit;
+            }
+            return true;
+        }
+
+        u64 epoch{~u64{0}};
+        u32 valid_mask{};
+        u32 enables{};
+        u32 num_viewports{};
+        std::array<VkViewport, Maxwell::NumViewports> viewports{};
+        u32 num_scissors{};
+        std::array<VkRect2D, Maxwell::NumViewports> scissors{};
+        f32 depth_bias_constant{};
+        f32 depth_bias_clamp{};
+        f32 depth_bias_slope{};
+        std::array<f32, 4> blend_constants{};
+        f32 depth_bounds_min{};
+        f32 depth_bounds_max{};
+        f32 line_width{};
+        VkCullModeFlags cull_mode{};
+        VkFrontFace front_face{};
+        VkCompareOp depth_compare_op{};
+        bool stencil_two_sided{};
+        VkStencilOp stencil_front_fail{};
+        VkStencilOp stencil_front_pass{};
+        VkStencilOp stencil_front_depth_fail{};
+        VkCompareOp stencil_front_compare{};
+        VkStencilOp stencil_back_fail{};
+        VkStencilOp stencil_back_pass{};
+        VkStencilOp stencil_back_depth_fail{};
+        VkCompareOp stencil_back_compare{};
+        VkPrimitiveTopology primitive_topology{};
+        VkLogicOp logic_op{};
+        VkLineRasterizationModeEXT line_raster_mode{};
+        VkConservativeRasterizationModeEXT conservative_raster_mode{};
+        std::array<VkColorComponentFlags, Maxwell::NumRenderTargets> color_write_masks{};
+        std::array<VkBool32, Maxwell::NumRenderTargets> color_blend_enables{};
+        std::array<VkColorBlendEquationEXT, Maxwell::NumRenderTargets> color_blend_equations{};
+        std::array<VkBool32, Maxwell::NumRenderTargets> color_write_enables{};
+    };
+    struct ViewportScissorEnv {
+        u32 window_origin_mode{};
+        u32 vp_scale_offset_enabled{};
+        u32 clip_x{};
+        u32 clip_width{};
+        u32 clip_y{};
+        u32 clip_height{};
+
+        [[nodiscard]] bool operator==(const ViewportScissorEnv&) const noexcept = default;
+    };
+    struct PendingViewportScissor {
+        VkViewport viewport;
+        VkRect2D scissor;
+        u32 viewport_slot;
+        u32 scissor_slot;
+        bool has_viewport;
+        bool has_scissor;
+    };
+    struct PendingDrawState {
+        enum class ScalarKind : u8 {
+            None = 0,
+            Enables = 1,
+            Basic = 2,
+            DepthBias = 3,
+            Stencil = 4,
+            DepthBiasStencil = 5,
+            StencilFull = 6,
+        };
+
+        u64 epoch;
+        PendingViewportScissor vp_sc;
+        const VertexInputState* vertex_input;
+        union ScalarUnion {
+            CompactEnablesPacket enables;
+            CompactBasicPacket basic;
+            CompactDepthBiasPacket depth_bias;
+            CompactStencilPacket stencil;
+            CompactDepthBiasStencilPacket depth_bias_stencil;
+            CompactStencilFullPacket stencil_full;
+        } scalar;
+        ScalarKind scalar_kind;
+        u8 color_write_enable_mask;
+        bool has_color_write_enable;
+        bool has_depth_bounds;
+        f32 depth_bounds_min;
+        f32 depth_bounds_max;
+
+        [[nodiscard]] bool HasAny() const noexcept {
+            return vp_sc.has_viewport || vp_sc.has_scissor || scalar_kind != ScalarKind::None ||
+                   has_color_write_enable || has_depth_bounds || vertex_input != nullptr;
+        }
+        [[nodiscard]] explicit operator bool() const noexcept {
+            return HasAny();
+        }
+    };
+    static_assert(std::is_trivially_destructible_v<PendingDrawState>);
+
+    ViewportScissorEnv last_vp_sc_env{};
+    bool vp_sc_env_valid{};
+    Maxwell::DepthMode last_vp_depth_mode{};
+    bool last_vp_is_rescaling{};
+    bool last_sc_is_rescaling{};
+    PendingViewportScissor* active_vp_sc_packet{};
+    DynamicStateCache dyn_cache{};
+    DynamicScalarPacket* active_scalar_packet{};
+    PendingDrawState pending_draw_state{};
+    PendingDrawState* active_draw_state{};
+    GraphicsPipeline::PendingDescriptorBind pending_descriptor_bind{};
+    Vulkan::PendingIndexBind pending_index_bind{};
+    static void ExecutePendingDrawState(vk::CommandBuffer cmdbuf, const PendingDrawState& state);
+    static void RecordDirectDraw(Scheduler& scheduler, DrawParams params,
+                                 std::pair<u64, u64> hashes,
+                                 GraphicsPipeline::PendingDescriptorBind pending_bind = {},
+                                 Vulkan::PendingIndexBind pending_index = {},
+                                 PendingDrawState pending_state = {},
+                                 std::source_location location = std::source_location::current());
+    void FlushPendingDescriptorBind();
+    /// Cached stride-69 stream bitmask to skip VertexRepackMask scans when no stream has stride 69.
+    const Tegra::Engines::Maxwell3D* last_repack_maxwell3d{};
+    s32 last_repack_channel_id = -1;
+    bool last_repack_dynamic_input{};
+    u32 stride69_streams_mask{};
+    Tegra::Engines::Maxwell3D::DirtyState::Flags dynamic_state_mask{};
+    Tegra::Engines::Maxwell3D::DirtyState::Flags vertex_input_clear_mask{};
+    Tegra::Engines::Maxwell3D::DirtyState::Flags viewport_clear_mask{};
+    Tegra::Engines::Maxwell3D::DirtyState::Flags scissor_clear_mask{};
+    std::atomic<u64> cache_filter_epoch{1};
+    bool amd_logic_op_workaround{};
+    u64 cached_title_program_id{~0ULL};
+    bool is_ocarina_title{false};
+    bool is_duskbloods_title{false};
+    bool pending_write_trace_enabled{false};
+    bool native_draw_capture_enabled{false};
+    void SyncCachedProgramId() noexcept;
+
+    struct PendingVolumeClear {
+        VkImage image;
+        u32 level;
+        VkRect2D rect;
+        u32 first_slice; ///< Absolute first slice in the 3D VkImage (base_layer + clear.layer)
+        u32 count;
+        size_t slice_bytes;
+        bool active;
+    };
+    PendingVolumeClear pending_volume_clear{};
+    vk::Buffer zero_volume_buffer;
+    size_t zero_volume_buffer_size{};
+    std::vector<std::pair<u64, vk::Buffer>> retired_zero_volume_buffers;
+    void EnsureZeroVolumeBuffer(size_t required_bytes);
+    void FlushPendingVolumeClear();
 
     /// Clears a 3D color target whose slices the framebuffer can't reach. Returns true when handled.
     bool ClearVolumeSlices(const Framebuffer* framebuffer, u32 first_slice, u32 slice_count);
@@ -334,6 +945,8 @@ private:
     boost::container::static_vector<VkSampler, MAX_TEXTURES> sampler_handles;
 
     u32 draw_counter = 0;
+    u64 last_flush_submit_serial = 0;
+    bool last_tfb_enabled{false};
     struct DuskTrackedTargets {
         Tegra::Engines::Fermi2D::Surface velocity{}; ///< address 0: nothing tracked
         bool has_depth{};
@@ -341,6 +954,10 @@ private:
         Tegra::Engines::Maxwell3D::Regs::ZetaSize zeta_size{};
         Tegra::Texture::MsaaMode msaa{};
         bool fresh{}; ///< drawn since the last take
+        bool scanned_valid{};
+        u64 scanned_rt_serial{};
+        const Tegra::Engines::Maxwell3D* scanned_maxwell3d{};
+        Tegra::Texture::MsaaMode scanned_msaa{};
         std::optional<std::chrono::steady_clock::time_point> last_taken;
     } dusk_targets;
     std::optional<u64> oot_camera_sample_frame;

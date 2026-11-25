@@ -80,17 +80,29 @@ class Nx2ListSlots {
     /// The back: an inline QMD with grid words x, y, z was just written at `device_addr`.
     void NoteInlineQmdGrid(DAddr device_addr, u32 x, u32 y, u32 z);
 
-    [[nodiscard]] bool HasOwed() const {
+    [[nodiscard]]
+#if defined(__clang__) || defined(__GNUC__)
+    [[gnu::always_inline]] inline
+#elif defined(_MSC_VER)
+    __forceinline
+#endif
+    bool HasOwed() const noexcept {
         return !owed.Empty();
     }
 
     /// Any thread: whether [device_addr, +size) holds an owed word. The back, about once per
     /// uniform bind, asks without the lock.
-    [[nodiscard]] bool Owes(DAddr device_addr, u64 size) const {
-        if (VideoCommon::GpuSplit::OnBackThread()) {
-            return owed.OverlapsOnBack(device_addr, size);
+    [[nodiscard]]
+#if defined(__clang__) || defined(__GNUC__)
+    [[gnu::always_inline]] inline
+#elif defined(_MSC_VER)
+    __forceinline
+#endif
+    bool Owes(DAddr device_addr, u64 size) const {
+        if (owed.Empty()) [[likely]] {
+            return false;
         }
-        return owed.Overlaps(device_addr, size);
+        return OwesSlow(device_addr, size);
     }
 
     /// The back: [first word, end of the last) of the owed words that overlap [device_addr, +size).
@@ -206,6 +218,19 @@ class Nx2ListSlots {
     void CheckDispatch(u32 slot);
 
   private:
+    [[nodiscard]]
+#if defined(__clang__) || defined(__GNUC__)
+    [[gnu::noinline, gnu::cold]]
+#elif defined(_MSC_VER)
+    __declspec(noinline)
+#endif
+    bool OwesSlow(DAddr device_addr, u64 size) const {
+        if (VideoCommon::GpuSplit::OnBackThread()) {
+            return owed.OverlapsOnBack(device_addr, size);
+        }
+        return owed.Overlaps(device_addr, size);
+    }
+
     static constexpr u32 NoEntry = ~0U;
     static constexpr u32 SlotWordBytes = Tegra::Nx2ListIndirect::SlotWords * sizeof(u32);
     static constexpr u32 ReadbackSlots = 256;
