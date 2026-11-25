@@ -186,12 +186,34 @@ struct ThreadData {
 
 inline thread_local ThreadData t_data;
 
+#if defined(__GNUC__) || defined(__clang__)
+#define NX2_PROFILE_NOINLINE __attribute__((noinline))
+#elif defined(_MSC_VER)
+#define NX2_PROFILE_NOINLINE __declspec(noinline)
+#else
+#define NX2_PROFILE_NOINLINE
+#endif
+
 class Scope {
 public:
-    explicit Scope(Zone zone_) : zone{zone_}, enabled{g_zones_enabled} {
-        if (!enabled) {
-            return;
+    explicit Scope(Zone zone_) noexcept : enabled{g_zones_enabled} {
+        if (enabled) [[unlikely]] {
+            Enter(zone_);
         }
+    }
+
+    ~Scope() noexcept {
+        if (enabled) [[unlikely]] {
+            Exit();
+        }
+    }
+
+    Scope(const Scope&) = delete;
+    Scope& operator=(const Scope&) = delete;
+
+private:
+    NX2_PROFILE_NOINLINE void Enter(Zone zone_) noexcept {
+        zone = zone_;
         parent_child_ns = t_data.child_ns;
         t_data.child_ns = 0;
         parent = t_data.current;
@@ -201,13 +223,12 @@ public:
         if (traced) {
             outer = StutterTrace::Open(stutter_categories[static_cast<size_t>(zone)], start,
                                        static_cast<size_t>(zone));
+        } else {
+            outer = StutterTrace::Category::None;
         }
     }
 
-    ~Scope() {
-        if (!enabled) {
-            return;
-        }
+    NX2_PROFILE_NOINLINE void Exit() noexcept {
         const u64 end = Ticks();
         const u64 elapsed = end - start;
         auto& data = t_data;
@@ -229,18 +250,16 @@ public:
         }
     }
 
-    Scope(const Scope&) = delete;
-    Scope& operator=(const Scope&) = delete;
-
-private:
-    Zone zone;
-    Zone parent{Zone::Other};
     bool enabled;
-    bool traced{};
-    StutterTrace::Category outer{StutterTrace::Category::None};
-    u64 start{};
-    u64 parent_child_ns{};
+    bool traced;
+    StutterTrace::Category outer;
+    Zone zone;
+    Zone parent;
+    u64 start;
+    u64 parent_child_ns;
 };
+
+#undef NX2_PROFILE_NOINLINE
 
 /// Amounts counted on the GPU thread, logged per second with the zones.
 enum class Counter : u32 {

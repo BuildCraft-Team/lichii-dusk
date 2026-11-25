@@ -682,8 +682,16 @@ inline std::vector<DataRamWords>& Channels() {
     return channels;
 }
 
+[[nodiscard]] inline bool HasChannels() noexcept {
+    return !Channels().empty();
+}
+
 [[nodiscard]] inline DataRamWords* FindChannel(const void* data_ram) {
-    for (DataRamWords& channel : Channels()) {
+    auto& channels = Channels();
+    if (channels.empty()) {
+        return nullptr;
+    }
+    for (DataRamWords& channel : channels) {
         if (channel.data_ram == data_ram) {
             return &channel;
         }

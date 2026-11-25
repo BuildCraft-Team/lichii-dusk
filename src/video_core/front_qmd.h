@@ -13,6 +13,8 @@
 #include <unordered_set>
 #include <vector>
 
+#include <boost/container/small_vector.hpp>
+
 #include "common/common_types.h"
 #include "video_core/gpu_split.h"
 #include "video_core/native_qmd.h"
@@ -144,13 +146,125 @@ public:
         written.overwritten = false;
     }
 
+    /// Summary of QMDs launched by an immediately-valued Signal() call, for placed SSBO write
+    /// tracking on the split front.
+    struct SignaledQmdSummary {
+        bool all_resolved{true};
+        boost::container::small_vector<Descriptor, 16> qmds;
+    };
+
+    /// Reads `size` bytes at `address` of `memory` as the back will see them (queued KeptUploads
+    /// overlaid newest-to-oldest per 256-byte granule, with guest memory filling uncovered bytes).
+    /// Returns false if unmapped, if uncovered bytes lie on a GPU-written page, or if covered by
+    /// an unrun non-upload write.
+    template <typename Memory>
+    [[nodiscard]] bool ReadPatchedRange(const GpuSplit& split, const Memory& memory,
+                                        GPUVAddr address, void* out, u64 size) const {
+        if (size == 0 || !memory.IsMapped(address, size)) {
+            return false;
+        }
+        constexpr GPUVAddr Granule = 256;
+        auto* const out_bytes = static_cast<u8*>(out);
+        const GPUVAddr end = address + size;
+        const size_t upload_count = (std::min)(uploads_count, uploads.size());
+
+        for (GPUVAddr chunk_addr = address; chunk_addr < end;) {
+            const GPUVAddr granule_begin = chunk_addr & ~(Granule - 1);
+            const GPUVAddr granule_end = granule_begin + Granule;
+            const GPUVAddr chunk_end = (std::min)(granule_end, end);
+            const u64 chunk_size = chunk_end - chunk_addr;
+            const auto device = memory.Device(chunk_addr);
+            if (!device) {
+                return false;
+            }
+            const u64 target = memory.WritesTarget(split, chunk_addr, chunk_size);
+            if (split.Ran(target)) {
+                if (memory.GpuWritten(*device, chunk_size)) {
+                    return false;
+                }
+                memory.Read(chunk_addr, out_bytes + (chunk_addr - address), chunk_size);
+                chunk_addr = chunk_end;
+                continue;
+            }
+
+            std::array<bool, Granule> covered{};
+            u64 remaining = chunk_size;
+            u64 last = target;
+            bool chain_done = false;
+            for (size_t step = 0; step < 16; ++step) {
+                const KeptUpload* found = nullptr;
+                for (size_t i = 1; i <= upload_count; ++i) {
+                    const KeptUpload& kept = uploads[(uploads_count - i) % uploads.size()];
+                    if (split.Ran(kept.position)) {
+                        break;
+                    }
+                    if (kept.memory == memory.Id() && kept.position == last &&
+                        kept.address < granule_end && granule_begin < kept.address + kept.size) {
+                        found = &kept;
+                        break;
+                    }
+                }
+                if (found == nullptr) {
+                    return false;
+                }
+                if (found->address < chunk_end && chunk_addr < found->address + found->size) {
+                    const GPUVAddr ov_begin = (std::max)(found->address, chunk_addr);
+                    const GPUVAddr ov_end =
+                        (std::min<GPUVAddr>)(found->address + found->size, chunk_end);
+                    for (GPUVAddr p = ov_begin; p < ov_end; ++p) {
+                        const size_t idx = static_cast<size_t>(p - chunk_addr);
+                        if (!covered[idx]) {
+                            covered[idx] = true;
+                            out_bytes[static_cast<size_t>(p - address)] =
+                                found->bytes[static_cast<size_t>(p - found->address)];
+                            --remaining;
+                        }
+                    }
+                    if (remaining == 0) {
+                        chain_done = true;
+                        break;
+                    }
+                }
+                if (split.Ran(found->prior)) {
+                    chain_done = true;
+                    break;
+                }
+                if (found->prior >= last) {
+                    return false;
+                }
+                last = found->prior;
+            }
+            if (!chain_done) {
+                return false;
+            }
+            if (remaining > 0) {
+                if (memory.GpuWritten(*device, chunk_size)) {
+                    return false;
+                }
+                std::array<u8, Granule> ram{};
+                memory.Read(chunk_addr, ram.data(), chunk_size);
+                for (u64 idx = 0; idx < chunk_size; ++idx) {
+                    if (!covered[static_cast<size_t>(idx)]) {
+                        out_bytes[static_cast<size_t>((chunk_addr - address) + idx)] =
+                            ram[static_cast<size_t>(idx)];
+                    }
+                }
+            }
+            chunk_addr = chunk_end;
+        }
+        return true;
+    }
+
     /// The scheduling of PCAS action `argument` on the QMD at `address` that the back runs at the
     /// entry just sent (KeplerCompute::ProcessNativeMethod); `inline_qmd`: the QMD it writes there
     /// right before. Notes what the launches it runs release, or has the signal wait. The entry
     /// must still be unpublished (GpuSplit::PublishHold): the back must not have run it.
     template <typename Memory>
     void Signal(GpuSplit& split, const Memory& memory, GPUVAddr address, u32 argument,
-                const Descriptor* inline_qmd) {
+                const Descriptor* inline_qmd, SignaledQmdSummary* out_summary = nullptr) {
+        if (out_summary != nullptr) {
+            *out_summary = {};
+        }
         split.NoteCacheWrite(); // The dispatches' shader stores
         const u64 position = split.Position();
         if (Nx2DrainCheck::g_enabled) {
@@ -160,20 +274,29 @@ public:
             CatchUp(split, memory);
         }
         if (!synced) {
+            if (out_summary != nullptr) {
+                out_summary->all_resolved = false;
+            }
             Count(g_acquire_stats.qmd_unvalued);
             split.NoteUnnotedReleases();
             return;
         }
         if (!waiting.empty()) {
             // Behind a signal still waiting.
+            if (out_summary != nullptr) {
+                out_summary->all_resolved = false;
+            }
             Wait(split, position, memory.Id(), address, argument, inline_qmd);
             return;
         }
         const Outcome outcome =
-            Attempt(split, memory, position, address, argument, inline_qmd, false);
+            Attempt(split, memory, position, address, argument, inline_qmd, false, out_summary);
         if (outcome.valued) {
             Count(g_acquire_stats.qmd_valued);
             return;
+        }
+        if (out_summary != nullptr) {
+            out_summary->all_resolved = false;
         }
         if (outcome.retry_after) {
             retry_after = *outcome.retry_after;
@@ -319,7 +442,8 @@ private:
     /// as the back reads it.
     template <typename Memory>
     Outcome Attempt(GpuSplit& split, const Memory& memory, u64 position, GPUVAddr address,
-                    u32 argument, const Descriptor* inline_qmd, bool late) {
+                    u32 argument, const Descriptor* inline_qmd, bool late,
+                    SignaledQmdSummary* out_summary = nullptr) {
         // The back finds the mappings every change sent before the signal made, and none after it.
         const u64 mapping_change = split.LastMappingChange();
         if (mapping_change > position) {
@@ -362,8 +486,19 @@ private:
             releases.push_back({destination, payload, flags});
             return true;
         };
+        boost::container::small_vector<Descriptor, 16> launched_qmds;
+        bool launched_overflow = false;
         scheduler.BeginAttempt();
-        scheduler.Signal(address, argument, read, release, [](const Descriptor&) { return true; });
+        scheduler.Signal(address, argument, read, release, [&](const Descriptor& launched) {
+            if (!late && out_summary != nullptr) {
+                if (launched_qmds.size() < 16) {
+                    launched_qmds.push_back(launched);
+                } else {
+                    launched_overflow = true;
+                }
+            }
+            return true;
+        });
         if (!failure && late && ReleasesIntoLateReads(memory)) {
             failure = Outcome{false, std::nullopt, QmdLoss::ReleasedInto};
         }
@@ -372,6 +507,10 @@ private:
             return *failure;
         }
         scheduler.CommitAttempt();
+        if (!late && out_summary != nullptr) {
+            out_summary->qmds = std::move(launched_qmds);
+            out_summary->all_resolved = !launched_overflow;
+        }
         if (late) {
             for (const u64 read_address : attempt_reads) {
                 if (const auto device = memory.Device(read_address)) {
@@ -589,7 +728,7 @@ private:
         // Plain and four-word releases are fence-flagged reports; reductions and maxima run in
         // SignalFence operations (KeplerCompute::ProcessNativeMethod).
         const auto landing =
-            reduction || maximum ? GpuSplit::FenceLanding() : GpuSplit::Landing::Fenced;
+            reduction || maximum ? GpuSplit::FenceLanding() : GpuSplit::ReportLanding(true);
         // The word a reduction or a maximum combines the payload with, before this write.
         Base base{0, QmdBase::Unknown};
         if (device && (reduction || maximum)) {
@@ -629,6 +768,9 @@ private:
             if (base.Exact() || (keeps_bound && base.kind == QmdBase::LowerBound)) {
                 note(*device, Tegra::ReduceSemaphore(op, is_signed, base.value, payload), true,
                      !base.Exact());
+            } else if (!is_signed && op == 2) {
+                // Unsigned MAX: MAX(x, payload) >= payload regardless of unknown base x.
+                note(*device, payload, true, true);
             } else {
                 note(*device, 0, false, false);
             }

@@ -33,13 +33,16 @@ bool MemoryManager::IsShuttingDown() const {
 using Tegra::Memory::GuestMemoryFlags;
 
 std::atomic<size_t> MemoryManager::unique_identifier_generator{};
+std::atomic<u64> MemoryManager::instance_id_generator{1};
 
 MemoryManager::MemoryManager(Core::System& system_, MaxwellDeviceMemoryManager& memory_, u64 address_space_bits_, GPUVAddr split_address_, u64 big_page_bits_, u64 page_bits_)
     : system{system_}, memory{memory_}, address_space_bits{address_space_bits_}
     , split_address{split_address_}, page_bits{page_bits_}, big_page_bits{big_page_bits_}
     , entries{}, big_entries{}
     , page_table{address_space_bits, address_space_bits + page_bits - 38, page_bits != big_page_bits ? page_bits : 0}
-    , kind_map{PTEKind::INVALID}, unique_identifier{unique_identifier_generator.fetch_add(1, std::memory_order_acq_rel)}
+    , kind_map{PTEKind::INVALID}
+    , unique_identifier{unique_identifier_generator.fetch_add(1, std::memory_order_acq_rel)}
+    , instance_id{instance_id_generator.fetch_add(1, std::memory_order_relaxed)}
     , accumulator{}
 {
     address_space_size = 1ULL << address_space_bits;
@@ -143,6 +146,13 @@ GPUVAddr MemoryManager::PageTableOp(GPUVAddr gpu_addr, [[maybe_unused]] DAddr de
     for (u64 offset{}; offset < size; offset += page_size) {
         const GPUVAddr current_gpu_addr = gpu_addr + offset;
         [[maybe_unused]] const auto current_entry_type = GetEntry(current_gpu_addr, false);
+        if (entry_type == EntryType::Mapped) {
+            const DAddr current_dev_addr = dev_addr + offset;
+            const auto index = PageEntryIndex(current_gpu_addr, false);
+            const u32 sub_value = static_cast<u32>(current_dev_addr >> cpu_page_bits);
+            page_table[index] = sub_value;
+            std::atomic_thread_fence(std::memory_order_release);
+        }
         SetEntry(current_gpu_addr, entry_type, false);
         if (current_entry_type != entry_type) {
             if (modified_size == 0) {
@@ -151,12 +161,6 @@ GPUVAddr MemoryManager::PageTableOp(GPUVAddr gpu_addr, [[maybe_unused]] DAddr de
             modified_size += page_size;
         } else {
             flush_modified();
-        }
-        if (entry_type == EntryType::Mapped) {
-            const DAddr current_dev_addr = dev_addr + offset;
-            const auto index = PageEntryIndex(current_gpu_addr, false);
-            const u32 sub_value = static_cast<u32>(current_dev_addr >> cpu_page_bits);
-            page_table[index] = sub_value;
         }
         remaining_size -= page_size;
     }
@@ -187,23 +191,19 @@ GPUVAddr MemoryManager::BigPageTableOp(GPUVAddr gpu_addr, [[maybe_unused]] DAddr
             modified_size = 0;
         }
     };
+    if (entry_type == EntryType::Mapped && size != 0) {
+        const std::size_t first_index = PageEntryIndex(gpu_addr, true);
+        const std::size_t last_index = PageEntryIndex(gpu_addr + size - 1, true);
+        big_page_table_dev.CommitRegion(first_index, last_index + 1);
+    }
     for (u64 offset{}; offset < size; offset += big_page_size) {
         const GPUVAddr current_gpu_addr = gpu_addr + offset;
         [[maybe_unused]] const auto current_entry_type = GetEntry(current_gpu_addr, true);
-        SetEntry(current_gpu_addr, entry_type, true);
-        if (current_entry_type != entry_type) {
-            if (modified_size == 0) {
-                modified_start = current_gpu_addr;
-            }
-            modified_size += big_page_size;
-        } else {
-            flush_modified();
-        }
         if (entry_type == EntryType::Mapped) {
             const DAddr current_dev_addr = dev_addr + offset;
             const auto index = PageEntryIndex(current_gpu_addr, true);
             const u32 sub_value = static_cast<u32>(current_dev_addr >> cpu_page_bits);
-            big_page_table_dev.Set(index, sub_value);
+            big_page_table_dev.GetUnchecked(index) = sub_value;
             const bool is_continuous = ([&] {
                 uintptr_t base_ptr{
                     reinterpret_cast<uintptr_t>(memory.GetPointer<u8>(current_dev_addr))};
@@ -221,6 +221,16 @@ GPUVAddr MemoryManager::BigPageTableOp(GPUVAddr gpu_addr, [[maybe_unused]] DAddr
                 return true;
             })();
             SetBigPageContinuous(index, is_continuous);
+            std::atomic_thread_fence(std::memory_order_release);
+        }
+        SetEntry(current_gpu_addr, entry_type, true);
+        if (current_entry_type != entry_type) {
+            if (modified_size == 0) {
+                modified_start = current_gpu_addr;
+            }
+            modified_size += big_page_size;
+        } else {
+            flush_modified();
         }
         remaining_size -= big_page_size;
     }
@@ -278,7 +288,7 @@ void MemoryManager::Unmap(GPUVAddr gpu_addr, std::size_t size) {
     VideoCommon::GpuTrace::NoteGmmuUnmap(*this, gpu_addr, size);
 }
 
-std::optional<DAddr> MemoryManager::GpuToCpuAddress(GPUVAddr gpu_addr) const {
+std::optional<DAddr> MemoryManager::GpuToCpuAddressSlow(GPUVAddr gpu_addr) const noexcept {
     if (!IsWithinGPUAddressRange(gpu_addr)) [[unlikely]] {
         return std::nullopt;
     }
@@ -390,8 +400,8 @@ template void MemoryManager::Write<u16>(GPUVAddr addr, u16 data);
 template void MemoryManager::Write<u32>(GPUVAddr addr, u32 data);
 template void MemoryManager::Write<u64>(GPUVAddr addr, u64 data);
 
-u8* MemoryManager::GetPointer(GPUVAddr gpu_addr) {
-    const auto address{GpuToCpuAddress(gpu_addr)};
+u8* MemoryManager::GetPointerSlow(GPUVAddr gpu_addr) noexcept {
+    const auto address{GpuToCpuAddressSlow(gpu_addr)};
     if (!address) {
         return {};
     }
@@ -399,8 +409,8 @@ u8* MemoryManager::GetPointer(GPUVAddr gpu_addr) {
     return memory.GetPointer<u8>(*address);
 }
 
-const u8* MemoryManager::GetPointer(GPUVAddr gpu_addr) const {
-    const auto address{GpuToCpuAddress(gpu_addr)};
+const u8* MemoryManager::GetPointerSlow(GPUVAddr gpu_addr) const noexcept {
+    const auto address{GpuToCpuAddressSlow(gpu_addr)};
     if (!address) {
         return {};
     }
@@ -730,20 +740,86 @@ bool MemoryManager::IsMemoryDirty(GPUVAddr gpu_addr, size_t size,
     return result;
 }
 
+size_t MemoryManager::LayoutSizeFromKinds(const std::vector<std::pair<s64, PTEKind>>& kinds,
+                                          GPUVAddr gpu_addr) noexcept {
+    const s64 address = static_cast<s64>(gpu_addr);
+    const auto it = std::upper_bound(kinds.begin(), kinds.end(), address,
+                                     [](s64 key, const auto& range) { return key < range.first; });
+    if (address >= 0 && it != kinds.begin() && std::prev(it)->second != PTEKind::INVALID) {
+        return it == kinds.end() ? static_cast<size_t>((std::numeric_limits<s64>::max)() - address)
+                                 : static_cast<size_t>(it->first - address);
+    }
+    return 0;
+}
+
+const MemoryManager::MappingSnapshot::Run* MemoryManager::FindRunCached(
+    GPUVAddr gpu_addr, const MappingSnapshot*& out_snapshot) const {
+    constexpr u32 NUM_ENTRIES = 8;
+    struct ThreadLocalRunCache {
+        u64 owner_id{};
+        u64 serial{};
+        u32 count{};
+        std::array<MappingSnapshot::Run, NUM_ENTRIES> entries{};
+    };
+    thread_local ThreadLocalRunCache cache{};
+    const u64 serial = map_serial.load(std::memory_order_acquire);
+    if (cache.owner_id == instance_id && cache.serial == serial) [[likely]] {
+        for (u32 i = 0; i < cache.count; ++i) {
+            const auto& run = cache.entries[i];
+            if (gpu_addr >= run.begin && gpu_addr < run.end) {
+                if (i != 0) {
+                    const auto hit = run;
+                    for (u32 j = i; j > 0; --j) {
+                        cache.entries[j] = cache.entries[j - 1];
+                    }
+                    cache.entries[0] = hit;
+                }
+                return &cache.entries[0];
+            }
+        }
+    } else {
+        cache.owner_id = instance_id;
+        cache.serial = serial;
+        cache.count = 0;
+    }
+    u64 snap_serial = serial;
+    const auto& snap = CurrentSnapshot(&snap_serial);
+    out_snapshot = &snap;
+    if (cache.serial != snap_serial) {
+        cache.owner_id = instance_id;
+        cache.serial = snap_serial;
+        cache.count = 0;
+    }
+    const auto& runs = snap.runs;
+    const auto it = std::upper_bound(
+        runs.begin(), runs.end(), gpu_addr,
+        [](GPUVAddr address, const MappingSnapshot::Run& run) { return address < run.begin; });
+    if (it != runs.begin() && gpu_addr < std::prev(it)->end) {
+        const MappingSnapshot::Run& run = *std::prev(it);
+        const u32 move_count = cache.count < NUM_ENTRIES ? cache.count : NUM_ENTRIES - 1;
+        for (u32 j = move_count; j > 0; --j) {
+            cache.entries[j] = cache.entries[j - 1];
+        }
+        cache.entries[0] = run;
+        if (cache.count < NUM_ENTRIES) {
+            ++cache.count;
+        }
+        return &cache.entries[0];
+    }
+    return nullptr;
+}
+
 size_t MemoryManager::MaxContinuousRange(GPUVAddr gpu_addr, size_t size) const {
     // Native storage buffers ask this for up to 8 MiB on each bind, ~90,000 times a second in
     // Ocarina's Kokiri village: answer from the runs kept at map time instead of walking pages.
     size_t result = 0;
     if (IsWithinGPUAddressRange(gpu_addr) && size <= address_space_size - gpu_addr) {
-        const auto& runs = CurrentSnapshot().runs;
-        const auto it = std::upper_bound(
-            runs.begin(), runs.end(), gpu_addr,
-            [](GPUVAddr address, const MappingSnapshot::Run& run) { return address < run.begin; });
-        if (it != runs.begin() && gpu_addr < std::prev(it)->end) {
-            result = (std::min<size_t>)(size, std::prev(it)->end - gpu_addr);
+        const MappingSnapshot* snap = nullptr;
+        if (const MappingSnapshot::Run* run = FindRunCached(gpu_addr, snap)) {
+            result = (std::min<size_t>)(size, static_cast<size_t>(run->end - gpu_addr));
         }
     }
-    if (VideoCommon::Nx2Perf::Slow(VideoCommon::Nx2Perf::Site::MappingRuns)) {
+    if (VideoCommon::Nx2Perf::Slow(VideoCommon::Nx2Perf::Site::MappingRuns)) [[unlikely]] {
         const size_t expected = MaxContinuousRangeUncached(gpu_addr, size);
         static std::atomic<u32> logged{};
         if (expected != result && logged.fetch_add(1, std::memory_order_relaxed) < 64) {
@@ -754,6 +830,73 @@ size_t MemoryManager::MaxContinuousRange(GPUVAddr gpu_addr, size_t size) const {
         return expected;
     }
     return result;
+}
+
+MemoryManager::StorageRangeInfo MemoryManager::ResolveStorageRange(GPUVAddr gpu_addr,
+                                                                   size_t max_size) const {
+    StorageRangeInfo info{};
+    if (IsWithinGPUAddressRange(gpu_addr)) {
+        const MappingSnapshot* snap = nullptr;
+        if (const MappingSnapshot::Run* run = FindRunCached(gpu_addr, snap)) {
+            const DAddr dev_addr = run->device_addr + (gpu_addr - run->begin);
+            if ((dev_addr >> MaxwellDeviceMemoryManager::AS_BITS) == 0) [[likely]] {
+                info.device_addr = dev_addr;
+                info.run_begin = run->begin;
+                info.run_end = run->end;
+                info.run_device_addr = run->device_addr;
+                info.run_layout_end = run->layout_end;
+                info.continuous_size =
+                    (std::min<size_t>)(max_size, static_cast<size_t>(run->end - gpu_addr));
+                info.mapped = true;
+            }
+            if (run->layout_end == 0) {
+                info.layout_size = 0;
+            } else if (run->layout_end != MappingSnapshot::SPLIT_LAYOUT_END) [[likely]] {
+                info.layout_size = static_cast<size_t>(run->layout_end - gpu_addr);
+            } else {
+                info.layout_size = LayoutSizeFromKinds(
+                    (snap != nullptr ? *snap : CurrentSnapshot()).kinds, gpu_addr);
+            }
+        } else {
+            info.layout_size = LayoutSizeFromKinds(
+                (snap != nullptr ? *snap : CurrentSnapshot()).kinds, gpu_addr);
+        }
+    }
+    if (VideoCommon::Nx2Perf::Slow(VideoCommon::Nx2Perf::Site::MappingRuns)) [[unlikely]] {
+        const size_t clamped = IsWithinGPUAddressRange(gpu_addr)
+                                   ? (std::min<size_t>)(max_size, address_space_size - gpu_addr)
+                                   : 0;
+        const size_t expected_cont = MaxContinuousRangeUncached(gpu_addr, clamped);
+        const auto expected_dev = GpuToCpuAddress(gpu_addr);
+        static std::atomic<u32> logged{};
+        if ((expected_cont != info.continuous_size || expected_dev.has_value() != info.mapped ||
+             (expected_dev && *expected_dev != info.device_addr)) &&
+            logged.fetch_add(1, std::memory_order_relaxed) < 64) {
+            LOG_ERROR(HW_GPU,
+                      "Nx2Perf mapping runs: ResolveStorageRange({:#x}, {:#x}) = "
+                      "(mapped={}, dev={:#x}, cont={:#x}), walk (mapped={}, dev={:#x}, cont={:#x})",
+                      gpu_addr, max_size, info.mapped, info.device_addr, info.continuous_size,
+                      expected_dev.has_value(), expected_dev.value_or(0), expected_cont);
+        }
+        info.mapped = expected_dev.has_value();
+        info.device_addr = expected_dev.value_or(0);
+        info.continuous_size = expected_cont;
+        info.run_begin = info.mapped ? gpu_addr : 0;
+        info.run_end = 0;
+    }
+    if (VideoCommon::Nx2Perf::Slow(VideoCommon::Nx2Perf::Site::LayoutSize)) [[unlikely]] {
+        const size_t expected_layout = GetMemoryLayoutSizeUncached(gpu_addr);
+        static std::atomic<u32> logged{};
+        if (expected_layout != info.layout_size &&
+            logged.fetch_add(1, std::memory_order_relaxed) < 64) {
+            LOG_ERROR(HW_GPU,
+                      "Nx2Perf mapping runs: ResolveStorageRange layout({:#x}) = {:#x}, kind map {:#x}",
+                      gpu_addr, info.layout_size, expected_layout);
+        }
+        info.layout_size = expected_layout;
+        info.run_end = 0;
+    }
+    return info;
 }
 
 void MemoryManager::UpdateContinuousRuns(GPUVAddr gpu_addr, size_t size) {
@@ -813,34 +956,56 @@ void MemoryManager::UpdateContinuousRuns(GPUVAddr gpu_addr, size_t size) {
     }
 }
 
-const MemoryManager::MappingSnapshot& MemoryManager::CurrentSnapshot() const {
+const MemoryManager::MappingSnapshot& MemoryManager::CurrentSnapshot(u64* out_serial) const {
     struct View {
-        size_t owner;
+        u64 owner;
         u64 serial;
         std::shared_ptr<const MappingSnapshot> snapshot;
     };
     thread_local std::array<View, 4> views{};
-    View& view = views[unique_identifier % views.size()];
+    View& view = views[instance_id % views.size()];
     const u64 serial = map_serial.load(std::memory_order_acquire);
-    if (view.owner == unique_identifier + 1 && view.serial == serial) {
+    if (view.owner == instance_id && view.serial == serial) {
+        if (out_serial != nullptr) {
+            *out_serial = serial;
+        }
         return *view.snapshot;
     }
     std::scoped_lock lock{runs_guard};
     if (!snapshot || snapshot_serial != serial) {
         auto next = std::make_shared<MappingSnapshot>();
         next->runs.reserve(continuous_runs.size());
-        for (const auto& [begin, run] : continuous_runs) {
-            next->runs.push_back({begin, run.end, run.device_addr});
-        }
         {
             std::unique_lock<std::mutex> kind_lock(guard);
             kind_map.ForEachRange(
                 [&](s64 start, PTEKind kind) { next->kinds.emplace_back(start, kind); });
         }
+        const auto& kinds = next->kinds;
+        size_t k = 0;
+        for (const auto& [begin, run] : continuous_runs) {
+            u64 layout_end = 0;
+            if (!kinds.empty()) {
+                while (k + 1 < kinds.size() && kinds[k + 1].first <= static_cast<s64>(begin)) {
+                    ++k;
+                }
+                const s64 kind_end = (k + 1 < kinds.size())
+                                         ? kinds[k + 1].first
+                                         : (std::numeric_limits<s64>::max)();
+                if (static_cast<s64>(run.end) > kind_end) {
+                    layout_end = MappingSnapshot::SPLIT_LAYOUT_END;
+                } else if (kinds[k].second != PTEKind::INVALID) {
+                    layout_end = static_cast<u64>(kind_end);
+                }
+            }
+            next->runs.push_back({begin, run.end, run.device_addr, layout_end});
+        }
         snapshot = std::move(next);
         snapshot_serial = serial;
     }
-    view = {unique_identifier + 1, serial, snapshot};
+    view = {instance_id, serial, snapshot};
+    if (out_serial != nullptr) {
+        *out_serial = serial;
+    }
     return *view.snapshot;
 }
 
@@ -887,17 +1052,8 @@ size_t MemoryManager::MaxContinuousRangeUncached(GPUVAddr gpu_addr, size_t size)
 size_t MemoryManager::GetMemoryLayoutSize(GPUVAddr gpu_addr,
                                           [[maybe_unused]] size_t max_size) const {
     // RangeMap::GetContinuousSizeFrom on the snapshot's copy of the kind map, without its lock.
-    size_t result = 0;
-    const s64 address = static_cast<s64>(gpu_addr);
-    const auto& kinds = CurrentSnapshot().kinds;
-    auto it = std::upper_bound(kinds.begin(), kinds.end(), address,
-                               [](s64 key, const auto& range) { return key < range.first; });
-    if (address >= 0 && it != kinds.begin() && std::prev(it)->second != PTEKind::INVALID) {
-        result = it == kinds.end()
-                     ? static_cast<size_t>((std::numeric_limits<s64>::max)() - address)
-                     : static_cast<size_t>(it->first - address);
-    }
-    if (VideoCommon::Nx2Perf::Slow(VideoCommon::Nx2Perf::Site::LayoutSize)) {
+    const size_t result = LayoutSizeFromKinds(CurrentSnapshot().kinds, gpu_addr);
+    if (VideoCommon::Nx2Perf::Slow(VideoCommon::Nx2Perf::Site::LayoutSize)) [[unlikely]] {
         const size_t expected = GetMemoryLayoutSizeUncached(gpu_addr);
         static std::atomic<u32> logged{};
         if (expected != result && logged.fetch_add(1, std::memory_order_relaxed) < 64) {

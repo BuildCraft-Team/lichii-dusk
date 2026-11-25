@@ -10,12 +10,16 @@
 #include <cstddef>
 #include <memory>
 #include <optional>
+#include <shared_mutex>
 #include <span>
+#include <unordered_map>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 #include "common/bit_field.h"
 #include "common/common_funcs.h"
 #include "common/common_types.h"
+#include "shader_recompiler/storage_write_extent.h"
 #include "video_core/engines/engine_interface.h"
 #include "video_core/engines/engine_upload.h"
 #include "video_core/fire_emblem_upscale.h"
@@ -52,6 +56,80 @@ namespace Tegra::Engines {
 
 /// Draws left to trace after an upscale fallback (debug aid).
 extern std::atomic<u32> g_nx2_trace_draws_after_upscale;
+
+/// Constant-buffer pointer slot of a written SSBO in a compiled native compute shader.
+struct WrittenSsboSlot {
+    u8 cbuf_index{};
+    u16 cbuf_offset{};
+    u32 indirect_offset{~0U};
+    Shader::StorageWriteExtent write_extent{};
+
+    [[nodiscard]] constexpr bool operator==(const WrittenSsboSlot&) const noexcept = default;
+};
+
+/// Immutable write schema published by the back's compute pipeline cache for Front placed SSBO
+/// write tracking (GpuSplit::NoteWideWrite).
+struct FrontProgramWriteSchema {
+    enum class Kind : u8 {
+        Unknown,
+        NoBufferWrites,
+        PlacedSsbos,
+        Unplaced,
+    };
+    static constexpr std::size_t MaxPlacedSlots = 16;
+
+    Kind kind{Kind::Unknown};
+    u8 count{};
+    std::array<WrittenSsboSlot, MaxPlacedSlots> slots{};
+};
+
+/// Cross-thread registry mapping (asid, program_va) -> (program_device_addr, code_invalidate_gen,
+/// FrontProgramWriteSchema). Survives unrelated GPU Map() calls; invalidated on shader code
+/// unmap/invalidation via InvalidateCode(). Front mirrors it lock-free via Generation() and
+/// CodeInvalidateGeneration().
+class FrontComputeWriteRegistry {
+public:
+    static FrontComputeWriteRegistry& Get();
+
+    void Publish(u64 asid, GPUVAddr program_va, DAddr program_device_addr,
+                 const FrontProgramWriteSchema& schema);
+    void Clear();
+    void InvalidateCode() noexcept;
+
+    [[nodiscard]] u64 Generation() const noexcept;
+    [[nodiscard]] u64 CodeInvalidateGeneration() const noexcept;
+    [[nodiscard]] FrontProgramWriteSchema Lookup(u64 asid, GPUVAddr program_va,
+                                                 DAddr program_device_addr) const;
+
+private:
+    struct Key {
+        u64 asid{};
+        GPUVAddr program_va{};
+
+        [[nodiscard]] constexpr bool operator==(const Key&) const noexcept = default;
+    };
+    struct KeyHash {
+        [[nodiscard]] std::size_t operator()(const Key& k) const noexcept {
+            u64 h = k.program_va ^ (k.asid * 0xbf58476d1ce4e5b9ULL);
+            h ^= h >> 30;
+            h *= 0xbf58476d1ce4e5b9ULL;
+            h ^= h >> 27;
+            h *= 0x94d049bb133111ebULL;
+            h ^= h >> 31;
+            return static_cast<std::size_t>(h);
+        }
+    };
+    struct Entry {
+        DAddr program_device_addr{};
+        u64 code_invalidate_gen{};
+        FrontProgramWriteSchema schema{};
+    };
+
+    mutable std::shared_mutex mutex;
+    std::unordered_map<Key, Entry, KeyHash> entries;
+    std::atomic<u64> generation{1};
+    std::atomic<u64> code_invalidate_gen{1};
+};
 
 /**
  * This Engine is known as GK104_Compute. Documentation can be found in:
@@ -256,6 +334,9 @@ public:
     /// Write multiple values to the register identified by method.
     void CallMultiMethod(Core::System& system, u32 method, const u32* base_start, u32 amount, u32 methods_pending) override;
 
+    /// GpuSplit's back: apply batched native plain register writes (each `method | (value << 32)`).
+    void WriteNativePlainRegisters(std::span<const u64> writes) noexcept;
+
     std::optional<GPUVAddr> GetIndirectComputeAddress() const {
         return indirect_compute;
     }
@@ -277,11 +358,21 @@ public:
     /// GPU thread split with macros on its front half (gpu_split.h, EDEN_NX2_SPLIT=2), called by
     /// the front instead of CallMethod for native compute engines: runs their macros and macro
     /// uploads against a copy of the registers and sends the register writes to the back.
+    struct FrontState;
+    FrontState& Front(VideoCommon::GpuSplit& split);
     bool FrontRunsMacros() const { return native_mode; }
     /// Whether FrontCallMethod takes `method`'s next word as a parameter of a macro it runs.
     bool FrontRunsMacroWord(u32 method) const;
     void FrontCallMethod(Core::System& system, VideoCommon::GpuSplit& split, u32 method,
                          u32 argument, bool is_last_call, const GPUVAddr* segment);
+    void FrontCallMethodWithState(Core::System& system, VideoCommon::GpuSplit& split,
+                                  FrontState& state, u32 method, u32 argument, bool is_last_call,
+                                  const GPUVAddr* segment);
+    void FrontCallIncreasingWithState(Core::System& system, VideoCommon::GpuSplit& split,
+                                      FrontState& state, u32 method, const u32* args, u32 count,
+                                      u32 methods_pending, GPUVAddr base_segment);
+    void FrontCallMacroSpanWithState(Core::System& system, VideoCommon::GpuSplit& split,
+                                     FrontState& state, u32 method, std::span<const u32> args);
     void FrontCallMultiMethod(Core::System& system, VideoCommon::GpuSplit& split, u32 method,
                               const u32* base_start, u32 amount, u32 methods_pending,
                               const GPUVAddr* segment);
@@ -291,8 +382,6 @@ public:
     bool FrontTakeListWords(VideoCommon::GpuSplit& split, u32 method, u32 count, u32 slot);
 
 private:
-    struct FrontState;
-    FrontState& Front(VideoCommon::GpuSplit& split);
     void ReleaseFront();
     void FrontApply(FrontState& state, u32 method, u32 argument, bool from_macro = false);
     /// `last_call`: the method's last word (the back's is_last_call; macro writes are their own).
@@ -300,12 +389,18 @@ private:
                          bool last_call);
     void FrontNoteUpload(VideoCommon::GpuSplit& split, FrontState& state, u32 method, u32 argument,
                          bool last_call);
+    void FrontNoteUploadWords(VideoCommon::GpuSplit& split, FrontState& state,
+                              std::span<const u32> words, bool last_call);
     void FrontNoteReport(VideoCommon::GpuSplit& split, const FrontState& state, u32 control);
-    void FrontInlineQmd(VideoCommon::GpuSplit& split, const FrontState& state, u32 last_word);
+    bool FrontInlineQmd(VideoCommon::GpuSplit& split, FrontState& state, u32 last_word);
+    bool FrontProgramWritesBuffer(FrontState& state, GPUVAddr program);
+    bool FrontNoteSignaledQmdWrites(VideoCommon::GpuSplit& split, FrontState& state,
+                                    std::span<const NativeQmdScheduler::Descriptor> qmds);
     void FrontQmdCheck(VideoCommon::GpuSplit& split);
     MacroEngine& FrontMacroEngine(FrontState& state);
     std::span<u32> FrontMacroPositions(FrontState& state);
-    void FrontRunMacro(Core::System& system, VideoCommon::GpuSplit& split, FrontState& state);
+    void FrontRunMacro(Core::System& system, VideoCommon::GpuSplit& split, FrontState& state,
+                       std::span<const u32> external_params = {});
     std::unique_ptr<FrontState> front;
     bool front_macros{}; ///< The front owns the macro code and bindings (the back skips them)
 
@@ -423,6 +518,7 @@ private:
     Upload::State upload_state;
     GPUVAddr upload_address;
     bool upload_dirty{};
+    bool upload_unflushed{};
 
     struct UploadInfo {
         GPUVAddr upload_address;

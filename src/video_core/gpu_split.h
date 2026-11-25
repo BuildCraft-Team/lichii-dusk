@@ -17,10 +17,12 @@
 #include <type_traits>
 #include <unordered_map>
 #include <utility>
+#include <vector>
 
 #include "common/common_types.h"
 #include "common/container/unordered_map.h"
 #include "video_core/nx2_fast_draw.h"
+#include "video_core/nx2_render_follower.h"
 
 namespace Core {
 class System;
@@ -32,6 +34,7 @@ class MemoryManager;
 
 namespace Tegra::Engines {
 class EngineInterface;
+class Maxwell3D;
 }
 
 namespace VideoCommon {
@@ -177,6 +180,8 @@ inline constexpr std::array<const char*, static_cast<size_t>(DrainSite::Count)> 
 // EDEN_NX2_SPLIT=1 keeps the macros on the back; EDEN_NX2_SPLIT=0 runs everything on one thread.
 class GpuSplit {
 public:
+    GpuSplit() = default;
+
     static GpuSplit& Get() {
         return instance;
     }
@@ -206,10 +211,13 @@ public:
     [[nodiscard]] static bool OnGpuThread() {
         return on_gpu_thread;
     }
-    /// Whether the calling thread owns the Vulkan scheduler: the back while it runs, else the
-    /// GPU thread. Other threads (CPU cores, services) must not record or submit work.
+    /// The GPU back owns the scheduler while the split runs, except while a draw packet is
+    /// lent to GPURender. Without the split the GPU thread owns it.
     [[nodiscard]] static bool OwnsScheduler() {
-        return Get().BackRunning() ? on_back_thread : on_gpu_thread;
+        if (on_render_thread) {
+            return true;
+        }
+        return Get().BackRunning() ? on_back_thread && !instance.RenderPending() : on_gpu_thread;
     }
     /// Draw state belongs to the split back thread, or the sole GPU scheduler owner.
     [[nodiscard]] static bool CanReuseDrawState() {
@@ -236,6 +244,19 @@ public:
     void MaybeStart(Core::System& system);
     void Stop();
 
+    static constexpr u32 DefaultFrontWaitSpins = 16384;
+    [[nodiscard]] static u32 FrontWaitSpins();
+    static void SetFrontWaitSpins(u32 spins);
+
+    void SetRenderFollowerSupported(bool supported) {
+        render_follower_supported = supported;
+    }
+    [[nodiscard]] bool CanPostRender() const {
+        return on_back_thread && render_terminal_draw;
+    }
+    void PostRender(Nx2RenderFollower::Work work);
+    void WaitRender();
+
     /// What the sender of an entry tells about the guest memory the back writes running it, for
     /// the front's reads of guest memory (WaitForWrites, MemoryWritesTarget).
     enum class Writes : u8 {
@@ -257,7 +278,7 @@ public:
                 const GPUVAddr* segment, Writes writes = Writes::Anywhere) {
         SelectEngine(engine);
         const size_t words = segment != nullptr ? 2 : 1;
-        u64* const entry = Reserve(words);
+        u64* const entry = ReserveNoFlush(words);
         entry[0] = static_cast<u64>(Kind::Method) | (is_last ? IsLast : 0) |
                    (segment != nullptr ? HasSegment : 0) | (u64{method & 0xffff} << 8) |
                    (u64{argument} << 32);
@@ -274,11 +295,49 @@ public:
     void MacroWrite(Tegra::Engines::EngineInterface* engine, u32 method, u32 argument,
                     Writes writes = Writes::Anywhere) {
         SelectEngine(engine);
-        u64* const entry = Reserve(1);
+        u64* const entry = ReserveNoFlush(1);
         entry[0] = static_cast<u64>(Kind::Method) | IsLast | Direct | (u64{method & 0xffff} << 8) |
                    (u64{argument} << 32);
         Commit(1);
         NoteWrites(writes);
+    }
+
+    [[nodiscard]] bool HasPendingStateWrites() const noexcept {
+        return state_count != 0;
+    }
+    void EnsureStateWriteReady(Tegra::Engines::EngineInterface* engine) {
+        if ((cb_count | compute_state_count) != 0 ||
+            (cb_bind_count != 0 && engine != cb_bind_engine)) [[unlikely]] {
+            FlushPendingSlow();
+        }
+        if (engine != state_engine) [[unlikely]] {
+            FlushState();
+            state_engine = engine;
+        }
+    }
+    void StateWritePrechecked(u32 method, u32 value, std::array<u8, 2> flags, bool breaks,
+                              bool anywhere) {
+        if (state_count == MaxStateWrites) [[unlikely]] {
+            FlushStateSlow();
+        }
+        const u32 idx = state_count;
+        state_writes[idx] = u64{method} | (u64{value} << 32);
+        state_count = idx + 1;
+        if (idx == 0) {
+            state_small_flags = flags;
+        } else {
+            if (idx == 1) {
+                state_flags[state_small_flags[0] >> 6] |= u64{1} << (state_small_flags[0] & 63);
+                state_flags[state_small_flags[1] >> 6] |= u64{1} << (state_small_flags[1] & 63);
+            }
+            state_flags[flags[0] >> 6] |= u64{1} << (flags[0] & 63);
+            state_flags[flags[1] >> 6] |= u64{1} << (flags[1] & 63);
+        }
+        if (breaks) {
+            state_break = method;
+            state_breaks = 1;
+        }
+        state_anywhere = state_anywhere || anywhere;
     }
 
     /// A Maxwell3D state register write (not in execution_mask) from the front, shadow RAM
@@ -290,19 +349,330 @@ public:
     /// anywhere. Port of Damfortx's state blocks (76548f0bf1), after #717's StateDelta.
     void StateWrite(Tegra::Engines::EngineInterface* engine, u32 method, u32 value,
                     std::array<u8, 2> flags, bool breaks, bool anywhere) {
-        if (engine != state_engine || state_count == MaxStateWrites) {
+        if ((cb_count | compute_state_count) != 0 ||
+            (cb_bind_count != 0 && engine != cb_bind_engine)) [[unlikely]] {
+            FlushPendingSlow();
+        }
+        if (engine != state_engine || state_count == MaxStateWrites) [[unlikely]] {
             FlushState();
             state_engine = engine;
         }
-        state_writes[state_count++] = u64{method} | (u64{value} << 32);
-        for (const u8 flag : flags) {
-            state_flags[flag / 64] |= u64{1} << (flag % 64);
+        const u32 idx = state_count;
+        state_writes[idx] = u64{method} | (u64{value} << 32);
+        state_count = idx + 1;
+        if (idx == 0) {
+            state_small_flags = flags;
+        } else {
+            if (idx == 1) {
+                state_flags[state_small_flags[0] >> 6] |= u64{1} << (state_small_flags[0] & 63);
+                state_flags[state_small_flags[1] >> 6] |= u64{1} << (state_small_flags[1] & 63);
+            }
+            state_flags[flags[0] >> 6] |= u64{1} << (flags[0] & 63);
+            state_flags[flags[1] >> 6] |= u64{1} << (flags[1] & 63);
         }
         if (breaks) {
             state_break = method;
-            state_breaks = true;
+            state_breaks = 1;
         }
         state_anywhere = state_anywhere || anywhere;
+    }
+
+    static constexpr u32 MaxComputeStateWrites = 64;
+    void ComputeStateWritePrechecked(u32 method, u32 value) {
+        if (compute_state_count == MaxComputeStateWrites) [[unlikely]] {
+            FlushComputeStateSlow();
+        }
+        compute_state_writes[compute_state_count++] = u64{method} | (u64{value} << 32);
+    }
+    void ComputeStateWrite(Tegra::Engines::EngineInterface* engine, u32 method, u32 value) {
+        if ((state_count | cb_count | cb_bind_count) != 0) [[unlikely]] {
+            FlushPendingSlow();
+        }
+        if (engine != compute_state_engine || compute_state_count == MaxComputeStateWrites)
+            [[unlikely]] {
+            FlushComputeState();
+            compute_state_engine = engine;
+        }
+        compute_state_writes[compute_state_count++] = u64{method} | (u64{value} << 32);
+    }
+
+    struct FastComputeStateBuffer {
+        u64* writes{};
+        u32* count{};
+        u32 max_writes{};
+    };
+    [[nodiscard]] FastComputeStateBuffer GetFastComputeStateBuffer() noexcept {
+        return FastComputeStateBuffer{
+            .writes = compute_state_writes.data(),
+            .count = &compute_state_count,
+            .max_writes = MaxComputeStateWrites,
+        };
+    }
+    void EnsureFastComputeStateReady(Tegra::Engines::EngineInterface* engine) {
+        if ((state_count | cb_count | cb_bind_count) != 0) [[unlikely]] {
+            FlushPendingSlow();
+        }
+        if (compute_state_engine != engine) [[unlikely]] {
+            FlushComputeState();
+            compute_state_engine = engine;
+        }
+    }
+    [[nodiscard]] FastComputeStateBuffer PrepareFastComputeState(
+        Tegra::Engines::EngineInterface* engine) {
+        EnsureFastComputeStateReady(engine);
+        return GetFastComputeStateBuffer();
+    }
+
+    static constexpr u32 MaxCbBinds = 16;
+    struct PendingCbBind {
+        static constexpr u32 RegOnlyFlag = 1U << 31;
+        static constexpr u32 StageShift = 28;
+        static constexpr u32 StageMask = 0x7U;
+        static constexpr u32 SizeMask = (1U << 28) - 1;
+        u32 raw_config;
+        /// bit 31 = RegOnlyFlag; bits 28..30 = stage (0..4); bits 0..27 = CB size in bytes
+        u32 meta_size;
+        GPUVAddr gpu_addr;
+    };
+    static_assert(sizeof(PendingCbBind) == 16);
+    static_assert(std::is_trivially_copyable_v<PendingCbBind>);
+
+    [[nodiscard]] bool HasPendingCbBinds() const noexcept {
+        return cb_bind_count != 0;
+    }
+    void CbBindWrite(Tegra::Engines::EngineInterface* engine, u32 stage, u32 raw_config, u32 size,
+                     GPUVAddr gpu_addr) {
+        if ((cb_count | compute_state_count) != 0 ||
+            (state_count != 0 && engine != state_engine) ||
+            (cb_bind_count != 0 && engine != cb_bind_engine)) [[unlikely]] {
+            FlushPendingSlow();
+        }
+        cb_bind_engine = engine;
+        const u32 meta = (stage << PendingCbBind::StageShift) | (size & PendingCbBind::SizeMask);
+        if (cb_bind_count != 0) {
+            PendingCbBind& prev = pending_cb_binds[cb_bind_count - 1];
+            if ((prev.meta_size & PendingCbBind::RegOnlyFlag) != 0 &&
+                ((prev.meta_size >> PendingCbBind::StageShift) & PendingCbBind::StageMask) ==
+                    stage) {
+                prev.raw_config = raw_config;
+                prev.meta_size = meta;
+                prev.gpu_addr = gpu_addr;
+                return;
+            }
+        }
+        if (cb_bind_count == MaxCbBinds) [[unlikely]] {
+            FlushPendingSlow();
+            cb_bind_engine = engine;
+        }
+        pending_cb_binds[cb_bind_count++] = PendingCbBind{
+            .raw_config = raw_config,
+            .meta_size = meta,
+            .gpu_addr = gpu_addr,
+        };
+    }
+    void CbBindRegWrite(Tegra::Engines::EngineInterface* engine, u32 stage, u32 raw_config) {
+        if ((cb_count | compute_state_count) != 0 ||
+            (state_count != 0 && engine != state_engine) ||
+            (cb_bind_count != 0 && engine != cb_bind_engine)) [[unlikely]] {
+            FlushPendingSlow();
+        }
+        cb_bind_engine = engine;
+        const u32 meta = PendingCbBind::RegOnlyFlag | (stage << PendingCbBind::StageShift);
+        if (cb_bind_count != 0) {
+            PendingCbBind& prev = pending_cb_binds[cb_bind_count - 1];
+            if ((prev.meta_size & PendingCbBind::RegOnlyFlag) != 0 &&
+                ((prev.meta_size >> PendingCbBind::StageShift) & PendingCbBind::StageMask) ==
+                    stage) {
+                prev.raw_config = raw_config;
+                return;
+            }
+        }
+        if (cb_bind_count == MaxCbBinds) [[unlikely]] {
+            FlushPendingSlow();
+            cb_bind_engine = engine;
+        }
+        pending_cb_binds[cb_bind_count++] = PendingCbBind{
+            .raw_config = raw_config,
+            .meta_size = meta,
+            .gpu_addr = 0,
+        };
+    }
+
+    static constexpr u32 MaxCbWords = 64;
+
+    [[nodiscard]] bool HasPendingCbWords() const noexcept {
+        return cb_count != 0;
+    }
+    void FlushCbWordsIfPending() {
+        if (cb_count != 0) [[unlikely]] {
+            FlushCbWordsSlow();
+        }
+    }
+    [[nodiscard]] bool NeedsCbBatchHeader(Tegra::Engines::EngineInterface* engine) const noexcept {
+        return cb_count == 0 || cb_count == MaxCbWords || cb_engine != engine;
+    }
+    [[nodiscard]] u32 CbWordsRemaining() const noexcept {
+        return MaxCbWords - cb_count;
+    }
+    /// Starts a new front-side const_buffer.buffer[0..15] batch (flushing any pending state or
+    /// previous CB batch first). Words in the batch share one ring entry and one NoteDeviceWrite.
+    void BeginCbWords(Tegra::Engines::EngineInterface* engine, const Tegra::MemoryManager* memory,
+                      GPUVAddr start_gpu_addr, DAddr dev_addr, bool dev_valid, u32 page_bytes_left,
+                      bool draw_pending, u8 offset, u32 word) {
+        if ((state_count | cb_count | cb_bind_count | compute_state_count) != 0) [[unlikely]] {
+            FlushPendingSlow();
+        }
+        cb_engine = engine;
+        cb_memory = memory;
+        cb_start_gpu_addr = start_gpu_addr;
+        cb_dev_addr = dev_addr;
+        cb_dev_valid = dev_valid;
+        cb_page_bytes_left = page_bytes_left;
+        cb_draw_pending = draw_pending;
+        cb_words[0] = word;
+        cb_first_off = offset;
+        cb_mode = 0;
+        cb_count = 1;
+    }
+    void BeginCbWordsContiguous(Tegra::Engines::EngineInterface* engine,
+                                const Tegra::MemoryManager* memory, GPUVAddr start_gpu_addr,
+                                DAddr dev_addr, bool dev_valid, u32 page_bytes_left,
+                                bool draw_pending, u8 first_offset, const u32* words, u32 count) {
+        if ((state_count | cb_count | cb_bind_count | compute_state_count) != 0) [[unlikely]] {
+            FlushPendingSlow();
+        }
+        cb_engine = engine;
+        cb_memory = memory;
+        cb_start_gpu_addr = start_gpu_addr;
+        cb_dev_addr = dev_addr;
+        cb_dev_valid = dev_valid;
+        cb_page_bytes_left = page_bytes_left;
+        cb_draw_pending = draw_pending;
+        std::memcpy(cb_words.data(), words, size_t{count} * sizeof(u32));
+        cb_first_off = first_offset;
+        cb_mode = count > 1 ? 1 : 0;
+        cb_count = count;
+    }
+    void AppendCbWord(u8 offset, u32 word) noexcept {
+        const u32 idx = cb_count;
+        cb_words[idx] = word;
+        if (cb_mode == 0) {
+            if (offset != cb_first_off) {
+                if (idx == 1 && offset == static_cast<u8>((cb_first_off + 1) & 15)) {
+                    cb_mode = 1;
+                } else {
+                    MaterializeCbOffsets();
+                    cb_offsets[idx] = offset;
+                }
+            }
+        } else if (cb_mode == 1) {
+            if (offset != static_cast<u8>((cb_first_off + idx) & 15)) {
+                MaterializeCbOffsets();
+                cb_offsets[idx] = offset;
+            }
+        } else {
+            cb_offsets[idx] = offset;
+        }
+        cb_count = idx + 1;
+    }
+    void AppendCbWordsContiguous(u8 first_offset, const u32* words, u32 count) noexcept {
+        if (count == 0) {
+            return;
+        }
+        const u32 base = cb_count;
+        std::memcpy(cb_words.data() + base, words, size_t{count} * sizeof(u32));
+        if (cb_mode == 0) {
+            if (count == 1 && first_offset == cb_first_off) {
+                // Stays Const (mode 0)
+            } else if (base == 1 && first_offset == static_cast<u8>((cb_first_off + 1) & 15)) {
+                cb_mode = 1;
+            } else {
+                MaterializeCbOffsets();
+                for (u32 i = 0; i < count; ++i) {
+                    cb_offsets[base + i] = static_cast<u8>((first_offset + i) & 15);
+                }
+            }
+        } else if (cb_mode == 1) {
+            if (first_offset != static_cast<u8>((cb_first_off + base) & 15)) {
+                MaterializeCbOffsets();
+                for (u32 i = 0; i < count; ++i) {
+                    cb_offsets[base + i] = static_cast<u8>((first_offset + i) & 15);
+                }
+            }
+        } else {
+            for (u32 i = 0; i < count; ++i) {
+                cb_offsets[base + i] = static_cast<u8>((first_offset + i) & 15);
+            }
+        }
+        cb_count = base + count;
+    }
+
+    /// Direct pointers to the front's state-write, CB-word, and CB-bind staging buffers for
+    /// TuringMacroJit's inline fast-append paths.
+    struct FastStateBuffer {
+        u64* writes{};
+        u32* count{};
+        u64* flags{};
+        u8* small_flags{};
+        u32* break_method{};
+        u8* breaks{};
+        bool* anywhere{};
+        u32 max_writes{};
+        u32* cb_words{};
+        u8* cb_offsets{};
+        u32* cb_count{};
+        u8* cb_mode{};
+        u8* cb_first_off{};
+        u32 cb_max_writes{};
+        GPUVAddr* cb_start_gpu_addr{};
+        u32* cb_page_bytes_left{};
+        bool* cb_draw_pending{};
+        PendingCbBind* cb_binds{};
+        u32* cb_bind_count{};
+        u32 cb_bind_max{};
+    };
+    [[nodiscard]] FastStateBuffer GetFastStateBuffer() noexcept {
+        return FastStateBuffer{
+            .writes = state_writes.data(),
+            .count = &state_count,
+            .flags = state_flags.data(),
+            .small_flags = state_small_flags.data(),
+            .break_method = &state_break,
+            .breaks = &state_breaks,
+            .anywhere = &state_anywhere,
+            .max_writes = MaxStateWrites,
+            .cb_words = cb_words.data(),
+            .cb_offsets = cb_offsets.data(),
+            .cb_count = &cb_count,
+            .cb_mode = &cb_mode,
+            .cb_first_off = &cb_first_off,
+            .cb_max_writes = MaxCbWords,
+            .cb_start_gpu_addr = &cb_start_gpu_addr,
+            .cb_page_bytes_left = &cb_page_bytes_left,
+            .cb_draw_pending = &cb_draw_pending,
+            .cb_binds = pending_cb_binds.data(),
+            .cb_bind_count = &cb_bind_count,
+            .cb_bind_max = MaxCbBinds,
+        };
+    }
+    void EnsureFastStateReady(Tegra::Engines::EngineInterface* engine,
+                              const Tegra::MemoryManager* memory) {
+        if (compute_state_count != 0 || (cb_count != 0 && cb_engine != engine) ||
+            (cb_bind_count != 0 && cb_bind_engine != engine) ||
+            (state_count != 0 && state_engine != engine)) [[unlikely]] {
+            FlushPendingSlow();
+        }
+        state_engine = engine;
+        cb_bind_engine = engine;
+        if (cb_count == 0) {
+            cb_engine = engine;
+            cb_memory = memory;
+        }
+    }
+    [[nodiscard]] FastStateBuffer PrepareFastState(Tegra::Engines::EngineInterface* engine,
+                                                   const Tegra::MemoryManager* memory) {
+        EnsureFastStateReady(engine, memory);
+        return GetFastStateBuffer();
     }
 
     /// Defer flag: the call doesn't end fast draw reuse (nx2_fast_draw.h).
@@ -372,12 +742,16 @@ public:
         PublishHold(GpuSplit& split_, bool hold) : split{split_}, was_held{split_.publish_held} {
             if (hold) {
                 split.publish_held = true;
+                split.next_publish_check = ~u64{0};
             }
         }
         ~PublishHold() {
             if (split.publish_held != was_held) {
                 split.publish_held = was_held;
-                split.PublishIfDue();
+                split.RecomputePublishCheck();
+                if (split.write_position >= split.next_publish_check) {
+                    split.PublishIfDue();
+                }
             }
         }
         PublishHold(const PublishHold&) = delete;
@@ -391,7 +765,7 @@ public:
     /// runs its idle hook (the deferred submit) and sleeps now instead of spinning for more, as it
     /// did when every poll drained (Drain asks for the hook), but without the wait.
     void SettleIdleBack() {
-        if (state_count != 0) {
+        if ((state_count | cb_count | compute_state_count | cb_bind_count) != 0) {
             Publish();
             return;
         }
@@ -407,9 +781,9 @@ public:
     /// Waits until the back executed everything sent so far.
     void Drain(DrainSite site = DrainSite::Other);
     /// The ring position after the entries sent so far, for WaitUntil and Ran. The state writes
-    /// gathered so far (StateWrite) are sent first.
+    /// and CB words gathered so far are sent first.
     [[nodiscard]] u64 Position() {
-        FlushState();
+        FlushPending();
         return write_position;
     }
     /// The same through a const reference, without sending the gathered state writes: the
@@ -432,6 +806,21 @@ public:
     void NoteWriter() {
         last_writer_position = write_position;
     }
+    /// Placed bounded wide write (e.g. a compute SSBO range [begin, end) in device memory).
+    /// Coalesces matching ranges, compacts completed entries on overflow, and only promotes an
+    /// unconsumed evicted slot to last_writer_position / synced_writer_position so no write is lost.
+    void NoteWideWrite(DAddr begin, DAddr end);
+    [[nodiscard]] u64 LastWriterPosition() const noexcept {
+        return (std::min)(last_writer_position, write_position);
+    }
+    [[nodiscard]] u64 LastWideWrite() const noexcept {
+        return (std::min)(last_wide_write, write_position);
+    }
+    /// Position of the newest placed wide write (NoteWideWrite) overlapping [address, +size),
+    /// or 0 if none (or all have already been consumed by the back thread).
+    [[nodiscard]] u64 WideWritesTarget(const Tegra::MemoryManager& memory, GPUVAddr address,
+                                       u64 size) const;
+    [[nodiscard]] u64 DeviceWideWritesTarget(DAddr address, u64 size) const;
     /// Waits until the back executed the compute and copy work sent so far (not what came after).
     /// Returns whether any of it was still queued.
     bool WaitForWriters();
@@ -441,6 +830,9 @@ public:
     /// `queued_release`: the position the back runs the queued release that met an acquire by,
     /// for the list waits' split (AcquireStats::site_queued_waits); 0 for any other sync.
     void NoteSync(u64 queued_release = 0) {
+        if (cb_count != 0) [[unlikely]] {
+            FlushCbWordsSlow();
+        }
         last_sync_position = write_position;
         synced_writer_position = last_writer_position;
         queued_sync_release = queued_release;
@@ -479,6 +871,14 @@ public:
     /// yet.
     [[nodiscard]] std::optional<QueuedSemaphoreWrite> QueuedSemaphoreWriteAt(
         u64 device_address) const;
+    struct LandedSemaphoreWrite {
+        u32 payload;
+        u64 position;
+    };
+    /// The last known non-fenced semaphore write sent to `device_address`, even after it landed in
+    /// memory. Invalidated if an unknown or fenced write is sent to the same word.
+    [[nodiscard]] std::optional<LandedSemaphoreWrite> LastKnownSemaphoreAt(
+        u64 device_address) const noexcept;
     struct SettledWord {
         u32 value;
         std::optional<u64> release; ///< The position the back runs the noted release by
@@ -556,9 +956,22 @@ public:
     /// the writers a command list fetched now is ordered after. Returns whether any of it was
     /// still queued.
     bool WaitForSyncedWriters();
+    [[nodiscard]] u64 SyncedWriterPosition() const noexcept {
+        return synced_writer_position;
+    }
+    [[nodiscard]] u64 LastSyncPosition() const noexcept {
+        return last_sync_position;
+    }
+
+    static constexpr u64 MaxCoarseNotedBytes = u64{16} << 20;
 
     /// The entry just sent (Writes::Noted) writes [address, address + size) of `memory`.
     void NoteWrite(const Tegra::MemoryManager& memory, GPUVAddr address, u64 size);
+    /// The entry just sent (Writes::Noted) writes [device_address, device_address + size) in
+    /// device memory directly, bypassing GPU->CPU page translation when already cached.
+    void NoteDeviceWrite(DAddr device_address, u64 size) {
+        NoteDeviceWriteAt(device_address, size, write_position);
+    }
     /// The same for a one-word release to `address` noted with NoteSemaphoreWrite. Placed apart
     /// from the other writes: the noted releases are known word by word, so one to the next word
     /// leaves what a note tells of this one (OtherWritesTarget). Readers wait for both.
@@ -594,6 +1007,10 @@ public:
     [[nodiscard]] u64 LastUnplacedWrite() const {
         return (std::min)(last_unplaced_write, write_position);
     }
+    /// The position after the last entry sent that noted any placed write (NoteWrite/NoteDeviceWrite).
+    [[nodiscard]] u64 LastNotedWrite() const noexcept {
+        return (std::min)(last_noted_write, write_position);
+    }
     /// The position after the last entry sent that may change the GPU's mappings (NoteAnyWrite).
     [[nodiscard]] u64 LastMappingChange() const {
         return (std::min)(last_mapping_change, write_position);
@@ -623,8 +1040,16 @@ private:
         Method, ///< Bits 8-23 method, 32-63 argument; flags IsLast, HasSegment (word 1)
         Multi,  ///< Bits 8-23 method, 32-63 amount; word 1 methods pending, [segment], words
         Call,   ///< Bits 8-31 payload size in words; word 1 thunk, then the payload
-        State,  ///< Bits 8-23 last method that breaks, 32-63 count; flag HasBreak; words 1-4
-                ///< dirty flags; then (method | value << 32) per write (StateWrite)
+        State,      ///< Bits 8-23 last method that breaks, 32-63 count; flag HasBreak; words 1-4
+                    ///< dirty flags; then (method | value << 32) per write (StateWrite)
+        StateSmall, ///< Compact 1-write State: bits 8-15 flag0, 16-23 flag1; flag HasBreak;
+                    ///< word 1: (method | value << 32)
+        CbWords,    ///< Batched const_buffer.buffer[0..15]: bits 4-5 mode (0=const, 1=inc,
+                    ///< 2=general), 8-15 count, 16-19 first_off; words + optional offset bytes
+        ComputeState, ///< Batched KeplerCompute plain register writes: bits 32-63 count; then
+                      ///< (method | value << 32) per write
+        CbBinds,    ///< Batched Maxwell3D bind_groups[0..4].raw_config: bits 8-15 count; then
+                    ///< count * PendingCbBind (2 u64 words each)
     };
     static constexpr u64 IsLast = 1 << 4;
     static constexpr u64 HasSegment = 1 << 5;
@@ -653,7 +1078,6 @@ private:
     static constexpr u64 MaxNotedBytes = 0x4000;
     static constexpr u32 WriteSlotBits = 12; ///< Sets
     static constexpr u32 CoarseGranuleBits = 16;
-    static constexpr u64 MaxCoarseNotedBytes = u64{16} << 20;
     static constexpr u32 CoarseSlotBits = 10;
     /// Sets of the one-word releases NoteSemaphoreRelease places, by 256-byte granule as well.
     static constexpr u32 SemaphoreSlotBits = 8;
@@ -704,15 +1128,40 @@ private:
 
     /// Sends the state writes gathered so far (before any other entry, publish or wait).
     void FlushState() {
-        if (state_count != 0) {
+        if (state_count != 0) [[unlikely]] {
             FlushStateSlow();
         }
     }
     void FlushStateSlow();
+    void FlushComputeState() {
+        if (compute_state_count != 0) [[unlikely]] {
+            FlushComputeStateSlow();
+        }
+    }
+    void FlushComputeStateSlow();
+    void FlushCbBindsSlow();
+    void FlushCbWordsSlow();
+    void MaterializeCbOffsets() noexcept {
+        if (cb_mode == 0) {
+            std::memset(cb_offsets.data(), cb_first_off, cb_count);
+        } else if (cb_mode == 1) {
+            const u8 first = cb_first_off;
+            for (u32 i = 0; i < cb_count; ++i) {
+                cb_offsets[i] = static_cast<u8>((first + i) & 15);
+            }
+        }
+        cb_mode = 2;
+    }
+    /// Sends any gathered state writes, CB binds, CB words, or compute plain writes.
+    void FlushPending() {
+        if ((state_count | cb_count | compute_state_count | cb_bind_count) != 0) [[unlikely]] {
+            FlushPendingSlow();
+        }
+    }
+    void FlushPendingSlow();
 
-    /// Room for an entry of `words` at the write position (never across the ring's end).
-    u64* Reserve(size_t words) {
-        FlushState();
+    /// Room for an entry of `words` at the write position without re-checking FlushPending.
+    u64* ReserveNoFlush(size_t words) {
         const size_t index = write_position & RingMask;
         if (index + words <= RingWords && write_position + words - consumed_cache <= RingWords)
             [[likely]] {
@@ -720,42 +1169,46 @@ private:
         }
         return ReserveSlow(words);
     }
+    /// Room for an entry of `words` at the write position (never across the ring's end).
+    u64* Reserve(size_t words) {
+        FlushPending();
+        return ReserveNoFlush(words);
+    }
     u64* ReserveSlow(size_t words);
     void Commit(size_t words) {
         last_entry_start = write_position;
         write_position += words;
-        PublishIfDue();
+        if (write_position >= next_publish_check) [[unlikely]] {
+            PublishIfDue();
+        }
     }
-    void PublishIfDue() {
+    void RecomputePublishCheck() noexcept {
         if (publish_held) {
+            next_publish_check = ~u64{0};
             return;
         }
-        const u64 unpublished = write_position - published_local;
-        if (unpublished >= publish_every) {
-            Publish();
-            return;
-        }
-        // The back waits for work at the last position published (back_idle_at): it gets these
-        // words after a few, not after publish_every. A drain used to restart it like that.
-        if (unpublished >= PublishAfterWait &&
-            back_idle_at.load(std::memory_order_relaxed) == published_local) {
-            Count(g_acquire_stats.early_publishes);
-            Publish();
-        }
+        const u64 periodic = published_local + publish_every;
+        next_publish_check = (std::min)(periodic, next_idle_check);
     }
+    void PublishRing();
+    void PublishIfDue();
     void WaitForSpace(size_t words);
-    void SelectEngine(Tegra::Engines::EngineInterface* engine) {
-        FlushState();
+    void SelectEngineNoFlush(Tegra::Engines::EngineInterface* engine) {
         if (engine != front_engine) [[unlikely]] {
             SwitchEngine(engine);
         }
+    }
+    void SelectEngine(Tegra::Engines::EngineInterface* engine) {
+        FlushPending();
+        SelectEngineNoFlush(engine);
     }
     void SwitchEngine(Tegra::Engines::EngineInterface* engine);
     bool WaitFor(u64 target, DrainSite site);
 
     /// One step of a front wait for the back to consume `target`.
-    void Backoff(u32 spins, u64 target);
-    /// After the back stored `consumed`: wakes a front sleeping in Backoff.
+    void Backoff(u32 spins, u64 target, u32 spin_limit);
+    void SleepForBack(u64 target, bool wait_for_idle = false);
+    /// After the back published consumption or finished its idle hook.
     void NotifyFront() {
         if (front_waiting.load(std::memory_order_seq_cst)) {
             front_wake.fetch_add(1, std::memory_order_seq_cst);
@@ -764,6 +1217,11 @@ private:
     }
 
     void BackLoop(std::stop_token stop_token);
+    void RenderLoop();
+    [[nodiscard]] bool RenderPending() const {
+        return render_follower && render_follower->Pending();
+    }
+    [[nodiscard]] bool CanOverlapRender(u64 entry) const;
     /// Runs the entry at `entry` (of the `words` published before the ring's end), returns its size.
     size_t Execute(const u64* entry, size_t words);
 
@@ -796,6 +1254,17 @@ private:
     /// The front's NoteSemaphoreWrite, by word address.
     Common::unordered_map<u64, SemaphoreWrite> semaphore_writes;
     size_t semaphore_writes_limit = 1024; ///< Forget what the back ran past this many
+    static constexpr size_t LastLandedSemaphoreSlots = 64;
+    struct LastLandedSemaphoreEntry {
+        u64 word{};
+        u32 payload{};
+        u64 position{};
+        bool valid{};
+    };
+    std::array<LastLandedSemaphoreEntry, LastLandedSemaphoreSlots> last_landed_semaphores{};
+    static size_t LandedSemaphoreSlot(u64 word) noexcept {
+        return static_cast<size_t>(((word >> 2) * 0x9E3779B97F4A7C15ULL) >> 58);
+    }
     /// After the last entry that may write guest memory anywhere, the caches included
     /// (NoteCacheWrite) or not (NoteUnplacedWrite), the last one that may change the mappings
     /// (NoteAnyWrite), the last one NoteWrite placed, and the placed writes by granule.
@@ -806,11 +1275,22 @@ private:
     alignas(64) std::array<WriteSet, size_t{1} << WriteSlotBits> write_sets{};
     alignas(64) std::array<WriteSet, size_t{1} << CoarseSlotBits> coarse_sets{};
     alignas(64) std::array<WriteSet, size_t{1} << SemaphoreSlotBits> semaphore_sets{};
+    static constexpr size_t WideWriteSlots = 256;
+    struct WideWrite {
+        DAddr begin{};
+        DAddr end{};
+        u64 position{};
+    };
+    alignas(64) std::array<WideWrite, WideWriteSlots> wide_writes{};
+    u32 wide_write_count{};
+    u64 last_wide_write{};
     /// fenced_landed reaches it once the releases NoteUnnotedReleases told of landed.
     u64 unnoted_releases_landed{};
     /// A PublishHold lives: Commit publishes nothing.
     bool publish_held{};
     u64 published_local{};
+    u64 next_idle_check{PublishAfterWait};
+    u64 next_publish_check{PublishAfterWait};
     u64 consumed_cache{};
     /// Words between publishes: small right after a drain, while the back has nothing to do.
     size_t publish_every{PublishEvery};
@@ -819,10 +1299,38 @@ private:
     Tegra::Engines::EngineInterface* state_engine{};
     u32 state_count{};
     u32 state_break{};
-    bool state_breaks{};
+    u8 state_breaks{};
     bool state_anywhere{};
+    std::array<u8, 2> state_small_flags{};
     std::array<u64, StateFlagWords> state_flags{};
     std::array<u64, MaxStateWrites> state_writes{};
+    /// Batched KeplerCompute plain register writes (ComputeStateWrite).
+    Tegra::Engines::EngineInterface* compute_state_engine{};
+    u32 compute_state_count{};
+    std::array<u64, MaxComputeStateWrites> compute_state_writes{};
+    /// Batched Maxwell3D CB binds (CbBindWrite), kept alongside StateWrite without fragmenting it.
+    Tegra::Engines::EngineInterface* cb_bind_engine{};
+    u32 cb_bind_count{};
+    std::array<PendingCbBind, MaxCbBinds> pending_cb_binds{};
+    /// The const_buffer.buffer[0..15] writes being gathered (BeginCbWords / AppendCbWord).
+    Tegra::Engines::EngineInterface* cb_engine{};
+    const Tegra::MemoryManager* cb_memory{};
+    GPUVAddr cb_start_gpu_addr{};
+    DAddr cb_dev_addr{};
+    u32 cb_page_bytes_left{};
+    u32 cb_count{};
+    u8 cb_mode{};
+    u8 cb_first_off{};
+    bool cb_dev_valid{};
+    bool cb_draw_pending{};
+    std::array<u32, MaxCbWords> cb_words{};
+    std::array<u8, MaxCbWords> cb_offsets{};
+    /// 1-page translation cache for FlushCbWordsSlow when TuringMacroJit starts word-0 inline.
+    const Tegra::MemoryManager* cb_cache_memory{};
+    GPUVAddr cb_cache_gpu_page{~u64{0}};
+    DAddr cb_cache_dev_page{};
+    u64 cb_cache_map_serial{~u64{0}};
+    bool cb_cache_dev_valid{};
 
     // Back side, in its own block.
     alignas(128) Tegra::Engines::EngineInterface* back_engine{};
@@ -850,6 +1358,7 @@ private:
     std::mutex fenced_mutex;
     std::deque<HeldEntry> fenced_entries;
     u64 fenced_sealed{}; ///< EntryTag of the position the back last published as consumed
+    std::atomic<bool> fenced_entries_empty{true};
     void ReleaseFencedWrite(u64 tag);
     /// The back is about to publish `position` as consumed.
     void SealFencedEntries(u64 position);
@@ -865,6 +1374,13 @@ private:
     static GpuSplit instance;
     static inline thread_local bool on_back_thread{};
     static inline thread_local bool on_gpu_thread{};
+    static inline thread_local bool on_render_thread{};
+    bool render_follower_supported{};
+    bool render_terminal_draw{};
+    std::optional<Nx2RenderFollower> render_follower;
+    std::jthread render_thread;
+    u64 render_overlap_entries{};
+    u64 render_joins{};
     void (*idle_hook)(void*){};
     void* idle_argument{};
     alignas(64) std::atomic<bool> hook_requested{};

@@ -3216,6 +3216,26 @@ public:
     void CallConstBufferWords(Core::System& system, const u32* methods, const u32* arguments,
                               u32 count);
 
+    /// Direct variant called by GpuSplit::Execute for Kind::CbWords without constructing a
+    /// temporary methods[64] or values[64] array on the common path.
+    void CallConstBufferWordsDirect(Core::System& system, u32 mode, u32 first_off,
+                                    const u8* offsets, const u32* arguments, u32 count);
+
+    /// Batched CB bind descriptor matching GpuSplit::PendingCbBind bit-for-bit.
+    struct BatchedCbBind {
+        static constexpr u32 RegOnlyFlag = 1U << 31;
+        static constexpr u32 StageShift = 28;
+        static constexpr u32 StageMask = 0x7U;
+        static constexpr u32 SizeMask = (1U << 28) - 1;
+        u32 raw_config{};
+        /// bit 31 = RegOnlyFlag; bits 28..30 = stage (0..4); bits 0..27 = CB size in bytes
+        u32 meta_size{};
+        GPUVAddr gpu_addr{};
+    };
+    static_assert(sizeof(BatchedCbBind) == 16);
+    static_assert(std::is_trivially_copyable_v<BatchedCbBind>);
+    void ApplyCbBinds(Core::System& system, std::span<const BatchedCbBind> binds);
+
     /// No write of a state block ends fast draw reuse (WriteStateRegisters).
     static constexpr u32 NoBreak = ~0U;
     /// GpuSplit's back: state register writes the front sent as one entry (GpuSplit::StateWrite),
@@ -3225,14 +3245,29 @@ public:
     /// EDEN_NX2_REG_BLOCK_VERIFY=1 also runs them one by one and compares.
     void WriteStateRegisters(Core::System& system, std::span<const u64, 4> flags,
                              std::span<const u64> writes, u32 last_break);
+    void WriteStateRegisterSingle(Core::System& system, u32 method, u32 value, u8 flag0, u8 flag1,
+                                  bool has_break);
 
     /// GPU thread split with macros on its front half (gpu_split.h, EDEN_NX2_SPLIT=2), called by
     /// the front instead of CallMethod: runs macros and macro uploads against a copy of the
     /// registers and sends the register writes to the back thread.
+    struct FrontState;
+    FrontState& Front(Core::System& system, VideoCommon::GpuSplit& split);
     void FrontCallMethod(Core::System& system, VideoCommon::GpuSplit& split, u32 method,
                          u32 argument, bool is_last_call);
+    void FrontCallMethodWithState(Core::System& system, VideoCommon::GpuSplit& split,
+                                  FrontState& state, u32 method, u32 argument, bool is_last_call);
     void FrontCallMultiMethod(Core::System& system, VideoCommon::GpuSplit& split, u32 method,
                               const u32* base_start, u32 amount, u32 methods_pending);
+    void FrontCallIncreasing(Core::System& system, VideoCommon::GpuSplit& split, u32 method,
+                             const u32* args, u32 count, u32 methods_pending);
+    void FrontCallIncreasingWithState(Core::System& system, VideoCommon::GpuSplit& split,
+                                      FrontState& state, u32 method, const u32* args, u32 count,
+                                      u32 methods_pending);
+    void FrontCallMacroSpan(Core::System& system, VideoCommon::GpuSplit& split, u32 method,
+                            std::span<const u32> args);
+    void FrontCallMacroSpanWithState(Core::System& system, VideoCommon::GpuSplit& split,
+                                     FrontState& state, u32 method, std::span<const u32> args);
 
     bool ShouldExecute() const {
         return execute_on;
@@ -3246,13 +3281,178 @@ public:
         return *rasterizer;
     }
 
+    struct BitSet256 {
+        std::array<u64, 4> words{};
+
+        struct Reference {
+            BitSet256& set;
+            std::size_t pos;
+
+            Reference& operator=(bool value) noexcept {
+                const u64 bit = u64{1} << (pos & 63);
+                if (value) {
+                    set.words[pos >> 6] |= bit;
+                } else {
+                    set.words[pos >> 6] &= ~bit;
+                }
+                return *this;
+            }
+            Reference& operator=(const Reference& other) noexcept {
+                return *this = static_cast<bool>(other);
+            }
+            operator bool() const noexcept {
+                return ((set.words[pos >> 6] >> (pos & 63)) & 1ULL) != 0;
+            }
+            bool operator~() const noexcept {
+                return !static_cast<bool>(*this);
+            }
+            Reference& flip() noexcept {
+                set.words[pos >> 6] ^= u64{1} << (pos & 63);
+                return *this;
+            }
+        };
+
+        constexpr BitSet256() noexcept = default;
+
+        [[nodiscard]] constexpr bool operator[](std::size_t pos) const noexcept {
+            return ((words[pos >> 6] >> (pos & 63)) & 1ULL) != 0;
+        }
+        [[nodiscard]] Reference operator[](std::size_t pos) noexcept {
+            return Reference{*this, pos};
+        }
+        [[nodiscard]] constexpr bool test(std::size_t pos) const noexcept {
+            return (*this)[pos];
+        }
+        constexpr BitSet256& set() noexcept {
+            words = {~u64{0}, ~u64{0}, ~u64{0}, ~u64{0}};
+            return *this;
+        }
+        constexpr BitSet256& set(std::size_t pos, bool value = true) noexcept {
+            const u64 bit = u64{1} << (pos & 63);
+            if (value) {
+                words[pos >> 6] |= bit;
+            } else {
+                words[pos >> 6] &= ~bit;
+            }
+            return *this;
+        }
+        constexpr BitSet256& reset() noexcept {
+            words = {};
+            return *this;
+        }
+        constexpr BitSet256& reset(std::size_t pos) noexcept {
+            words[pos >> 6] &= ~(u64{1} << (pos & 63));
+            return *this;
+        }
+        constexpr BitSet256& flip() noexcept {
+            for (u64& w : words) {
+                w = ~w;
+            }
+            return *this;
+        }
+        constexpr BitSet256& flip(std::size_t pos) noexcept {
+            words[pos >> 6] ^= u64{1} << (pos & 63);
+            return *this;
+        }
+        [[nodiscard]] constexpr bool any() const noexcept {
+            return (words[0] | words[1] | words[2] | words[3]) != 0;
+        }
+        [[nodiscard]] constexpr bool none() const noexcept {
+            return !any();
+        }
+        [[nodiscard]] constexpr bool all() const noexcept {
+            return (words[0] & words[1] & words[2] & words[3]) == ~u64{0};
+        }
+        [[nodiscard]] constexpr std::size_t count() const noexcept {
+            std::size_t total = 0;
+            for (u64 w : words) {
+                while (w != 0) {
+                    w &= w - 1;
+                    ++total;
+                }
+            }
+            return total;
+        }
+        [[nodiscard]] constexpr std::size_t size() const noexcept {
+            return 256;
+        }
+        constexpr void SetBit(std::size_t pos) noexcept {
+            words[pos >> 6] |= u64{1} << (pos & 63);
+        }
+        constexpr void ClearBit(std::size_t pos) noexcept {
+            words[pos >> 6] &= ~(u64{1} << (pos & 63));
+        }
+        constexpr void OrWords(std::span<const u64, 4> mask) noexcept {
+            words[0] |= mask[0];
+            words[1] |= mask[1];
+            words[2] |= mask[2];
+            words[3] |= mask[3];
+        }
+        constexpr void ClearMask(const BitSet256& mask) noexcept {
+            words[0] &= ~mask.words[0];
+            words[1] &= ~mask.words[1];
+            words[2] &= ~mask.words[2];
+            words[3] &= ~mask.words[3];
+        }
+        [[nodiscard]] constexpr bool Intersects(const BitSet256& mask) const noexcept {
+            return ((words[0] & mask.words[0]) | (words[1] & mask.words[1]) |
+                    (words[2] & mask.words[2]) | (words[3] & mask.words[3])) != 0;
+        }
+        [[nodiscard]] constexpr u64 Word(std::size_t i) const noexcept {
+            return words[i];
+        }
+        constexpr BitSet256& operator|=(const BitSet256& rhs) noexcept {
+            words[0] |= rhs.words[0];
+            words[1] |= rhs.words[1];
+            words[2] |= rhs.words[2];
+            words[3] |= rhs.words[3];
+            return *this;
+        }
+        constexpr BitSet256& operator&=(const BitSet256& rhs) noexcept {
+            words[0] &= rhs.words[0];
+            words[1] &= rhs.words[1];
+            words[2] &= rhs.words[2];
+            words[3] &= rhs.words[3];
+            return *this;
+        }
+        constexpr BitSet256& operator^=(const BitSet256& rhs) noexcept {
+            words[0] ^= rhs.words[0];
+            words[1] ^= rhs.words[1];
+            words[2] ^= rhs.words[2];
+            words[3] ^= rhs.words[3];
+            return *this;
+        }
+        [[nodiscard]] constexpr BitSet256 operator|(const BitSet256& rhs) const noexcept {
+            BitSet256 out{*this};
+            out |= rhs;
+            return out;
+        }
+        [[nodiscard]] constexpr BitSet256 operator&(const BitSet256& rhs) const noexcept {
+            BitSet256 out{*this};
+            out &= rhs;
+            return out;
+        }
+        [[nodiscard]] constexpr BitSet256 operator^(const BitSet256& rhs) const noexcept {
+            BitSet256 out{*this};
+            out ^= rhs;
+            return out;
+        }
+        [[nodiscard]] constexpr BitSet256 operator~() const noexcept {
+            BitSet256 out{*this};
+            out.flip();
+            return out;
+        }
+        [[nodiscard]] constexpr bool operator==(const BitSet256& rhs) const noexcept = default;
+    };
+
     struct DirtyState {
-        using Flags = std::bitset<(std::numeric_limits<u8>::max)() + 1>;
+        using Flags = BitSet256;
         using Table = std::array<u8, Regs::NUM_REGS>;
         using Tables = std::array<std::array<u8, Regs::NUM_REGS>, 2>;
 
         Flags flags;
         Tables tables{};
+        u8 pipeline_dirty_shadow{0xFF};
     } dirty;
 
     DrawManager draw_manager;
@@ -3326,7 +3526,8 @@ private:
         const auto control = shadow_state.shadow_ram_control;
         if (control == Regs::ShadowRamControl::Track ||
             control == Regs::ShadowRamControl::TrackWithFilter) {
-            return shadow_state.reg_array[method] = argument;
+            shadow_state.reg_array[method] = argument;
+            return argument;
         }
         if (control == Regs::ShadowRamControl::Replay) {
             return shadow_state.reg_array[method];
@@ -3348,9 +3549,8 @@ private:
             VideoCommon::Nx2FastDraw::Break(VideoCommon::Nx2FastDraw::Reason::Register, method);
         }
         regs.reg_array[method] = argument;
-        for (const auto& table : dirty.tables) {
-            dirty.flags[table[method]] = true;
-        }
+        dirty.flags.SetBit(dirty.tables[0][method]);
+        dirty.flags.SetBit(dirty.tables[1][method]);
     }
 
     /// CallMethodFast for a state register (not in execution_mask): a write of the value the
@@ -3373,6 +3573,9 @@ private:
     void VerifyCallMethod(Core::System& system, u32 method, u32 method_argument, bool is_last_call);
     /// WriteStateRegisters' stores and flags.
     void StoreStateRegisters(std::span<const u64, 4> flags, std::span<const u64> writes);
+    LICHII_COLD_NO_INLINE void FinishStateRegistersPartial(std::span<const u64> writes,
+                                                           size_t chunk_start, u32 chunk_len,
+                                                           u32 changed_mask, bool tracked);
     /// EDEN_NX2_REG_BLOCK_VERIFY: StoreStateRegisters against a CallMethod of each write.
     void VerifyStateRegisters(Core::System& system, std::span<const u64, 4> flags,
                               std::span<const u64> writes, u32 last_break, bool changes);
@@ -3430,17 +3633,22 @@ private:
     VideoCommon::Nx2FastDraw::DeviceSpans fast_draw_header_spans;
     VideoCommon::Nx2FastDraw::DeviceSpans fast_draw_sampler_spans;
 
-    /// The constant buffer WriteBoundConstantBuffer last translated, and the state it read.
+    /// The constant buffers WriteBoundConstantBuffer recently translated (4-slot MRU).
     struct BoundConstantBuffer {
         GPUVAddr address{};
         u32 size{};
         u64 map_serial{};
+        u64 host_serial{};
         GPUVAddr tic{};
         u64 tic_size{};
         GPUVAddr tsc{};
         u64 tsc_size{};
         DAddr device{}; ///< 0: the general path writes its data
-    } bound_constant_buffer;
+        u8* host_ptr{};
+        u64 clean_filter_epoch{};
+        bool clean_of_caches{};
+    };
+    std::array<BoundConstantBuffer, 4> bound_constant_buffers{};
 
     VideoCore::RasterizerInterface* rasterizer = nullptr;
 
@@ -3523,21 +3731,25 @@ private:
 
     // Split GPU thread, macros on the front (FrontCallMethod): the front's state, and whether
     // the front owns the macro code and bindings (the back thread then leaves them alone).
-    struct FrontState;
-    FrontState& Front(Core::System& system, VideoCommon::GpuSplit& split);
     void ReleaseFront();
+    void FrontInvalidateCbBind();
+    void FrontBufferCbWord(VideoCommon::GpuSplit& split, FrontState& state, u8 offset,
+                           u32 argument);
+    void FrontBufferCbWordsContiguous(VideoCommon::GpuSplit& split, FrontState& state,
+                                      u8 first_offset, const u32* words, u32 count,
+                                      u32 start_cb_off);
     void FrontWrite(VideoCommon::GpuSplit& split, FrontState& state, u32 method, u32 argument,
                     bool is_last_call, bool from_macro);
     void FrontCaptureMmeWrite(const FrontState& state, u32 method, u32 value, bool from_macro);
-    void FrontRunMacro(Core::System& system, VideoCommon::GpuSplit& split, FrontState& state);
+    void FrontRunMacro(Core::System& system, VideoCommon::GpuSplit& split, FrontState& state,
+                       std::span<const u32> external_params = {});
     bool FrontRunOnBack(Core::System& system, VideoCommon::GpuSplit& split, FrontState& state,
-                        const MacroEngine& engine, u32 start);
+                        const MacroEngine& engine, u32 start, std::span<const u32> params);
     u32 FrontRegister(VideoCommon::GpuSplit& split, FrontState& state, u32 method);
     bool FrontTakeOver(VideoCommon::GpuSplit& split, FrontState& state, u32 method);
     void FrontTrackInstanceLoop(FrontState& state, u32 method, u32 value);
     bool FrontSkipsLoopWrite(FrontState& state, u32 method, u32 value, bool shadow_kept);
-    void FrontNoteWrites(VideoCommon::GpuSplit& split, const FrontState& state, u32 method,
-                         u32 amount);
+    void FrontNoteWrites(VideoCommon::GpuSplit& split, FrontState& state, u32 method, u32 amount);
     void FrontDmaRead(VideoCommon::GpuSplit& split, FrontState& state, u32 macro, u32 method,
                       u32 count);
     void FrontNoteReport(VideoCommon::GpuSplit& split, const FrontState& state);
@@ -3545,6 +3757,12 @@ private:
     void FinishFrontMacro(Core::System& system);
     std::unique_ptr<FrontState> front;
     bool front_macros{};
+    const bool cb_bind_dedup = [] {
+        const char* value = std::getenv("EDEN_NX2_OPT_CB_BIND_DEDUP");
+        return value == nullptr || value[0] != '0';
+    }();
+    u64 cb_bind_map_serial{~u64{0}};
+    std::array<std::array<u8, Regs::MaxConstBuffers>, Regs::MaxShaderStage> cb_bind_valid{};
     // EDEN_NX2_SPLIT_VERIFY: the last SET_SHADOW_RAM_CONTROL writes each side saw (argument,
     // mode before, path), printed when the sides disagree.
     struct ControlWrite {

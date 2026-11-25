@@ -4,6 +4,7 @@
 
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <functional>
 #include <list>
@@ -82,6 +83,10 @@ public:
 
     void WaitGuest(u32 syncpoint_id, u32 expected_value);
 
+    /// Waits for the published guest value, even if its registered actions are still running.
+    [[nodiscard]] bool WaitGuestUntil(u32 syncpoint_id, u32 expected_value,
+                                      std::chrono::steady_clock::time_point deadline);
+
     void WaitHost(u32 syncpoint_id, u32 expected_value);
 
     bool IsReadyGuest(u32 syncpoint_id, u32 expected_value) const {
@@ -94,7 +99,7 @@ public:
 
 private:
     void Increment(std::atomic<u32>& syncpoint, std::condition_variable& wait_cv,
-                   std::list<RegisteredAction>& action_storage,
+                   std::atomic<u32>& wait_waiters, std::list<RegisteredAction>& action_storage,
                    std::optional<u32> mirrored_id = std::nullopt);
 
     ActionHandle RegisterAction(std::atomic<u32>& syncpoint,
@@ -103,7 +108,8 @@ private:
 
     void DeregisterAction(std::list<RegisteredAction>& action_storage, const ActionHandle& handle);
 
-    void Wait(std::atomic<u32>& syncpoint, std::condition_variable& wait_cv, u32 expected_value);
+    void Wait(std::atomic<u32>& syncpoint, std::condition_variable& wait_cv,
+              std::atomic<u32>& wait_waiters, u32 expected_value);
 
     /// Due actions an Increment took out of storage and runs after releasing `guard`.
     struct DueActions {
@@ -125,6 +131,9 @@ private:
     std::condition_variable wait_guest_cv;
     std::condition_variable wait_host_cv;
     std::condition_variable action_done_cv;
+    std::atomic<u32> wait_guest_waiters{0};
+    std::atomic<u32> wait_host_waiters{0};
+    std::atomic<u32> action_done_waiters{0};
 };
 
 } // namespace Host1x

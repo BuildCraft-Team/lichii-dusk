@@ -398,5 +398,22 @@ public:
     virtual bool HasDrawTransformFeedback() {
         return false;
     }
+
+    /// Discards pending asynchronous buffer downloads covering [cpu_addr, cpu_addr + size) so
+    /// a direct CPU semaphore payload write cannot be overwritten by a stale GPU download.
+    virtual void DiscardPendingBufferDownloads(DAddr cpu_addr, u64 size) {}
+
+    /// Monotonic epoch bumped whenever any cache registers a new page, a GPU-written/command-list
+    /// page is marked, or vertex repacking activates. Returns 0 when unsupported.
+    [[nodiscard]] virtual u64 ConstantBufferFilterEpoch() const noexcept {
+        return 0;
+    }
+
+    /// Returns true when [device_addr, device_addr + size) has no tracked entries in texture,
+    /// query, shader, or buffer caches (including GPU-written/repacked pages) so inline constant
+    /// buffer writes can skip cached invalidation completely while ConstantBufferFilterEpoch holds.
+    [[nodiscard]] virtual bool ConstantBufferRangeCleanOfCaches(DAddr device_addr, u64 size) const {
+        return false;
+    }
 };
 } // namespace VideoCore
