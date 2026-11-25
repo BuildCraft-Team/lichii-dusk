@@ -35,9 +35,14 @@
 #include "video_core/gpu.h"
 #include "video_core/nx2_backx.h"
 #include "video_core/gpu_trace/recorder.h"
+#include "video_core/gpu_split.h"
 #include "video_core/nx2_debug_control.h"
 #include "video_core/nx2_perf.h"
 #include "video_core/renderer_base.h"
+
+#ifdef DUSK_PROFILE_GENERATION
+extern "C" int __llvm_profile_write_file();
+#endif
 
 namespace Core::Nx2Debug {
 
@@ -631,6 +636,7 @@ namespace Perf = VideoCommon::Nx2Perf;
 constexpr std::array<std::string_view, Perf::SiteNames.size()> SiteCosts{
     "low",    "low",  "medium", "medium", "low",  "low",    "low",    "low",  "high",
     "medium", "low",  "medium", "high",   "medium", "low", "high", "high (new pipelines)", "medium",
+    "medium", "medium",
 };
 
 json LiveJson(const Perf::LiveState& live) {
@@ -1019,6 +1025,21 @@ json HostTiming(ToolState& state, const json& params) {
     return {{"previous", previous}, {"stats", stats.load()}};
 }
 
+json FrontWaitSpins(ToolState& state, const json& params) {
+    if (state.program_id != 0x0400D1D02399A000ULL) {
+        throw std::runtime_error{"The front wait comparison is available in The Duskbloods"};
+    }
+    using Split = VideoCommon::GpuSplit;
+    if (params.contains("spins")) {
+        const s64 spins = params.at("spins").get<s64>();
+        if (spins < 0 || static_cast<u64>(spins) > Split::DefaultFrontWaitSpins) {
+            throw std::runtime_error{"Front wait spins are outside the supported test range"};
+        }
+        Split::SetFrontWaitSpins(static_cast<u32>(spins));
+    }
+    return {{"spins", Split::FrontWaitSpins()}};
+}
+
 json ReadMemory(ToolState& state, const json& params) {
     const u64 address = AddressParam(params, "address");
     const u64 size = ReadSize(params, address);
@@ -1195,6 +1216,15 @@ json InputSequence(ToolState& state, const json& params, const ClientGone& clien
     return RunInput(state, steps, params, client_gone);
 }
 
+#ifdef DUSK_PROFILE_GENERATION
+json WritePgoProfile(ToolState& state, const json&) {
+    if (state.program_id != 0x0400D1D02399A000ULL || __llvm_profile_write_file() != 0) {
+        throw std::runtime_error{"Could not write the Duskbloods compiler profile"};
+    }
+    return {{"written", true}};
+}
+#endif
+
 Handlers MakeHandlers(const std::shared_ptr<ToolState>& state) {
     const auto handler = [&state](json (*tool)(ToolState&, const json&)) -> Handler {
         return [state, tool](const json& params, const ClientGone&) { return tool(*state, params); };
@@ -1206,6 +1236,9 @@ Handlers MakeHandlers(const std::shared_ptr<ToolState>& state) {
     };
     return {
         {"status", handler(Status)},
+#ifdef DUSK_PROFILE_GENERATION
+        {"write_pgo_profile", handler(WritePgoProfile)},
+#endif
         {"frame_times", handler(FrameTimes)},
         {"screenshot", handler(Screenshot)},
         {"log_tail", handler(LogTail)},
@@ -1225,6 +1258,7 @@ Handlers MakeHandlers(const std::shared_ptr<ToolState>& state) {
         {"trace_status", handler(TraceStatus)},
         {"speed_limit", handler(SpeedLimit)},
         {"host_timing", handler(HostTiming)},
+        {"front_wait_spins", handler(FrontWaitSpins)},
         {"read_memory", handler(ReadMemory)},
         {"search_memory", handler(SearchMemory)},
         {"read_gpu_memory", handler(ReadGpuMemory)},

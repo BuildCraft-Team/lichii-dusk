@@ -21,6 +21,7 @@ public:
         : m_native_handle(native_handle) {}
 
     void LinkToMultiWait(MultiWait* multi_wait);
+    void LinkToMultiWaitFront(MultiWait* multi_wait);
     void UnlinkFromMultiWait();
 
     void SetUserData(uintptr_t user_data) {

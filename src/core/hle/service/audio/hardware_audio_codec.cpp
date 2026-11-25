@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cstring>
 #include <limits>
@@ -9,7 +10,9 @@
 #include <optional>
 #include <vector>
 
+#include "common/cpu_features.h"
 #include "common/logging.h"
+#include "common/scratch_buffer.h"
 #include "core/core.h"
 #include "core/hle/kernel/k_auto_object.h"
 #include "core/hle/kernel/k_event.h"
@@ -203,13 +206,24 @@ Completion MakeCompletion(const Task& task, Result result, u32 bytes, s64 durati
             result.IsSuccess() ? bytes : 0, result.raw, {}};
 }
 
+namespace {
+constexpr u32 InvalidIoSlot = ~u32{0};
+}
+
 Result BatchState::Initialize(u32 io_count, u16 tag) {
     R_UNLESS(!storage && tag != 0, ResultInvalidArgument);
     R_TRY(GetManagerSize(io_count, storage_bytes));
-    storage = std::make_unique<u8[]>(storage_bytes);
+    const size_t capacity = static_cast<size_t>(io_count) + 1;
+    // Store an O(1) completion-slot -> io-index ring table right after the aligned wire storage.
+    // StorageBytes() continues to report the exact wire manager reservation size.
+    storage = std::make_unique<u8[]>(static_cast<size_t>(storage_bytes) + capacity * sizeof(u32));
     new (storage.get()) ManagerState{1, tag, 0, 0, io_count, 0, 0, 0, {}};
     for (u32 i = 0; i < io_count; ++i) {
         new (storage.get() + sizeof(ManagerState) + sizeof(IoLease) * i) IoLease{};
+    }
+    auto* const slot_to_io = reinterpret_cast<u32*>(storage.get() + storage_bytes);
+    for (size_t i = 0; i < capacity; ++i) {
+        new (slot_to_io + i) u32{InvalidIoSlot};
     }
     R_SUCCEED();
 }
@@ -235,21 +249,28 @@ Result BatchState::Reclaim(u32 consumer, u32 producer) {
     auto& s = State();
     const u32 capacity = s.io_count + 1;
     R_UNLESS(consumer < capacity && producer == s.write_index, ResultInvalidArgument);
-    const u32 consumed = (consumer + capacity - s.reclaimed_read_index) % capacity;
+    const u32 read_idx = s.reclaimed_read_index;
+    const u32 consumed =
+        consumer >= read_idx ? (consumer - read_idx) : (consumer + capacity - read_idx);
     R_UNLESS(consumed <= s.outstanding, ResultInvalidArgument);
-    u32 count{};
-    for (const auto& lease : Leases()) {
-        if (lease.occupied &&
-            (lease.completion_slot + capacity - s.reclaimed_read_index) % capacity < consumed) {
-            ++count;
-        }
+    if (consumed == 0) {
+        R_SUCCEED();
     }
-    R_UNLESS(count == consumed, ResultInvalidArgument);
-    for (auto& lease : Leases()) {
-        if (lease.occupied &&
-            (lease.completion_slot + capacity - s.reclaimed_read_index) % capacity < consumed) {
-            lease = {};
-        }
+    auto leases = Leases();
+    auto* const slot_to_io = reinterpret_cast<u32*>(storage.get() + storage_bytes);
+    u32 slot = read_idx;
+    for (u32 k = 0; k < consumed; ++k) {
+        const u32 io = slot_to_io[slot];
+        R_UNLESS(io < s.io_count && leases[io].occupied && leases[io].completion_slot == slot,
+                 ResultInvalidArgument);
+        slot = (slot + 1 == capacity) ? 0 : (slot + 1);
+    }
+    slot = read_idx;
+    for (u32 k = 0; k < consumed; ++k) {
+        const u32 io = slot_to_io[slot];
+        leases[io] = {};
+        slot_to_io[slot] = InvalidIoSlot;
+        slot = (slot + 1 == capacity) ? 0 : (slot + 1);
     }
     s.reclaimed_read_index = consumer;
     s.outstanding -= consumed;
@@ -260,7 +281,13 @@ Result BatchState::ValidateTasks(std::span<const Task> tasks, std::span<const u8
                                  u32 input_stride) const {
     const auto& s = State();
     R_UNLESS(tasks.size() <= s.io_count - s.outstanding, ResultBufferCountReached);
-    std::vector<u8> seen(s.io_count);
+    std::array<u8, 256> stack_seen{};
+    std::vector<u8> heap_seen;
+    u8* seen = stack_seen.data();
+    if (s.io_count > stack_seen.size()) [[unlikely]] {
+        heap_seen.resize(s.io_count);
+        seen = heap_seen.data();
+    }
     for (const auto& task : tasks) {
         R_UNLESS(task.tag == s.tag && task.instance < live_instances.size() &&
                      live_instances[task.instance] && task.io < s.io_count &&
@@ -274,8 +301,12 @@ Result BatchState::ValidateTasks(std::span<const Task> tasks, std::span<const u8
 
 void BatchState::Commit(const Task& task) {
     auto& s = State();
-    Leases()[task.io] = {1, s.write_index, task.instance, task.sequence, 0};
-    s.write_index = (s.write_index + 1) % (s.io_count + 1);
+    const u32 slot = s.write_index;
+    const u32 capacity = s.io_count + 1;
+    Leases()[task.io] = {1, slot, task.instance, task.sequence, 0};
+    auto* const slot_to_io = reinterpret_cast<u32*>(storage.get() + storage_bytes);
+    slot_to_io[slot] = task.io;
+    s.write_index = (slot + 1 == capacity) ? 0 : (slot + 1);
     ++s.outstanding;
 }
 
@@ -394,6 +425,9 @@ struct IHardwareAudioCodecManagerSession::Impl {
     Hwacod::BatchState batch;
     std::vector<std::unique_ptr<AudioCore::OpusDecoder::HostDecoder>> instances;
     std::vector<u8> live;
+    Common::ScratchBuffer<Hwacod::Task> tasks_scratch;
+    Common::ScratchBuffer<u8> packets_scratch;
+    Common::ScratchBuffer<s16> pcm_scratch;
 };
 
 IHardwareAudioCodecManagerSession::IHardwareAudioCodecManagerSession(
@@ -445,6 +479,9 @@ Result IHardwareAudioCodecManagerSession::Initialize(
     R_TRY(p.batch.Initialize(layout.io_count, p.tag));
     p.instances.resize(layout.instance_count);
     p.live.resize(layout.instance_count);
+    p.tasks_scratch.resize_destructive(layout.io_count);
+    p.packets_scratch.resize_destructive(static_cast<size_t>(layout.io_count) * layout.input_stride);
+    p.pcm_scratch.resize_destructive(layout.output_stride / sizeof(s16));
     p.event = p.context.CreateEvent("hwacod completion");
     R_UNLESS(p.event, ResultOutOfSessions);
     auto& memory = process->GetMemory();
@@ -529,21 +566,22 @@ Result IHardwareAudioCodecManagerSession::Execute(InBuffer<BufferAttr_HipcAutoSe
     R_TRY(p.Reclaim());
     R_UNLESS(bytes.size() % sizeof(Hwacod::Task) == 0 &&
                  bytes.size() / sizeof(Hwacod::Task) <= p.layout.io_count, ResultInvalidArgument);
-    std::vector<Hwacod::Task> tasks(bytes.size() / sizeof(Hwacod::Task));
-    if (!bytes.empty()) {
-        std::memcpy(tasks.data(), bytes.data(), bytes.size());
+    const size_t task_count = bytes.size() / sizeof(Hwacod::Task);
+    if (task_count > 0) {
+        std::memcpy(p.tasks_scratch.data(), bytes.data(), bytes.size());
     }
+    const std::span<const Hwacod::Task> tasks{p.tasks_scratch.data(), task_count};
     R_TRY(p.batch.ValidateTasks(tasks, p.live, p.layout.input_stride));
     R_SUCCEED_IF(tasks.empty());
     auto& memory = p.process->GetMemory();
-    std::vector<std::vector<u8>> packets(tasks.size());
-    std::vector<s16> pcm(p.layout.output_stride / sizeof(s16));
+    const size_t input_stride = p.layout.input_stride;
+    const std::span<s16> pcm{p.pcm_scratch.data(), p.pcm_scratch.size()};
     for (size_t i = 0; i < tasks.size(); ++i) {
         const auto& task = tasks[i];
-        packets[i].resize(task.input_bytes);
+        u8* const pkt = p.packets_scratch.data() + i * input_stride;
         const u64 input = p.address + p.layout.io_offset +
                           u64{task.io} * (u64{p.layout.input_stride} + p.layout.output_stride);
-        R_UNLESS(memory.ReadBlock(input, packets[i].data(), packets[i].size()), ResultInvalidAddressInfo);
+        R_UNLESS(memory.ReadBlock(input, pkt, task.input_bytes), ResultInvalidAddressInfo);
     }
     R_TRY(p.Reclaim());
     R_TRY(p.batch.ValidateTasks(tasks, p.live, p.layout.input_stride));
@@ -553,16 +591,19 @@ Result IHardwareAudioCodecManagerSession::Execute(InBuffer<BufferAttr_HipcAutoSe
         const auto& task = tasks[i];
         auto& decoder = *p.instances[task.instance];
         u32 samples{};
-        const auto start = std::chrono::steady_clock::now();
-        const auto result = decoder.Decode(packets[i], pcm, task.reset != 0, samples);
-        const auto elapsed = std::chrono::duration_cast<std::chrono::nanoseconds>(
-            std::chrono::steady_clock::now() - start).count();
+        const std::span<const u8> packet{p.packets_scratch.data() + i * input_stride,
+                                         task.input_bytes};
+        const auto start = Common::g_wall_clock.GetTimeNS();
+        const auto result = decoder.Decode(packet, pcm, task.reset != 0, samples);
+        const auto end = Common::g_wall_clock.GetTimeNS();
+        const s64 elapsed = end > start ? (end - start).count() : 0;
         const u32 output_bytes = result.IsSuccess() ? samples * decoder.GetConfig().channels * sizeof(s16) : 0;
         const u64 output = p.address + p.layout.io_offset +
                            u64{task.io} * (u64{p.layout.input_stride} + p.layout.output_stride) + p.layout.input_stride;
         const auto completion = Hwacod::MakeCompletion(task, result, output_bytes, elapsed);
         const u32 current = p.batch.State().write_index;
-        const u32 next = (current + 1) % (p.layout.io_count + 1);
+        const u32 capacity = p.layout.io_count + 1;
+        const u32 next = (current + 1 == capacity) ? 0 : (current + 1);
         if ((output_bytes && !memory.WriteBlock(output, pcm.data(), output_bytes)) ||
             !memory.WriteBlock(p.ring + 0x80 + u64{current} * sizeof(completion), &completion, sizeof(completion)) ||
             !memory.WriteExclusive32(p.ring + 4, next, current)) {

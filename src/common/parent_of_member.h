@@ -2,6 +2,8 @@
 
 #pragma once
 
+#include <cstddef>
+#include <memory>
 #include <type_traits>
 
 #include "common/assert.h"
@@ -130,6 +132,14 @@ using GetParentType = typename GetMemberPointerTraits<decltype(MemberPtr)>::Pare
 template <auto MemberPtr>
 using GetMemberType = typename GetMemberPointerTraits<decltype(MemberPtr)>::Member;
 
+template <typename RealParentType, auto MemberPtr>
+inline std::ptrdiff_t RuntimeOffsetOf() noexcept {
+    alignas(RealParentType) static const unsigned char dummy[sizeof(RealParentType)]{};
+    const auto* parent = reinterpret_cast<const RealParentType*>(dummy);
+    const auto* member = std::addressof(parent->*MemberPtr);
+    return reinterpret_cast<const unsigned char*>(member) - dummy;
+}
+
 template <auto MemberPtr, typename RealParentType = GetParentType<MemberPtr>>
 constexpr std::ptrdiff_t OffsetOf() {
     using DeducedParentType = GetParentType<MemberPtr>;
@@ -137,8 +147,12 @@ constexpr std::ptrdiff_t OffsetOf() {
     static_assert(std::is_base_of<DeducedParentType, RealParentType>::value ||
                   std::is_same<RealParentType, DeducedParentType>::value);
 
-    return OffsetOfCalculator<RealParentType, MemberType>::OffsetOf(MemberPtr);
-};
+    if (std::is_constant_evaluated()) {
+        return OffsetOfCalculator<RealParentType, MemberType>::OffsetOf(MemberPtr);
+    } else {
+        return RuntimeOffsetOf<RealParentType, MemberPtr>();
+    }
+}
 
 } // namespace impl
 

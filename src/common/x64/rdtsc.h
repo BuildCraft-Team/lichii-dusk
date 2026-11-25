@@ -11,22 +11,35 @@
 namespace Common::X64 {
 
 #ifdef _MSC_VER
-__forceinline static u64 FencedRDTSC() {
+// Intel SDM Vol. 2B ("RDTSC"): LFENCE before RDTSC ensures all prior instructions retire before
+// reading the TSC (guaranteeing cross-call monotonicity) without stalling subsequent independent
+// instructions.
+__forceinline static u64 FencedRDTSC() noexcept {
     _mm_lfence();
     _ReadWriteBarrier();
-    const u64 result = __rdtsc();
-    _mm_lfence();
-    _ReadWriteBarrier();
-    return result;
+    return __rdtsc();
+}
+
+__forceinline static u64 UnfencedRDTSC() noexcept {
+    return __rdtsc();
 }
 #else
-static inline u64 FencedRDTSC() {
+// Intel SDM Vol. 2B ("RDTSC"): LFENCE before RDTSC ensures all prior instructions retire before
+// reading the TSC (guaranteeing cross-call monotonicity) without stalling subsequent independent
+// instructions.
+static inline u64 FencedRDTSC() noexcept {
     u64 eax;
     u64 edx;
     asm volatile("lfence\n\t"
                  "rdtsc\n\t"
-                 "lfence\n\t"
                  : "=a"(eax), "=d"(edx));
+    return (edx << 32) | eax;
+}
+
+static inline u64 UnfencedRDTSC() noexcept {
+    u64 eax;
+    u64 edx;
+    asm volatile("rdtsc" : "=a"(eax), "=d"(edx));
     return (edx << 32) | eax;
 }
 #endif

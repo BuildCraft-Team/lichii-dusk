@@ -44,13 +44,13 @@ public:
     constexpr SparseLargeVector() = default;
 
     explicit SparseLargeVector(std::size_t count) noexcept
-        : alloc_size{count * sizeof(T)}
-    {
+        : alloc_size{count * sizeof(T)}, element_count{count} {
         base_ptr = static_cast<T*>(AllocateMemoryPages(alloc_size));
 
         // each item in vector holds information for 64 pages
         auto denom = HostPageSize * 64;
         committed_pages = std::vector<std::atomic<u64>>((alloc_size + denom - 1) / denom);
+        committed_ptr = committed_pages.data();
     }
 
     ~SparseLargeVector() noexcept {
@@ -66,16 +66,18 @@ public:
         if (auto const new_size = count * sizeof(T); new_size != alloc_size) {
             FreeMemoryPages(base_ptr, alloc_size);
             alloc_size = new_size;
+            element_count = count;
             base_ptr = static_cast<T*>(AllocateMemoryPages(alloc_size));
 
             auto denom = HostPageSize * 64;
             committed_pages = std::vector<std::atomic<u64>>((alloc_size + denom - 1) / denom);
+            committed_ptr = committed_pages.data();
         }
     }
 
     /// Returns a reference to the value of the requested index and allocates memory if needed.
     T& GetAndFault(std::size_t index) noexcept {
-        if (index > alloc_size / sizeof(T)) {
+        if (index >= element_count) [[unlikely]] {
             UNREACHABLE_MSG("Out of bounds RW access on SparseLargeVector @ {}", index);
         }
 
@@ -86,7 +88,7 @@ public:
     }
 
     /// Returns a reference to the value of the requested index if initialized, or will otherwise return a zero-initialized object.
-    const T& GetOrDefault(std::size_t index) const {
+    const T& GetOrDefault(std::size_t index) const noexcept {
 #ifdef _WIN32
         if (!IsCommittedPage(index)) {
             return *reinterpret_cast<const T*>(&default_val);
@@ -97,8 +99,8 @@ public:
     }
 
     void Set(std::size_t index, const T& value) noexcept {
-        if (index > alloc_size / sizeof(T)) {
-            LOG_CRITICAL(Common_Memory, "Out of bounds write on SparseLargeVector @ {}", index);
+        if (index >= element_count) [[unlikely]] {
+            LogOutOfBounds(index);
             return;
         }
         if (IsCommittedPage(index) || CommitPage(index))
@@ -106,6 +108,9 @@ public:
     }
 
     void ZeroRegion(std::size_t start, std::size_t end_) noexcept {
+        if (start >= end_) {
+            return;
+        }
         u64 base = reinterpret_cast<u64>(&base_ptr[start]);
         const u64 end = reinterpret_cast<u64>(&base_ptr[end_]);
 
@@ -130,7 +135,20 @@ public:
         }
     }
 
-    constexpr void CommitRegion(size_t index, size_t end_) {
+    void CommitRegion(size_t index, size_t end_) {
+        if (index >= end_) {
+            return;
+        }
+        const u64 first_page = (static_cast<u64>(index) * sizeof(T)) >> HostPageBits;
+        const u64 last_page = ((static_cast<u64>(end_) * sizeof(T)) - 1) >> HostPageBits;
+        if (first_page == last_page) [[likely]] {
+            if ((committed_ptr[first_page >> 6].load(std::memory_order_acquire) &
+                 (1ULL << (first_page & 63))) != 0) [[likely]] {
+                return;
+            }
+            CommitPage(index);
+            return;
+        }
         const u64 base = static_cast<u64>(index) * sizeof(T);
         const u64 end = static_cast<u64>(end_) * sizeof(T);
 
@@ -141,7 +159,28 @@ public:
         }
     }
 
-    constexpr T& GetUnchecked(size_t index) {
+#if defined(__GNUC__) || defined(__clang__)
+    [[nodiscard, gnu::always_inline]] inline bool IsCommittedPage(std::size_t index) const noexcept {
+#elif defined(_MSC_VER)
+    [[nodiscard]] __forceinline bool IsCommittedPage(std::size_t index) const noexcept {
+#else
+    [[nodiscard]] inline bool IsCommittedPage(std::size_t index) const noexcept {
+#endif
+        if (index >= element_count) [[unlikely]] {
+            LogOutOfBounds(index);
+            return false;
+        }
+
+        const std::size_t page = (index * sizeof(T)) >> HostPageBits;
+        const u64 val = committed_ptr[page >> 6].load(std::memory_order_acquire);
+        return ((val >> (page & 63)) & 1ULL) != 0;
+    }
+
+    [[nodiscard]] constexpr T& GetUnchecked(std::size_t index) noexcept {
+        return base_ptr[index];
+    }
+
+    [[nodiscard]] constexpr const T& GetUnchecked(std::size_t index) const noexcept {
         return base_ptr[index];
     }
 
@@ -154,22 +193,20 @@ public:
     }
 
     [[nodiscard]] constexpr std::size_t size() const noexcept {
-        return alloc_size / sizeof(T);
+        return element_count;
     }
 
 private:
-    [[nodiscard]] constexpr bool IsCommittedPage(std::size_t index) const noexcept {
-        if (index > alloc_size / sizeof(T)) {
-            LOG_CRITICAL(Common_Memory, "Out of bounds access on large vector @ {}", index);
-            return false;
-        }
-
-        auto page = (index * sizeof(T)) >> HostPageBits;
-        auto val = committed_pages[page >> 6].load(std::memory_order_acquire);
-        return (val >> (page & 63)) & 1;
+#if defined(__GNUC__) || defined(__clang__)
+    __attribute__((noinline, cold))
+#elif defined(_MSC_VER)
+    __declspec(noinline)
+#endif
+    void LogOutOfBounds(std::size_t index) const noexcept {
+        LOG_CRITICAL(Common_Memory, "Out of bounds access on large vector @ {}", index);
     }
 
-    constexpr bool CommitPage(std::size_t index) noexcept {
+    bool CommitPage(std::size_t index) noexcept {
         auto page_index = (index * sizeof(T)) >> HostPageBits;
         auto page = reinterpret_cast<uintptr_t>(base_ptr + index) & HostPageMask;
 #if defined(_WIN32)
@@ -183,12 +220,14 @@ private:
         }
 #endif
 
-        committed_pages[page_index >> 6].fetch_or(1ULL << (page_index & 63), std::memory_order_release);
+        committed_ptr[page_index >> 6].fetch_or(1ULL << (page_index & 63), std::memory_order_release);
         return true;
     }
 
     std::size_t alloc_size{};
+    std::size_t element_count{};
     T* base_ptr{};
+    std::atomic<u64>* committed_ptr{};
 
     std::vector<std::atomic<u64>> committed_pages{};
 #ifdef _WIN32

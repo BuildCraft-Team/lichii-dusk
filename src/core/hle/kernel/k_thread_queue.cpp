@@ -17,8 +17,8 @@ void KThreadQueue::EndWait(KernelCore& kernel, KThread* waiting_thread, Result w
     // Set the thread's wait result.
     waiting_thread->SetWaitResult(wait_result);
 
-    // Set the thread as runnable.
-    waiting_thread->SetState(kernel, ThreadState::Runnable);
+    // Set the thread as runnable (caller holds scheduler lock).
+    waiting_thread->SetStateLocked(kernel, ThreadState::Runnable);
 
     // Clear the thread's wait queue.
     waiting_thread->ClearWaitQueue();
@@ -33,8 +33,8 @@ void KThreadQueue::CancelWait(KernelCore& kernel, KThread* waiting_thread, Resul
     // Set the thread's wait result.
     waiting_thread->SetWaitResult(wait_result);
 
-    // Set the thread as runnable.
-    waiting_thread->SetState(kernel, ThreadState::Runnable);
+    // Set the thread as runnable (caller holds scheduler lock).
+    waiting_thread->SetStateLocked(kernel, ThreadState::Runnable);
 
     // Clear the thread's wait queue.
     waiting_thread->ClearWaitQueue();

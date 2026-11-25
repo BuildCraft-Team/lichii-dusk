@@ -3,6 +3,7 @@
 
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include "common/settings.h"
 #include "core/arm/exclusive_monitor.h"
 #include "core/core.h"
 #include "core/hle/kernel/k_address_arbiter.h"
@@ -43,7 +44,30 @@ bool ReadFromUser(KernelCore& kernel, s64* out, KProcessAddress address) {
     return true;
 }
 
+bool IgnoreGlobalMonitor() {
+    const auto accuracy = Settings::values.cpu_accuracy.GetValue();
+    return accuracy == Settings::CpuAccuracy::Auto ||
+           (accuracy == Settings::CpuAccuracy::Unsafe &&
+            Settings::values.cpuopt_unsafe_ignore_global_monitor);
+}
+
 bool DecrementIfLessThan(KernelCore& kernel, s32* out, KProcessAddress address, s32 value) {
+    if (IgnoreGlobalMonitor()) [[likely]] {
+        auto& memory = GetCurrentMemory(kernel);
+        const Common::ProcessAddress addr = GetInteger(address);
+        s32 current_value = static_cast<s32>(memory.Read32(addr));
+        while (current_value < value) {
+            const s32 decrement_value = current_value - 1;
+            if (memory.WriteExclusive32(addr, static_cast<u32>(decrement_value),
+                                        static_cast<u32>(current_value))) [[likely]] {
+                break;
+            }
+            current_value = static_cast<s32>(memory.Read32(addr));
+        }
+        *out = current_value;
+        return true;
+    }
+
     auto& monitor = GetCurrentProcess(kernel).GetExclusiveMonitor();
     const auto current_core = kernel.CurrentPhysicalCoreIndex();
 
@@ -85,6 +109,21 @@ bool DecrementIfLessThan(KernelCore& kernel, s32* out, KProcessAddress address, 
 
 bool UpdateIfEqual(KernelCore& kernel, s32* out, KProcessAddress address, s32 value,
                    s32 new_value) {
+    if (IgnoreGlobalMonitor()) [[likely]] {
+        auto& memory = GetCurrentMemory(kernel);
+        const Common::ProcessAddress addr = GetInteger(address);
+        s32 current_value = static_cast<s32>(memory.Read32(addr));
+        while (current_value == value) {
+            if (memory.WriteExclusive32(addr, static_cast<u32>(new_value),
+                                        static_cast<u32>(current_value))) [[likely]] {
+                break;
+            }
+            current_value = static_cast<s32>(memory.Read32(addr));
+        }
+        *out = current_value;
+        return true;
+    }
+
     auto& monitor = GetCurrentProcess(kernel).GetExclusiveMonitor();
     const auto current_core = kernel.CurrentPhysicalCoreIndex();
 
@@ -263,6 +302,13 @@ Result KAddressArbiter::SignalAndModifyByWaitingCountIfEqual(uint64_t addr, s32 
 Result KAddressArbiter::WaitIfLessThan(uint64_t addr, s32 value, bool decrement, s64 timeout) {
     // Prepare to wait.
     KThread* cur_thread = GetCurrentThreadPointer(system.Kernel());
+    if (!cur_thread->IsTerminationRequested()) [[likely]] {
+        s32 fast_value{};
+        if (ReadFromUser(system.Kernel(), std::addressof(fast_value), addr) &&
+            fast_value >= value) {
+            R_THROW(ResultInvalidState);
+        }
+    }
     KHardwareTimer* timer{};
     ThreadQueueImplForKAddressArbiter wait_queue(system.Kernel(), std::addressof(m_tree));
 
@@ -318,6 +364,20 @@ Result KAddressArbiter::WaitIfLessThan(uint64_t addr, s32 value, bool decrement,
 Result KAddressArbiter::WaitIfEqual(uint64_t addr, s64 value, s64 timeout, bool is_64_bit) {
     // Prepare to wait.
     KThread* cur_thread = GetCurrentThreadPointer(system.Kernel());
+    if (!cur_thread->IsTerminationRequested()) [[likely]] {
+        s64 fast_value{};
+        bool fast_ok{};
+        if (is_64_bit) {
+            fast_ok = ReadFromUser(system.Kernel(), std::addressof(fast_value), addr);
+        } else {
+            s32 fast_value32{};
+            fast_ok = ReadFromUser(system.Kernel(), std::addressof(fast_value32), addr);
+            fast_value = fast_value32;
+        }
+        if (fast_ok && value != fast_value) {
+            R_THROW(ResultInvalidState);
+        }
+    }
     KHardwareTimer* timer{};
     ThreadQueueImplForKAddressArbiter wait_queue(system.Kernel(), std::addressof(m_tree));
 

@@ -31,17 +31,17 @@ public:
         class Mapping {
         public:
             constexpr void Set(KProcessAddress c, KProcessAddress s, size_t sz, KMemoryState st) {
-                m_client_address = c;
-                m_server_address = s;
+                m_client_address = GetInteger(c);
+                m_server_address = GetInteger(s);
                 m_size = sz;
                 m_state = st;
             }
 
             constexpr KProcessAddress GetClientAddress() const {
-                return m_client_address;
+                return KProcessAddress{m_client_address};
             }
             constexpr KProcessAddress GetServerAddress() const {
-                return m_server_address;
+                return KProcessAddress{m_server_address};
             }
             constexpr size_t GetSize() const {
                 return m_size;
@@ -51,11 +51,12 @@ public:
             }
 
         private:
-            KProcessAddress m_client_address{};
-            KProcessAddress m_server_address{};
-            size_t m_size{};
-            KMemoryState m_state{};
+            u64 m_client_address;
+            u64 m_server_address;
+            size_t m_size;
+            KMemoryState m_state;
         };
+        static_assert(std::is_trivially_default_constructible_v<Mapping>);
 
     public:
         explicit SessionMappings(KernelCore& kernel_) : kernel(kernel_) {}
@@ -158,7 +159,7 @@ public:
 
     private:
         KernelCore& kernel;
-        std::array<Mapping, NumStaticMappings> m_static_mappings{};
+        std::array<Mapping, NumStaticMappings> m_static_mappings;
         Mapping* m_mappings{};
         u8 m_num_send{};
         u8 m_num_recv{};

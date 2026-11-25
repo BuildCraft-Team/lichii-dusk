@@ -17,23 +17,78 @@
 #include "common/common_types.h"
 #include "common/polyfill_thread.h"
 
+#ifdef _WIN32
+struct _RTL_SRWLOCK;
+#if !defined(_SYNCHAPI_H_) && !defined(SRWLOCK_INIT)
+extern "C" {
+#if defined(_MSC_VER)
+__declspec(dllimport) void __stdcall AcquireSRWLockExclusive(_RTL_SRWLOCK* SRWLock);
+__declspec(dllimport) void __stdcall ReleaseSRWLockExclusive(_RTL_SRWLOCK* SRWLock);
+__declspec(dllimport) unsigned char __stdcall TryAcquireSRWLockExclusive(_RTL_SRWLOCK* SRWLock);
+#else
+void __stdcall AcquireSRWLockExclusive(_RTL_SRWLOCK* SRWLock);
+void __stdcall ReleaseSRWLockExclusive(_RTL_SRWLOCK* SRWLock);
+__declspec(dllimport) unsigned char __stdcall TryAcquireSRWLockExclusive(_RTL_SRWLOCK* SRWLock);
+#endif
+}
+#endif
+#endif
+
 namespace Common {
+
+/// Lightweight native mutex (Win32 SRWLOCK on Windows, std::mutex elsewhere).
+/// Avoids cross-DLL libwinpthread mutex overhead on MSYS2/MinGW without pulling <windows.h>
+/// into public headers.
+class NativeMutex {
+public:
+    constexpr NativeMutex() noexcept = default;
+    ~NativeMutex() = default;
+
+    NativeMutex(const NativeMutex&) = delete;
+    NativeMutex& operator=(const NativeMutex&) = delete;
+
+#ifdef _WIN32
+    void lock() noexcept {
+        ::AcquireSRWLockExclusive(reinterpret_cast<::_RTL_SRWLOCK*>(&handle));
+    }
+    void unlock() noexcept {
+        ::ReleaseSRWLockExclusive(reinterpret_cast<::_RTL_SRWLOCK*>(&handle));
+    }
+    [[nodiscard]] bool try_lock() noexcept {
+        return ::TryAcquireSRWLockExclusive(reinterpret_cast<::_RTL_SRWLOCK*>(&handle)) != 0;
+    }
+
+private:
+    void* handle{nullptr};
+#else
+    void lock() {
+        mutex.lock();
+    }
+    void unlock() {
+        mutex.unlock();
+    }
+    [[nodiscard]] bool try_lock() {
+        return mutex.try_lock();
+    }
+
+private:
+    std::mutex mutex;
+#endif
+};
 
 class Event {
 public:
 #ifdef _WIN32
     ~Event();
-#endif
 
+    void Set();
+    void Wait();
+    void Reset();
+#else
     void Set() {
         std::scoped_lock lk{mutex};
         if (!is_set) {
             is_set = true;
-#ifdef _WIN32
-            if (sleepers != 0) {
-                WakeSleeper();
-            }
-#endif
             condvar.notify_one();
         }
     }
@@ -43,6 +98,14 @@ public:
         condvar.wait(lk, [&] { return is_set.load(); });
         is_set = false;
     }
+
+    void Reset() {
+        std::unique_lock lk{mutex};
+        // no other action required, since wait loops on the predicate and any lingering signal will
+        // get cleared on the first iteration
+        is_set = false;
+    }
+#endif
 
     bool WaitFor(const std::chrono::nanoseconds time);
 
@@ -56,18 +119,29 @@ public:
 
     template<class Clock, class Duration>
     bool WaitUntil(const std::chrono::time_point<Clock, Duration> time) {
+#ifdef _WIN32
+        while (true) {
+            const auto now = Clock::now();
+            if (now >= time) {
+                return TryConsume();
+            }
+            const auto remaining_ms =
+                std::chrono::ceil<std::chrono::milliseconds>(time - now).count();
+            if (remaining_ms <= 0) {
+                return TryConsume();
+            }
+            const u32 wait_ms = static_cast<u32>((std::min<s64>)(remaining_ms, 0x7FFFFFFFLL));
+            if (WaitForCvMs(wait_ms)) {
+                return true;
+            }
+        }
+#else
         std::unique_lock lk{mutex};
         if (!condvar.wait_until(lk, time, [this] { return is_set.load(); }))
             return false;
         is_set = false;
         return true;
-    }
-
-    void Reset() {
-        std::unique_lock lk{mutex};
-        // no other action required, since wait loops on the predicate and any lingering signal will
-        // get cleared on the first iteration
-        is_set = false;
+#endif
     }
 
     [[nodiscard]] bool IsSet() const {
@@ -77,14 +151,20 @@ public:
 private:
 #ifdef _WIN32
     void WakeSleeper();
+    bool TryConsume();
+    bool WaitForCvMs(u32 timeout_ms);
 #endif
 
     alignas(64) std::atomic<bool> is_set{false};
+#ifdef _WIN32
+    void* srwlock{nullptr};
+    void* condvar{nullptr};
+    void* sleep_wake{nullptr};
+    u32 sleepers{};
+    u32 cv_waiters{};
+#else
     std::condition_variable condvar;
     std::mutex mutex;
-#ifdef _WIN32
-    void* sleep_wake{};
-    u32 sleepers{};
 #endif
 };
 
@@ -146,6 +226,28 @@ enum class PinnedRole : u32 { GpuFront, GpuBack, GuestCore };
 /// on other hosts.
 void PinCurrentThread(PinnedRole role);
 
+enum class SmartPinRole : u32 {
+    GuestCore0,
+    GuestCore1,
+    GuestCore2,
+    GuestCore3,
+    GuestCore4,
+    GuestCore5,
+    GpuFront,
+    GpuBack,
+    VulkanWorker,
+    HostTiming,
+    Auxiliary,
+};
+
+/// Smart 6-core (6..7 P-core) pinning: dedicates P1 to GuestCore0 so no SMT sibling shares its
+/// L2/ROB, while keeping all other heavy threads on {P0, P2..P(N-1)}. Controlled by
+/// EDEN_NX2_SMART_PIN (default 1 = 1+5, 2 = 1+5 strict 1:1 guests, 3 = 1+1+4, 0 = off).
+void ApplySmartThreadPinning(SmartPinRole role);
+
+/// Number of physical cores of the host's fastest class (e.g. 6 on i5-12400F).
+std::size_t PhysicalPerformanceCores();
+
 /// Logical processors of the host's fastest class (CountFastLogical), or EDEN_NX2_FAST_CPUS=N to
 /// test the decisions that depend on it. Logged once.
 std::size_t FastLogicalProcessors();
@@ -175,5 +277,14 @@ constexpr std::chrono::nanoseconds NextPollWindow(std::chrono::nanoseconds poll,
 /// the flag's cache line ends the wait within a few hundred nanoseconds, and the core neither
 /// issues instructions nor enters the OS meanwhile. Other CPUs yield until then.
 bool WaitForFlag(const std::atomic<bool>& flag, std::chrono::steady_clock::time_point deadline);
+bool WaitForFlag(const std::atomic<bool>& flag, std::chrono::nanoseconds duration);
+
+/// Waits until `word.load(acquire) == target` or the deadline/duration passes. When `out_start_tsc`
+/// and `out_end_tsc` are provided on x86-64 with invariant TSC, exports the start/end TSC ticks
+/// already sampled internally so callers can compute elapsed wait time without extra RDTSC flushes.
+bool WaitForFlagEquals(const std::atomic<u32>& word, u32 target,
+                       std::chrono::steady_clock::time_point deadline);
+bool WaitForFlagEquals(const std::atomic<u32>& word, u32 target, std::chrono::nanoseconds duration,
+                       u64* out_start_tsc = nullptr, u64* out_end_tsc = nullptr);
 
 } // namespace Common

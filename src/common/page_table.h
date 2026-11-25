@@ -103,8 +103,9 @@ struct PageTable {
         }
 
         /// Write page info atomically
-        inline void Store(bool marked, PageType type, u16 block, uintptr_t pointer) noexcept {
-            data_raw.store(std::bit_cast<u64>(Data{marked, type, block, pointer}));
+        inline void Store(bool marked, PageType type, u16 block, uintptr_t pointer,
+                          std::memory_order order = std::memory_order_seq_cst) noexcept {
+            data_raw.store(std::bit_cast<u64>(Data{marked, type, block, pointer}), order);
         }
 
         inline void MarkRasterizerCached() noexcept {

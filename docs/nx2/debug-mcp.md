@@ -302,6 +302,10 @@ and what stays start-time only.
 **`perf_slow`** `{sites: [name, ...] | "all" | [], verify?: false}` replaces the slow set,
 `inline_defer` included (slow = immediate invalidation); `[]` is everything fast, the normal state.
 `verify: true` is `EDEN_NX2_PERF_VERIFY=1` (every site but `inline_defer`).
+`render_follower` switches between threads for eligible direct draws. It requires
+`EDEN_NX2_RENDER_FOLLOWER=1` at launch and host query reset support.
+`back_spin` compares the short and original GPU-back busy waits when launched with
+`EDEN_NX2_SHORT_BACK_SPIN=1`.
 
 **`perf_flip`** `{control, value}`: `inline_defer` 0 (immediate) | 1 (deferred, normal);
 `uboreuse`, `frames_ahead`, `fence_batch`, `sync_submit` 0 | 1 | `"default"` (the start switch);

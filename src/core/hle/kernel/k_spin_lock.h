@@ -5,6 +5,7 @@
 #include <atomic>
 #include <mutex> // Kernel headers that use std::mutex get it through this one
 
+#include "common/assert.h"
 #include "common/common_funcs.h"
 #include "common/common_types.h"
 #include "core/hle/kernel/k_scoped_lock.h"
@@ -13,16 +14,36 @@ namespace Kernel {
 
 class KSpinLock {
 public:
-    explicit KSpinLock() = default;
+    constexpr explicit KSpinLock() = default;
 
     LICHII_NON_COPYABLE(KSpinLock);
     LICHII_NON_MOVEABLE(KSpinLock);
 
-    void Lock();
-    void Unlock();
-    bool TryLock();
+    inline void Lock() {
+        u32 expected = 0;
+        if (m_state.compare_exchange_strong(expected, 1, std::memory_order_acquire,
+                                            std::memory_order_relaxed)) [[likely]] {
+            return;
+        }
+        LockSlow();
+    }
+
+    inline void Unlock() {
+        if (m_state.exchange(0, std::memory_order_release) == 2) [[unlikely]] {
+            UnlockSlow();
+        }
+    }
+
+    inline bool TryLock() {
+        u32 expected = 0;
+        return m_state.compare_exchange_strong(expected, 1, std::memory_order_acquire,
+                                               std::memory_order_relaxed);
+    }
 
 private:
+    void LockSlow();
+    void UnlockSlow();
+
     // 0 free, 1 held, 2 held with (possible) sleepers. The scheduler lock is taken by every
     // core thousands of times a frame and held for microseconds: a contended Lock spins briefly
     // before sleeping, instead of putting the host thread to sleep at once and paying its

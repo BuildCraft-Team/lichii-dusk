@@ -5,10 +5,14 @@
 
 #include <array>
 #include <atomic>
+#include <cstddef>
 #include <cstdlib>
+#include <cstring>
 #if defined(_M_X64) || defined(__x86_64__)
 #include <immintrin.h>
 #endif
+#include "common/cpu_features.h"
+#include "common/page_table.h"
 #include "common/settings.h"
 #include "core/arm/dynarmic/arm_dynarmic.h"
 #include "core/arm/dynarmic/arm_dynarmic_64.h"
@@ -16,8 +20,14 @@
 #include "core/arm/dynarmic/window_trace.h"
 #include "core/core_timing.h"
 #include "core/hardware_properties.h"
+#include "core/hle/kernel/k_condition_variable.h"
+#include "core/hle/kernel/k_memory_layout.h"
 #include "core/hle/kernel/k_process.h"
+#include "core/hle/kernel/k_scheduler.h"
 #include "core/hle/kernel/nx2_thread_stats.h"
+#include "core/hle/kernel/svc_common.h"
+#include "core/hle/kernel/svc_results.h"
+#include "core/memory.h"
 #include "dynarmic/interface/A64/config.h"
 #include "video_core/nx2_stutter_trace.h"
 
@@ -54,13 +64,48 @@ void TraceJit(size_t core) {
         now.code_bytes);
     traced = now;
 }
+
+/// Reads an aligned 32-bit value ONLY when `vaddr` maps to plain `Common::PageType::Memory`
+/// (never faults on uncommitted pages, never bypasses RasterizerCachedMemory / DebugMemory).
+[[nodiscard]] bool TryReadPlainMemoryU32(const Kernel::KProcess& process, u64 vaddr,
+                                         u32& out) noexcept {
+    vaddr &= 0xffffffffffffULL;
+    if ((vaddr & 3) != 0) [[unlikely]] {
+        return false;
+    }
+    const auto& pt = process.GetPageTable().GetImpl();
+    const size_t page = static_cast<size_t>(vaddr >> Core::Memory::LICHII_PAGEBITS);
+    if (page >= pt.entries.size()) [[unlikely]] {
+        return false;
+    }
+    const auto raw = pt.entries[page].Raw();
+    if (static_cast<Common::PageType>(raw.type) != Common::PageType::Memory) [[unlikely]] {
+        return false;
+    }
+    const uintptr_t pointer = Common::PageTable::PageEntryData::ExtractPointer(raw);
+    if (pointer == 0) [[unlikely]] {
+        return false;
+    }
+    out = std::atomic_ref<u32>{*reinterpret_cast<u32*>(pointer + vaddr)}.load(
+        std::memory_order_relaxed);
+    return true;
+}
 } // Anonymous namespace
 
 DynarmicCallbacks64::DynarmicCallbacks64(ArmDynarmic64& parent, Kernel::KProcess* process)
     : m_parent{parent}, m_memory(process->GetMemory())
     , m_process(process), m_debugger_enabled{parent.m_system.DebuggerEnabled()}
     , m_check_memory_access{m_debugger_enabled || !Settings::values.cpuopt_ignore_memory_aborts.GetValue()}
+    , m_allow_ro_const_fold{!m_debugger_enabled &&
+                            Settings::values.cpu_accuracy.GetValue() != Settings::CpuAccuracy::Paranoid}
 {}
+
+bool DynarmicCallbacks64::IsReadOnlyMemory(Dynarmic::A64::VAddr vaddr) {
+    if (!m_allow_ro_const_fold || m_process == nullptr) [[unlikely]] {
+        return false;
+    }
+    return m_process->IsReadOnlyCodeAddress(vaddr);
+}
 
 u64 DynarmicCallbacks64::MemoryRead(u64 vaddr, size_t size) {
     CheckMemoryAccess(vaddr, size, Kernel::DebugWatchpointType::Read);
@@ -111,18 +156,42 @@ std::optional<u32> DynarmicCallbacks64::MemoryReadCode(u64 vaddr) {
 }
 
 void DynarmicCallbacks64::MemoryWrite(Dynarmic::A64::VAddr vaddr, u64 value, std::size_t size) {
-    if (CheckMemoryAccess(vaddr, size, Kernel::DebugWatchpointType::Write)) {
-        switch (size) {
-        case sizeof(u64): return m_memory.Write64(vaddr, u64(value));
-        case sizeof(u32): return m_memory.Write32(vaddr, u32(value));
-        case sizeof(u16): return m_memory.Write16(vaddr, u16(value));
-        case sizeof(u8): return m_memory.Write8(vaddr, u8(value));
-        default: UNREACHABLE();
-        }
+    if (!CheckMemoryAccess(vaddr, size, Kernel::DebugWatchpointType::Write)) [[unlikely]] {
+        return;
+    }
+    if (size == sizeof(u64)) [[likely]] {
+        m_memory.Write64(vaddr, value);
+        return;
+    }
+    switch (size) {
+    case sizeof(u32): m_memory.Write32(vaddr, static_cast<u32>(value)); return;
+    case sizeof(u16): m_memory.Write16(vaddr, static_cast<u16>(value)); return;
+    case sizeof(u8):  m_memory.Write8(vaddr, static_cast<u8>(value)); return;
+    default: UNREACHABLE();
+    }
+}
+void DynarmicCallbacks64::MemoryWrite8(Dynarmic::A64::VAddr vaddr, u8 value) {
+    if (CheckMemoryAccess(vaddr, sizeof(u8), Kernel::DebugWatchpointType::Write)) [[likely]] {
+        m_memory.Write8(vaddr, value);
+    }
+}
+void DynarmicCallbacks64::MemoryWrite16(Dynarmic::A64::VAddr vaddr, u16 value) {
+    if (CheckMemoryAccess(vaddr, sizeof(u16), Kernel::DebugWatchpointType::Write)) [[likely]] {
+        m_memory.Write16(vaddr, value);
+    }
+}
+void DynarmicCallbacks64::MemoryWrite32(Dynarmic::A64::VAddr vaddr, u32 value) {
+    if (CheckMemoryAccess(vaddr, sizeof(u32), Kernel::DebugWatchpointType::Write)) [[likely]] {
+        m_memory.Write32(vaddr, value);
+    }
+}
+void DynarmicCallbacks64::MemoryWrite64(Dynarmic::A64::VAddr vaddr, u64 value) {
+    if (CheckMemoryAccess(vaddr, sizeof(u64), Kernel::DebugWatchpointType::Write)) [[likely]] {
+        m_memory.Write64(vaddr, value);
     }
 }
 void DynarmicCallbacks64::MemoryWrite128(u64 vaddr, Dynarmic::A64::Vector value) {
-    if (CheckMemoryAccess(vaddr, 16, Kernel::DebugWatchpointType::Write)) {
+    if (CheckMemoryAccess(vaddr, 16, Kernel::DebugWatchpointType::Write)) [[likely]] {
         m_memory.Write64(vaddr, value[0]);
         m_memory.Write64(vaddr + 8, value[1]);
     }
@@ -263,7 +332,173 @@ void DynarmicCallbacks64::ExceptionRaised(u64 pc, Dynarmic::A64::Exception excep
     }
 }
 
+void DynarmicCallbacks64::FastSvc0B(void* cb) {
+    auto& self = *static_cast<DynarmicCallbacks64*>(cb);
+    auto& kernel = self.m_parent.m_system.Kernel();
+    u64* const regs = self.m_parent.m_jit->RegistersData();
+    const s64 ns = static_cast<s64>(regs[0]);
+    Kernel::KThread* const cur_thread = self.m_current_thread;
+    Kernel::KScheduler* const cur_sched = self.m_current_scheduler;
+    if (ns <= 0 && cur_thread != nullptr && cur_sched != nullptr &&
+        Kernel::KScheduler::TryFastYieldInJit(kernel, cur_thread, cur_sched, ns)) [[likely]] {
+        cur_thread->SetEnteredKernel();
+        return;
+    }
+    self.m_parent.m_svc = 0x0B;
+    self.m_parent.m_jit->HaltExecution(SupervisorCall);
+}
+
+void DynarmicCallbacks64::FastSvc1A(void* cb) {
+    auto& self = *static_cast<DynarmicCallbacks64*>(cb);
+    u64* const regs = self.m_parent.m_jit->RegistersData();
+    const Kernel::Handle handle = static_cast<Kernel::Handle>(regs[0]);
+    const u64 addr = regs[1];
+    Kernel::KThread* const cur_thread = self.m_current_thread;
+    if (cur_thread != nullptr && !Kernel::IsKernelAddress(addr) && (addr & 3) == 0 &&
+        handle != Kernel::Svc::InvalidHandle && !cur_thread->IsTerminationRequested()) [[likely]] {
+        u32 fast_tag{};
+        if (TryReadPlainMemoryU32(*self.m_process, addr, fast_tag) &&
+            fast_tag != (handle | Kernel::Svc::HandleWaitMask)) [[likely]] {
+            cur_thread->SetEnteredKernel();
+            regs[0] = ResultSuccess.raw;
+            return;
+        }
+    }
+    self.m_parent.m_svc = 0x1A;
+    self.m_parent.m_jit->HaltExecution(SupervisorCall);
+}
+
+void DynarmicCallbacks64::FastSvc1B(void* cb) {
+    auto& self = *static_cast<DynarmicCallbacks64*>(cb);
+    auto& kernel = self.m_parent.m_system.Kernel();
+    u64* const regs = self.m_parent.m_jit->RegistersData();
+    const u64 addr = regs[0];
+    Kernel::KThread* const cur_thread = self.m_current_thread;
+    Kernel::KScheduler* const cur_sched = self.m_current_scheduler;
+    Result result{ResultSuccess};
+    bool needs_resched = false;
+    if (cur_thread != nullptr && cur_sched != nullptr &&
+        Kernel::KConditionVariable::SignalToAddressInJit(kernel, cur_thread, cur_sched, addr,
+                                                         result, needs_resched)) [[likely]] {
+        cur_thread->SetEnteredKernel();
+        regs[0] = result.raw;
+        if (needs_resched) [[unlikely]] {
+            self.m_parent.m_jit->HaltExecution(BreakLoop);
+        }
+        return;
+    }
+    self.m_parent.m_svc = 0x1B;
+    self.m_parent.m_jit->HaltExecution(SupervisorCall);
+}
+
+void DynarmicCallbacks64::FastSvc1D(void* cb) {
+    auto& self = *static_cast<DynarmicCallbacks64*>(cb);
+    auto& kernel = self.m_parent.m_system.Kernel();
+    u64* const regs = self.m_parent.m_jit->RegistersData();
+    const u64 cv_key = regs[0];
+    const s32 count = static_cast<s32>(regs[1]);
+    Kernel::KThread* const cur_thread = self.m_current_thread;
+    Kernel::KScheduler* const cur_sched = self.m_current_scheduler;
+    bool needs_resched = false;
+    if (cur_thread != nullptr && cur_sched != nullptr &&
+        self.m_process->SignalConditionVariableInJit(kernel, cur_thread, cur_sched, cv_key, count,
+                                                     needs_resched)) [[likely]] {
+        cur_thread->SetEnteredKernel();
+        if (needs_resched) [[unlikely]] {
+            self.m_parent.m_jit->HaltExecution(BreakLoop);
+        }
+        return;
+    }
+    self.m_parent.m_svc = 0x1D;
+    self.m_parent.m_jit->HaltExecution(SupervisorCall);
+}
+
 void DynarmicCallbacks64::CallSVC(u32 svc) {
+    if (!m_debugger_enabled && !Kernel::Nx2ThreadStats::g_enabled) [[likely]] {
+        static const bool fast_svc = [] {
+            const char* v = std::getenv("EDEN_NX2_FAST_YIELD");
+            return (v == nullptr || v[0] != '0') && std::getenv("EDEN_NX2_SVC_TRACE") == nullptr;
+        }();
+        if (fast_svc) [[likely]] {
+            auto& kernel = m_parent.m_system.Kernel();
+            u64* const regs = m_parent.m_jit->RegistersData();
+            switch (svc) {
+            case 0x0B: { // SleepThread (yield fast path)
+                const s64 ns = static_cast<s64>(regs[0]);
+                if (ns <= 0 && Kernel::KScheduler::TryFastYieldInJit(kernel, ns)) {
+                    m_parent.m_jit->ClearExclusiveState();
+                    Kernel::GetCurrentThread(kernel).SetEnteredKernel();
+                    return;
+                }
+                break;
+            }
+            case 0x10: { // GetCurrentProcessorNumber
+                m_parent.m_jit->ClearExclusiveState();
+                Kernel::GetCurrentThread(kernel).SetEnteredKernel();
+                regs[0] = static_cast<u32>(Kernel::GetCurrentCoreId(kernel));
+                return;
+            }
+            case 0x1A: { // ArbitrateLock64 (lockless fast-bailout when tag no longer matches)
+                const Kernel::Handle handle = static_cast<Kernel::Handle>(regs[0]);
+                const u64 addr = regs[1];
+                if (!Kernel::IsKernelAddress(addr) && (addr & 3) == 0 &&
+                    handle != Kernel::Svc::InvalidHandle) [[likely]] {
+                    auto* const cur_thread = Kernel::GetCurrentThreadPointer(kernel);
+                    if (!cur_thread->IsTerminationRequested()) [[likely]] {
+                        u32 fast_tag{};
+                        if (TryReadPlainMemoryU32(*m_process, addr, fast_tag) &&
+                            fast_tag != (handle | Kernel::Svc::HandleWaitMask)) {
+                            m_parent.m_jit->ClearExclusiveState();
+                            cur_thread->SetEnteredKernel();
+                            regs[0] = ResultSuccess.raw;
+                            return;
+                        }
+                    }
+                }
+                break;
+            }
+            case 0x1B: { // ArbitrateUnlock (full in-JIT)
+                const u64 addr = regs[0];
+                Result result{ResultSuccess};
+                bool needs_resched = false;
+                if (Kernel::KConditionVariable::SignalToAddressInJit(kernel, addr, result,
+                                                                     needs_resched)) {
+                    m_parent.m_jit->ClearExclusiveState();
+                    Kernel::GetCurrentThread(kernel).SetEnteredKernel();
+                    regs[0] = result.raw;
+                    if (needs_resched) [[unlikely]] {
+                        m_parent.m_jit->HaltExecution(BreakLoop);
+                    }
+                    return;
+                }
+                break;
+            }
+            case 0x1D: { // SignalProcessWideKey (full in-JIT)
+                const u64 cv_key = regs[0];
+                const s32 count = static_cast<s32>(regs[1]);
+                bool needs_resched = false;
+                if (m_process->SignalConditionVariableInJit(kernel, cv_key, count,
+                                                            needs_resched)) {
+                    m_parent.m_jit->ClearExclusiveState();
+                    Kernel::GetCurrentThread(kernel).SetEnteredKernel();
+                    if (needs_resched) [[unlikely]] {
+                        m_parent.m_jit->HaltExecution(BreakLoop);
+                    }
+                    return;
+                }
+                break;
+            }
+            case 0x1E: { // GetSystemTick
+                m_parent.m_jit->ClearExclusiveState();
+                Kernel::GetCurrentThread(kernel).SetEnteredKernel();
+                regs[0] = m_parent.m_system.CoreTiming().GetClockTicks();
+                return;
+            }
+            default:
+                break;
+            }
+        }
+    }
     m_parent.m_svc = svc;
     m_parent.m_jit->HaltExecution(SupervisorCall);
 }
@@ -312,11 +547,8 @@ u64 DynarmicCallbacks64::GetCNTPCT() {
     return ticks;
 }
 
-bool DynarmicCallbacks64::CheckMemoryAccess(u64 addr, u64 size, Kernel::DebugWatchpointType type) {
-    if (!m_check_memory_access) {
-        return true;
-    }
-
+bool DynarmicCallbacks64::CheckMemoryAccessSlow(u64 addr, u64 size,
+                                                Kernel::DebugWatchpointType type) {
     if (!m_memory.IsValidVirtualAddressRange(addr, size)) {
         LOG_CRITICAL(Core_ARM, "Stopping execution due to unmapped memory access at {:#x}",
                         addr);
@@ -387,6 +619,9 @@ void ArmDynarmic64::MakeJit(Common::PageTable* page_table, std::size_t address_s
     // System registers
     config.tpidrro_el0 = &m_cb->m_tpidrro_el0;
     config.tpidr_el0 = &m_cb->m_tpidr_el0;
+#if defined(ARCHITECTURE_x86_64)
+    config.inline_tpidr_in_jit_state = true;
+#endif
     config.dczid_el0 = 4;
     config.ctr_el0 = 0x8444c004;
     // 31.25 MHz for Switch 2 titles (Common::WallClock::SetGuestCNTFRQ, set at boot).
@@ -399,6 +634,60 @@ void ArmDynarmic64::MakeJit(Common::PageTable* page_table, std::size_t address_s
     // Timing
     config.wall_clock_cntpct = m_uses_wall_clock;
     config.enable_cycle_counting = !m_uses_wall_clock;
+#if defined(ARCHITECTURE_x86_64)
+    if (m_uses_wall_clock && Common::g_wall_clock.IsNative() &&
+        !Kernel::Nx2ThreadStats::g_enabled) {
+        static const bool inline_cntpct = [] {
+            const char* v = std::getenv("EDEN_NX2_INLINE_CNTPCT");
+            return v == nullptr || v[0] != '0';
+        }();
+        static const bool pause_spins = [] {
+            const char* value = std::getenv("EDEN_NX2_CNTPCT_PAUSE");
+            return value == nullptr || value[0] != '0';
+        }();
+        static const std::uint8_t pause_count = []() -> std::uint8_t {
+            if (!pause_spins) {
+                return 0;
+            }
+            if (const char* v = std::getenv("EDEN_NX2_CNTPCT_PAUSE_COUNT"); v != nullptr) {
+                const long n = std::strtol(v, nullptr, 10);
+                if (n >= 0 && n <= 8) {
+                    return static_cast<std::uint8_t>(n);
+                }
+            }
+            return 1;
+        }();
+        static const std::uint32_t pause_streak = []() -> std::uint32_t {
+            if (const char* v = std::getenv("EDEN_NX2_CNTPCT_PAUSE_STREAK"); v != nullptr) {
+                const long n = std::strtol(v, nullptr, 10);
+                if (n >= 1 && n <= 64) {
+                    return static_cast<std::uint32_t>(n);
+                }
+            }
+            return 4;
+        }();
+        static const bool pause_core0 = [] {
+            const char* v = std::getenv("EDEN_NX2_CNTPCT_PAUSE_CORE0");
+            return v != nullptr && v[0] == '1';
+        }();
+        if (inline_cntpct) {
+            static_assert(sizeof(std::atomic<u64>) == sizeof(u64) &&
+                          alignof(std::atomic<u64>) == alignof(u64));
+            // Core 0 runs the render/main thread where CNTPCT reads are frame/GPU pacing,
+            // never background spin-waits. Default to 0 pauses on Core 0 unless overridden.
+            const std::uint8_t core_pause_count =
+                (m_core_index == 0 && !pause_core0) ? std::uint8_t{0} : pause_count;
+            config.inline_cntpct_rdtsc_factor =
+                reinterpret_cast<const std::uint64_t*>(&Common::g_wall_clock.cntpct_rdtsc_factor);
+            config.inline_cntpct_pause_streak = pause_streak;
+            config.inline_cntpct_pause_count = core_pause_count;
+            if (core_pause_count != 0) {
+                config.inline_cntpct_last = &m_cb->m_last_cntpct;
+                config.inline_cntpct_spin_ticks = m_cb->m_spin_ticks;
+            }
+        }
+    }
+#endif
 
     // Code cache size
 #if defined(ARCHITECTURE_arm64) || defined(__sun__) || defined(__NetBSD__) || defined(__DragonFly__) || defined(__OpenBSD__)
@@ -488,6 +777,17 @@ void ArmDynarmic64::MakeJit(Common::PageTable* page_table, std::size_t address_s
         config.optimizations |= Dynarmic::OptimizationFlag::Unsafe_UnfuseFMA;
         config.fastmem_address_space_bits = 64;
         config.optimizations |= Dynarmic::OptimizationFlag::Unsafe_IgnoreGlobalMonitor;
+        if (m_cb && m_cb->m_process && m_cb->m_process->GetProgramId() == 0x0400D1D02399A000ULL) {
+            static const bool fast_fp = [] {
+                const char* v = std::getenv("EDEN_NX2_FAST_FP");
+                return v == nullptr || v[0] != '0';
+            }();
+            if (fast_fp) {
+                config.optimizations |= Dynarmic::OptimizationFlag::Unsafe_InaccurateNaN |
+                                        Dynarmic::OptimizationFlag::Unsafe_ReducedErrorFP |
+                                        Dynarmic::OptimizationFlag::Unsafe_IgnoreStandardFPCRValue;
+            }
+        }
         break;
     // Paranoia mode for debugging optimizations
     case Settings::CpuAccuracy::Paranoid:
@@ -544,12 +844,41 @@ void ArmDynarmic64::MakeJit(Common::PageTable* page_table, std::size_t address_s
         // address: the CPU's return predictor predicts guest returns instead of one shared
         // indirect jump through the return stack buffer (multicore only, no cycle counter).
         config.host_call_return = !config.enable_cycle_counting;
+
+        // Round 8 OPT #5: Direct fast-SVC thunks + inline pure SVCs (0x10 / 0x1E).
+        if (!m_cb->m_debugger_enabled && !Kernel::Nx2ThreadStats::g_enabled) {
+            static const bool fast_svc = [] {
+                const char* v = std::getenv("EDEN_NX2_FAST_YIELD");
+                return (v == nullptr || v[0] != '0') &&
+                       std::getenv("EDEN_NX2_SVC_TRACE") == nullptr;
+            }();
+            static const bool inline_svcs_env = [] {
+                const char* v = std::getenv("EDEN_NX2_INLINE_SVCS");
+                return v == nullptr || v[0] != '0';
+            }();
+            if (fast_svc) {
+                config.core_index = static_cast<std::uint32_t>(m_core_index);
+                config.fast_svc_0b = &DynarmicCallbacks64::FastSvc0B;
+                config.fast_svc_1a = &DynarmicCallbacks64::FastSvc1A;
+                config.fast_svc_1b = &DynarmicCallbacks64::FastSvc1B;
+                config.fast_svc_1d = &DynarmicCallbacks64::FastSvc1D;
+                config.inline_fast_svcs =
+                    inline_svcs_env && m_uses_wall_clock && Common::g_wall_clock.IsNative() &&
+                    m_system.CoreTiming().IsFastClockMode() &&
+                    config.inline_cntpct_rdtsc_factor != nullptr;
+            }
+        }
     }
 #endif
     m_jit.emplace(config);
+    m_jit->SetTpidrroEl0(m_cb->m_tpidrro_el0);
+    m_jit->SetTpidrEl0(m_cb->m_tpidr_el0);
 }
 
 HaltReason ArmDynarmic64::RunThread(Kernel::KThread* thread) {
+    m_cb->m_current_thread = thread;
+    m_cb->m_current_scheduler = m_system.Kernel().CurrentScheduler();
+    m_jit->SetEnteredKernelPtr(thread != nullptr ? thread->EnteredKernelBytePtr() : nullptr);
     m_jit->ClearExclusiveState();
     if (m_core_index >= g_jit_counters.size()) {
         return TranslateHaltReason(m_jit->Run());
@@ -582,6 +911,9 @@ HaltReason ArmDynarmic64::RunThread(Kernel::KThread* thread) {
 }
 
 HaltReason ArmDynarmic64::StepThread(Kernel::KThread* thread) {
+    m_cb->m_current_thread = thread;
+    m_cb->m_current_scheduler = m_system.Kernel().CurrentScheduler();
+    m_jit->SetEnteredKernelPtr(thread != nullptr ? thread->EnteredKernelBytePtr() : nullptr);
     m_jit->ClearExclusiveState();
     return TranslateHaltReason(m_jit->Step());
 }
@@ -591,15 +923,11 @@ u32 ArmDynarmic64::GetSvcNumber() const {
 }
 
 void ArmDynarmic64::GetSvcArguments(std::span<uint64_t, 8> args) const {
-    Dynarmic::A64::Jit const& j = *m_jit;
-    for (size_t i = 0; i < 8; i++)
-        args[i] = j.GetRegister(i);
+    std::memcpy(args.data(), m_jit->RegistersData(), 8 * sizeof(uint64_t));
 }
 
 void ArmDynarmic64::SetSvcArguments(std::span<const uint64_t, 8> args) {
-    Dynarmic::A64::Jit& j = *m_jit;
-    for (size_t i = 0; i < 8; i++)
-        j.SetRegister(i, args[i]);
+    std::memcpy(m_jit->RegistersData(), args.data(), 8 * sizeof(uint64_t));
 }
 
 const Kernel::DebugWatchpoint* ArmDynarmic64::HaltedWatchpoint() const {
@@ -624,42 +952,38 @@ ArmDynarmic64::~ArmDynarmic64() = default;
 
 void ArmDynarmic64::SetTpidrroEl0(u64 value) {
     m_cb->m_tpidrro_el0 = value;
+    m_jit->SetTpidrroEl0(value);
 }
 
 void ArmDynarmic64::GetContext(Kernel::Svc::ThreadContext& ctx) const {
+    static_assert(offsetof(Kernel::Svc::ThreadContext, fp) == 29 * sizeof(u64));
+    static_assert(offsetof(Kernel::Svc::ThreadContext, lr) == 30 * sizeof(u64));
+    static_assert(sizeof(ctx.v) == 64 * sizeof(u64));
     Dynarmic::A64::Jit const& j = *m_jit;
-    auto gpr = j.GetRegisters();
-    auto fpr = j.GetVectors();
-    // TODO: this is inconvenient
-    for (size_t i = 0; i < 29; i++)
-        ctx.r[i] = gpr[i];
-    ctx.fp = gpr[29];
-    ctx.lr = gpr[30];
+    std::memcpy(ctx.r.data(), j.RegistersData(), 31 * sizeof(u64));
     ctx.sp = j.GetSP();
     ctx.pc = j.GetPC();
     ctx.pstate = j.GetPstate();
-    ctx.v = fpr;
+    std::memcpy(ctx.v.data(), j.VectorsData(), sizeof(ctx.v));
     ctx.fpcr = j.GetFpcr();
     ctx.fpsr = j.GetFpsr();
-    ctx.tpidr = m_cb->m_tpidr_el0;
+    ctx.tpidr = j.GetTpidrEl0();
 }
 
 void ArmDynarmic64::SetContext(const Kernel::Svc::ThreadContext& ctx) {
+    static_assert(offsetof(Kernel::Svc::ThreadContext, fp) == 29 * sizeof(u64));
+    static_assert(offsetof(Kernel::Svc::ThreadContext, lr) == 30 * sizeof(u64));
+    static_assert(sizeof(ctx.v) == 64 * sizeof(u64));
     Dynarmic::A64::Jit& j = *m_jit;
-    // TODO: this is inconvenient
-    std::array<u64, 31> gpr;
-    for (size_t i = 0; i < 29; i++)
-        gpr[i] = ctx.r[i];
-    gpr[29] = ctx.fp;
-    gpr[30] = ctx.lr;
-    j.SetRegisters(gpr);
+    std::memcpy(j.RegistersData(), ctx.r.data(), 31 * sizeof(u64));
     j.SetSP(ctx.sp);
     j.SetPC(ctx.pc);
     j.SetPstate(ctx.pstate);
-    j.SetVectors(ctx.v);
+    std::memcpy(j.VectorsData(), ctx.v.data(), sizeof(ctx.v));
     j.SetFpcr(ctx.fpcr);
     j.SetFpsr(ctx.fpsr);
     m_cb->m_tpidr_el0 = ctx.tpidr;
+    j.SetTpidrEl0(ctx.tpidr);
 }
 
 void ArmDynarmic64::SignalInterrupt(Kernel::KThread* thread) {

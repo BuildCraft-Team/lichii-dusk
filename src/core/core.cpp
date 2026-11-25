@@ -918,7 +918,7 @@ struct System::Impl {
     std::optional<Tools::RenderdocAPI> renderdoc_api;
     std::optional<Tegra::GPU> gpu_core;
 
-    std::array<Core::GPUDirtyMemoryManager, Core::Hardware::NUM_CPU_CORES> gpu_dirty_memory_managers;
+    std::array<Core::GPUDirtyMemoryManager, Core::Hardware::NUM_CPU_CORES + 1> gpu_dirty_memory_managers;
     std::vector<std::vector<u8>> user_channel;
     std::vector<std::vector<u8>> general_channel;
 
@@ -962,7 +962,9 @@ struct System::Impl {
 System::System() : System{Service::Account::ProfileStorage::Shared} {}
 
 System::System(Service::Account::ProfileStorage profile_storage)
-    : impl{std::make_unique<Impl>(*this, profile_storage)} {}
+    : impl{std::make_unique<Impl>(*this, profile_storage)},
+      m_kernel_ptr{std::addressof(impl->kernel)},
+      m_core_timing_ptr{std::addressof(impl->core_timing)} {}
 
 System::~System() = default;
 
@@ -1136,14 +1138,6 @@ const VideoCore::RendererBase& System::Renderer() const {
     return impl->gpu_core->Renderer();
 }
 
-Kernel::KernelCore& System::Kernel() {
-    return impl->kernel;
-}
-
-const Kernel::KernelCore& System::Kernel() const {
-    return impl->kernel;
-}
-
 HID::HIDCore& System::HIDCore() {
     return impl->hid_core;
 }
@@ -1158,14 +1152,6 @@ AudioCore::AudioCore& System::AudioCore() {
 
 const AudioCore::AudioCore& System::AudioCore() const {
     return *impl->audio_core;
-}
-
-Timing::CoreTiming& System::CoreTiming() {
-    return impl->core_timing;
-}
-
-const Timing::CoreTiming& System::CoreTiming() const {
-    return impl->core_timing;
 }
 
 Core::PerfStats& System::GetPerfStats() {

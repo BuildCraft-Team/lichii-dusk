@@ -10,6 +10,7 @@
 #include <optional>
 #include <span>
 
+#include "video_core/vulkan_common/streamline_build.h"
 #include "common/assert.h"
 #include "common/hex_util.h"
 #include "common/logging.h"

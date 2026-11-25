@@ -8,8 +8,10 @@
 #include <chrono>
 #include <cinttypes>
 #include <condition_variable>
+#include <cstring>
 #include <mutex>
 #include <optional>
+#include <thread>
 #include <vector>
 #include <array>
 
@@ -113,7 +115,11 @@ namespace Kernel {
 
     KThread::KThread(KernelCore& kernel)
         : KAutoObjectWithSlabHeapAndContainer{kernel}, m_activity_pause_lock{kernel} {}
-    KThread::~KThread() = default;
+    KThread::~KThread() {
+        while (m_dummy_thread_wakers.load(std::memory_order_acquire) != 0) [[unlikely]] {
+            std::this_thread::yield();
+        }
+    }
 
     Result KThread::Initialize(KernelCore& kernel, KThreadFunction func, uintptr_t arg, KProcessAddress user_stack_top,
                                s32 prio, s32 virt_core, KProcess* owner, ThreadType type) {
@@ -166,9 +172,11 @@ namespace Kernel {
 
         // Set TLS address.
         m_tls_address = 0;
+        m_tls_cpu_time_host_ptr = nullptr;
 
         // Set parent and condvar tree.
         m_parent = nullptr;
+        m_memory = nullptr;
         m_condvar_tree = nullptr;
 
         // Set sync booleans.
@@ -203,6 +211,12 @@ namespace Kernel {
 
         // We're not waiting for a lock, and we haven't disabled migration.
         m_waiting_lock_info = nullptr;
+        m_inline_lock = {};
+        m_inline_lock.m_owner = this;
+        m_inline_lock.m_is_inline = true;
+        m_cached_self_handle.store(Svc::InvalidHandle, std::memory_order_relaxed);
+        m_context_epoch.store(1, std::memory_order_relaxed);
+        m_dummy_thread_state.store(DummyRunnable, std::memory_order_relaxed);
         m_num_core_migration_disables = 0;
 
         // We have no waiters, but we do have an entrypoint.
@@ -229,9 +243,15 @@ namespace Kernel {
             if (type == ThreadType::User) {
                 R_TRY(owner->CreateThreadLocalRegion(kernel, std::addressof(m_tls_address)));
                 owner->GetMemory().ZeroBlock(m_tls_address, Svc::ThreadLocalRegionSize);
+                if (u8* const tls_ptr = owner->GetMemory().GetPointerSilent(
+                        m_tls_address + offsetof(ThreadLocalRegion, thread_cpu_time));
+                    tls_ptr != nullptr) {
+                    m_tls_cpu_time_host_ptr = reinterpret_cast<u64*>(tls_ptr);
+                }
             }
 
             m_parent = owner;
+            m_memory = std::addressof(owner->GetMemory());
             m_parent->Open(kernel);
         }
 
@@ -343,7 +363,8 @@ namespace Kernel {
             m_parent->UnregisterThread(kernel, this);
         }
 
-        // If the thread has a local region, delete it.
+        // If the thread has a local region, invalidate the cached host pointer and delete it.
+        m_tls_cpu_time_host_ptr = nullptr;
         if (m_tls_address != 0) {
             ASSERT(m_parent->DeleteThreadLocalRegion(kernel, m_tls_address).IsSuccess());
         }
@@ -355,6 +376,18 @@ namespace Kernel {
 
             // Check that we have no kernel waiters.
             ASSERT(m_num_kernel_waiters == 0);
+
+            // Invalidate cached self handle.
+            m_cached_self_handle.store(Svc::InvalidHandle, std::memory_order_seq_cst);
+
+            // Release inline single waiter, if any.
+            if (KThread* const single_waiter = m_inline_lock.m_single_waiter;
+                single_waiter != nullptr) {
+                ASSERT(!m_inline_lock.m_is_kernel_address_key);
+                m_inline_lock.m_single_waiter = nullptr;
+                single_waiter->SetWaitingLockInfo(nullptr);
+                single_waiter->CancelWait(kernel, ResultInvalidState, true);
+            }
 
             auto it = m_held_lock_info_list.begin();
             while (it != m_held_lock_info_list.end()) {
@@ -382,8 +415,13 @@ namespace Kernel {
                 it = m_held_lock_info_list.erase(it);
 
                 // Free the lock info.
-                LockWithPriorityInheritanceInfo::Free(kernel, lock_info);
+                LockWithPriorityInheritanceInfo::FreeLockedByScheduler(kernel, lock_info);
             }
+        }
+
+        // Wait for any deferred dummy-thread wake notification to finish before freeing the slab slot.
+        while (m_dummy_thread_wakers.load(std::memory_order_acquire) != 0) [[unlikely]] {
+            std::this_thread::yield();
         }
 
         // Release host emulation members.
@@ -398,7 +436,7 @@ namespace Kernel {
     }
 
     void KThread::OnTimer(KernelCore& kernel) {
-        ASSERT(KScheduler::IsSchedulerLockedByCurrentThread(kernel));
+        DEBUG_ASSERT(KScheduler::IsSchedulerLockedByCurrentThread(kernel));
 
         // If we're waiting, cancel the wait.
         if (this->GetState() == ThreadState::Waiting) {
@@ -407,7 +445,7 @@ namespace Kernel {
     }
 
     void KThread::StartTermination(KernelCore& kernel) {
-        ASSERT(KScheduler::IsSchedulerLockedByCurrentThread(kernel));
+        DEBUG_ASSERT(KScheduler::IsSchedulerLockedByCurrentThread(kernel));
 
         // Release user exception and unpin, if relevant.
         if (m_parent != nullptr) {
@@ -417,8 +455,9 @@ namespace Kernel {
             }
         }
 
-        // Set state to terminated.
-        this->SetState(kernel, ThreadState::Terminated);
+        // Set state to terminated and invalidate cached TLS host pointer.
+        m_tls_cpu_time_host_ptr = nullptr;
+        this->SetStateLocked(kernel, ThreadState::Terminated);
 
         // Clear the thread's status as running in parent.
         if (m_parent != nullptr) {
@@ -553,7 +592,7 @@ namespace Kernel {
 
         // Resume any threads that began waiting on us while we were pinned.
         for (auto it = m_pinned_waiter_list.begin(); it != m_pinned_waiter_list.end(); it = m_pinned_waiter_list.erase(it)) {
-            it->EndWait(kernel, ResultSuccess);
+            it->EndWaitLocked(kernel, ResultSuccess);
         }
     }
 
@@ -588,6 +627,11 @@ namespace Kernel {
     }
 
     void KThread::UpdateTlsThreadCpuTime(KernelCore& kernel, s64 switch_tick) {
+        if (m_tls_cpu_time_host_ptr != nullptr) [[likely]] {
+            const u64 value = static_cast<u64>(this->GetCpuTime() - switch_tick);
+            std::memcpy(m_tls_cpu_time_host_ptr, &value, sizeof(value));
+            return;
+        }
         if (!this->IsUserThread()) {
             return;
         }
@@ -630,11 +674,13 @@ namespace Kernel {
         ASSERT(m_parent != nullptr);
         ASSERT(v_affinity_mask != 0);
         KScopedLightLock lk(m_activity_pause_lock);
+        KThread* const cur_thread = GetCurrentThreadPointer(kernel);
 
         // Set the core mask.
         u64 p_affinity_mask = 0;
+        bool need_pinned_wait_loop = false;
         {
-            KScopedSchedulerLock sl(kernel);
+            KScopedSchedulerLock sl(kernel, cur_thread);
             ASSERT(m_num_core_migration_disables >= 0);
 
             // If we're updating, set our ideal virtual core.
@@ -662,6 +708,7 @@ namespace Kernel {
             }
 
             // If we haven't disabled migration, perform an affinity change.
+            bool mask_narrowed = false;
             if (m_num_core_migration_disables == 0) {
                 const KAffinityMask old_mask = m_physical_affinity_mask;
 
@@ -669,7 +716,9 @@ namespace Kernel {
                 m_physical_ideal_core_id = core_id;
                 m_physical_affinity_mask.SetAffinityMask(p_affinity_mask);
 
-                if (m_physical_affinity_mask.GetAffinityMask() != old_mask.GetAffinityMask()) {
+                const u64 old_raw = old_mask.GetAffinityMask();
+                if (p_affinity_mask != old_raw) {
+                    mask_narrowed = (old_raw & ~p_affinity_mask) != 0;
                     const s32 active_core = GetActiveCore();
 
                     if (active_core >= 0 && !m_physical_affinity_mask.GetAffinity(active_core)) {
@@ -677,7 +726,7 @@ namespace Kernel {
                             m_physical_ideal_core_id >= 0
                                 ? m_physical_ideal_core_id
                                 : Common::BitSize<u64>() - 1 -
-                                      std::countl_zero(m_physical_affinity_mask.GetAffinityMask()));
+                                      std::countl_zero(p_affinity_mask));
                         SetActiveCore(new_core);
                     }
                     KScheduler::OnThreadAffinityMaskChanged(kernel, this, old_mask, active_core);
@@ -686,7 +735,30 @@ namespace Kernel {
                 // Otherwise, we edit the original affinity for restoration later.
                 m_original_physical_ideal_core_id = core_id;
                 m_original_physical_affinity_mask.SetAffinityMask(p_affinity_mask);
+                mask_narrowed = true;
             }
+
+            // Fast check inside lock #1: once m_physical_affinity_mask is updated and
+            // OnThreadAffinityMaskChanged ran, no disallowed core can newly pick `this`. If `this`
+            // is neither current nor pending highest-priority on any disallowed core right now, we
+            // can return immediately without taking a second global KScopedSchedulerLock.
+            if (mask_narrowed && !this->IsTerminationRequested()) {
+                for (s32 thread_core = 0;
+                     thread_core < static_cast<s32>(Core::Hardware::NUM_CPU_CORES); ++thread_core) {
+                    if (((1ULL << thread_core) & p_affinity_mask) == 0) {
+                        const auto& sched = kernel.Scheduler(thread_core);
+                        if (sched.GetSchedulerCurrentThread() == this ||
+                            sched.GetHighestPriorityThread() == this) {
+                            need_pinned_wait_loop = true;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        if (!need_pinned_wait_loop) [[likely]] {
+            R_SUCCEED();
         }
 
         // Update the pinned waiter list.
@@ -743,6 +815,10 @@ namespace Kernel {
 
         KScopedSchedulerLock sl{kernel};
 
+        if (m_base_priority == value) {
+            return;
+        }
+
         // Change our base priority.
         m_base_priority = value;
 
@@ -756,7 +832,7 @@ namespace Kernel {
 
     void KThread::IncreaseBasePriority(KernelCore& kernel, s32 priority) {
         ASSERT(Svc::HighestThreadPriority <= priority && priority <= Svc::LowestThreadPriority);
-        ASSERT(KScheduler::IsSchedulerLockedByCurrentThread(kernel));
+        DEBUG_ASSERT(KScheduler::IsSchedulerLockedByCurrentThread(kernel));
         ASSERT(!this->GetStackParameters().is_pinned);
 
         // Set our base priority.
@@ -804,7 +880,7 @@ namespace Kernel {
     }
 
     void KThread::TrySuspend(KernelCore& kernel) {
-        ASSERT(KScheduler::IsSchedulerLockedByCurrentThread(kernel));
+        DEBUG_ASSERT(KScheduler::IsSchedulerLockedByCurrentThread(kernel));
         ASSERT(this->IsSuspendRequested());
 
         // Ensure that we have no waiters.
@@ -818,7 +894,7 @@ namespace Kernel {
     }
 
     void KThread::UpdateState(KernelCore& kernel) {
-        ASSERT(KScheduler::IsSchedulerLockedByCurrentThread(kernel));
+        DEBUG_ASSERT(KScheduler::IsSchedulerLockedByCurrentThread(kernel));
 
         // Set our suspend flags in state.
         const ThreadState old_state = m_thread_state.load(std::memory_order_relaxed);
@@ -833,7 +909,7 @@ namespace Kernel {
     }
 
     void KThread::Continue(KernelCore& kernel) {
-        ASSERT(KScheduler::IsSchedulerLockedByCurrentThread(kernel));
+        DEBUG_ASSERT(KScheduler::IsSchedulerLockedByCurrentThread(kernel));
 
         // Clear our suspend flags in state.
         const ThreadState old_state = m_thread_state.load(std::memory_order_relaxed);
@@ -955,8 +1031,23 @@ namespace Kernel {
         R_SUCCEED();
     }
 
+    KThread::LockWithPriorityInheritanceInfo* KThread::LockWithPriorityInheritanceInfo::Create(
+        KernelCore& kernel, KProcessAddress address_key, bool is_kernel_address_key) {
+        // Create a new lock info (caller holds scheduler lock).
+        auto* new_lock = LockWithPriorityInheritanceInfo::AllocateLockedByScheduler(kernel);
+        ASSERT(new_lock != nullptr);
+
+        // Set the new lock's address key.
+        new_lock->m_address_key = address_key;
+        new_lock->m_is_kernel_address_key = is_kernel_address_key;
+        new_lock->m_is_inline = false;
+        new_lock->m_single_waiter = nullptr;
+
+        return new_lock;
+    }
+
     void KThread::AddHeldLock(KernelCore& kernel, LockWithPriorityInheritanceInfo* lock_info) {
-        ASSERT(KScheduler::IsSchedulerLockedByCurrentThread(kernel));
+        DEBUG_ASSERT(KScheduler::IsSchedulerLockedByCurrentThread(kernel));
 
         // Set ourselves as the lock's owner.
         lock_info->SetOwner(this);
@@ -965,8 +1056,8 @@ namespace Kernel {
         m_held_lock_info_list.push_front(*lock_info);
     }
 
-    KThread::LockWithPriorityInheritanceInfo* KThread::FindHeldLock(KernelCore& kernel, KProcessAddress address_key, bool is_kernel_address_key) {
-        ASSERT(KScheduler::IsSchedulerLockedByCurrentThread(kernel));
+    KThread::LockWithPriorityInheritanceInfo* KThread::FindHeldLockSlow(KernelCore& kernel, KProcessAddress address_key, bool is_kernel_address_key) {
+        DEBUG_ASSERT(KScheduler::IsSchedulerLockedByCurrentThread(kernel));
 
         // Try to find an existing held lock.
         for (auto& held_lock : m_held_lock_info_list) {
@@ -979,22 +1070,59 @@ namespace Kernel {
     }
 
     void KThread::AddWaiterImpl(KernelCore& kernel, KThread* thread) {
-        ASSERT(KScheduler::IsSchedulerLockedByCurrentThread(kernel));
-        ASSERT(thread->GetConditionVariableTree() == nullptr);
+        DEBUG_ASSERT(KScheduler::IsSchedulerLockedByCurrentThread(kernel));
+        DEBUG_ASSERT(thread->GetConditionVariableTree() == nullptr);
+        DEBUG_ASSERT(thread->GetWaitingLockInfo() == nullptr);
 
         // Get the thread's address key.
         const auto address_key = thread->GetAddressKey();
         const auto is_kernel_address_key = thread->GetIsKernelAddressKey();
 
         // Keep track of how many kernel waiters we have.
-        if (is_kernel_address_key) {
-            ASSERT((m_num_kernel_waiters++) >= 0);
+        if (is_kernel_address_key) [[unlikely]] {
+            DEBUG_ASSERT(m_num_kernel_waiters >= 0);
+            ++m_num_kernel_waiters;
             KScheduler::SetSchedulerUpdateNeeded(kernel);
         }
 
-        // Get the relevant lock info.
+        // Fast path 1: check inline 1-waiter slot.
+        if (KThread* const existing = m_inline_lock.m_single_waiter; existing != nullptr) {
+            if (m_inline_lock.m_address_key == address_key &&
+                m_inline_lock.m_is_kernel_address_key == is_kernel_address_key) {
+                // Promote 1-waiter inline slot to a slab LockWithPriorityInheritanceInfo so
+                // multi-waiter locks can transfer ownership safely without dangling pointers.
+                auto* const slab_info = LockWithPriorityInheritanceInfo::Create(
+                    kernel, address_key, is_kernel_address_key);
+                m_inline_lock.m_single_waiter = nullptr;
+                existing->SetWaitingLockInfo(nullptr);
+                this->AddHeldLock(kernel, slab_info);
+                slab_info->AddWaiter(existing);
+                slab_info->AddWaiter(thread);
+                return;
+            }
+        } else if (m_held_lock_info_list.empty()) [[likely]] {
+            // Fast path 2: no held locks at all -> populate inline 1-waiter slot (zero slab/RB ops).
+            m_inline_lock.m_owner = this;
+            m_inline_lock.m_address_key = address_key;
+            m_inline_lock.m_single_waiter = thread;
+            m_inline_lock.m_is_kernel_address_key = is_kernel_address_key;
+            m_inline_lock.m_is_inline = true;
+            thread->SetWaitingLockInfo(std::addressof(m_inline_lock));
+            return;
+        }
+
+        // Get the relevant lock info from the slab list.
         auto* lock_info = this->FindHeldLock(kernel, address_key, is_kernel_address_key);
         if (lock_info == nullptr) {
+            if (m_inline_lock.m_single_waiter == nullptr) {
+                m_inline_lock.m_owner = this;
+                m_inline_lock.m_address_key = address_key;
+                m_inline_lock.m_single_waiter = thread;
+                m_inline_lock.m_is_kernel_address_key = is_kernel_address_key;
+                m_inline_lock.m_is_inline = true;
+                thread->SetWaitingLockInfo(std::addressof(m_inline_lock));
+                return;
+            }
             // Create a new lock for the address key.
             lock_info =
                 LockWithPriorityInheritanceInfo::Create(kernel, address_key, is_kernel_address_key);
@@ -1008,31 +1136,46 @@ namespace Kernel {
     }
 
     void KThread::RemoveWaiterImpl(KernelCore& kernel, KThread* thread) {
-        ASSERT(KScheduler::IsSchedulerLockedByCurrentThread(kernel));
+        DEBUG_ASSERT(KScheduler::IsSchedulerLockedByCurrentThread(kernel));
 
         // Keep track of how many kernel waiters we have.
-        if (thread->GetIsKernelAddressKey()) {
-            ASSERT((m_num_kernel_waiters--) > 0);
+        if (thread->GetIsKernelAddressKey()) [[unlikely]] {
+            DEBUG_ASSERT(m_num_kernel_waiters > 0);
+            --m_num_kernel_waiters;
             KScheduler::SetSchedulerUpdateNeeded(kernel);
         }
 
         // Get the info for the lock the thread is waiting on.
-        auto* lock_info = thread->GetWaitingLockInfo();
-        ASSERT(lock_info->GetOwner() == this);
+        auto* const lock_info = thread->GetWaitingLockInfo();
+        DEBUG_ASSERT(lock_info != nullptr);
+        DEBUG_ASSERT(lock_info->GetOwner() == this);
+
+        if (lock_info->IsInline()) [[likely]] {
+            DEBUG_ASSERT(lock_info == std::addressof(m_inline_lock));
+            DEBUG_ASSERT(m_inline_lock.m_single_waiter == thread);
+            m_inline_lock.m_single_waiter = nullptr;
+            thread->SetWaitingLockInfo(nullptr);
+            return;
+        }
+
+        auto* const slab_info = static_cast<LockWithPriorityInheritanceInfo*>(lock_info);
 
         // Remove the waiter.
-        if (lock_info->RemoveWaiter(thread)) {
-            m_held_lock_info_list.erase(m_held_lock_info_list.iterator_to(*lock_info));
-            LockWithPriorityInheritanceInfo::Free(kernel, lock_info);
+        if (slab_info->RemoveWaiter(thread)) {
+            m_held_lock_info_list.erase(m_held_lock_info_list.iterator_to(*slab_info));
+            LockWithPriorityInheritanceInfo::FreeLockedByScheduler(kernel, slab_info);
         }
     }
 
     void KThread::RestorePriority(KernelCore& kernel, KThread* thread) {
-        ASSERT(KScheduler::IsSchedulerLockedByCurrentThread(kernel));
+        DEBUG_ASSERT(KScheduler::IsSchedulerLockedByCurrentThread(kernel));
 
         while (thread != nullptr) {
             // We want to inherit priority where possible.
             s32 new_priority = thread->GetBasePriority();
+            if (KThread* const single = thread->m_inline_lock.m_single_waiter; single != nullptr) {
+                new_priority = (std::min)(new_priority, single->GetPriority());
+            }
             for (const auto& held_lock : thread->m_held_lock_info_list) {
                 new_priority =
                     (std::min)(new_priority, held_lock.GetHighestPriorityWaiter()->GetPriority());
@@ -1099,7 +1242,29 @@ namespace Kernel {
     }
 
     KThread* KThread::RemoveWaiterByKey(KernelCore& kernel, bool* out_has_waiters, KProcessAddress key, bool is_kernel_address_key_) {
-        ASSERT(KScheduler::IsSchedulerLockedByCurrentThread(kernel));
+        DEBUG_ASSERT(KScheduler::IsSchedulerLockedByCurrentThread(kernel));
+
+        // Fast path: match inline single-waiter slot (zero slab/RB-tree ops, never transfers slot).
+        if (KThread* const single = m_inline_lock.m_single_waiter;
+            single != nullptr && m_inline_lock.m_address_key == key &&
+            m_inline_lock.m_is_kernel_address_key == is_kernel_address_key_) [[likely]] {
+            m_inline_lock.m_single_waiter = nullptr;
+            single->SetWaitingLockInfo(nullptr);
+            *out_has_waiters = false;
+
+            if (is_kernel_address_key_) [[unlikely]] {
+                DEBUG_ASSERT(m_num_kernel_waiters > 0);
+                --m_num_kernel_waiters;
+                KScheduler::SetSchedulerUpdateNeeded(kernel);
+            }
+
+            if (this->GetPriority() == single->GetPriority() &&
+                this->GetPriority() < this->GetBasePriority()) {
+                RestorePriority(kernel, this);
+            }
+
+            return single;
+        }
 
         // Get the relevant lock info.
         auto* lock_info = this->FindHeldLock(kernel, key, is_kernel_address_key_);
@@ -1114,11 +1279,11 @@ namespace Kernel {
         // Keep track of how many kernel waiters we have.
         if (lock_info->GetIsKernelAddressKey()) {
             m_num_kernel_waiters -= lock_info->GetWaiterCount();
-            ASSERT(m_num_kernel_waiters >= 0);
+            DEBUG_ASSERT(m_num_kernel_waiters >= 0);
             KScheduler::SetSchedulerUpdateNeeded(kernel);
         }
 
-        ASSERT(lock_info->GetWaiterCount() > 0);
+        DEBUG_ASSERT(lock_info->GetWaiterCount() > 0);
 
         // Remove the highest priority waiter from the lock to be the next owner.
         KThread* next_lock_owner = lock_info->GetHighestPriorityWaiter();
@@ -1127,7 +1292,7 @@ namespace Kernel {
             *out_has_waiters = false;
 
             // Free the lock info, since it has no waiters.
-            LockWithPriorityInheritanceInfo::Free(kernel, lock_info);
+            LockWithPriorityInheritanceInfo::FreeLockedByScheduler(kernel, lock_info);
         } else {
             // There are additional waiters on the lock.
             *out_has_waiters = true;
@@ -1138,7 +1303,7 @@ namespace Kernel {
             // Keep track of any kernel waiters for the new owner.
             if (lock_info->GetIsKernelAddressKey()) {
                 next_lock_owner->m_num_kernel_waiters += lock_info->GetWaiterCount();
-                ASSERT(next_lock_owner->m_num_kernel_waiters > 0);
+                DEBUG_ASSERT(next_lock_owner->m_num_kernel_waiters > 0);
 
                 // NOTE: No need to set scheduler update needed, because we will have already done so
                 // when removing earlier.
@@ -1187,14 +1352,14 @@ namespace Kernel {
             this->Open(kernel);
 
             // Set our state and finish.
-            this->SetState(kernel, ThreadState::Runnable);
+            this->SetStateLocked(kernel, ThreadState::Runnable);
 
             R_SUCCEED();
         }
     }
 
     void KThread::Exit(KernelCore& kernel) {
-        ASSERT(this == GetCurrentThreadPointer(kernel));
+        DEBUG_ASSERT(this == GetCurrentThreadPointer(kernel));
 
         // Release the thread resource hint, running thread count from parent.
         if (m_parent != nullptr) {
@@ -1225,7 +1390,7 @@ namespace Kernel {
     }
 
     Result KThread::Terminate(KernelCore& kernel) {
-        ASSERT(this != GetCurrentThreadPointer(kernel));
+        DEBUG_ASSERT(this != GetCurrentThreadPointer(kernel));
 
         // Request the thread terminate if it hasn't already.
         if (const auto new_state = this->RequestTerminate(kernel); new_state != ThreadState::Terminated) {
@@ -1240,7 +1405,7 @@ namespace Kernel {
     }
 
     ThreadState KThread::RequestTerminate(KernelCore& kernel) {
-        ASSERT(this != GetCurrentThreadPointer(kernel));
+        DEBUG_ASSERT(this != GetCurrentThreadPointer(kernel));
 
         KScopedSchedulerLock sl{kernel};
 
@@ -1295,14 +1460,14 @@ namespace Kernel {
     }
 
     void KThread::RecordStartupThread(KernelCore& kernel, KThread* thread) {
-        ASSERT(this == GetCurrentThreadPointer(kernel));
-        ASSERT(KScheduler::IsSchedulerLockedByCurrentThread(kernel));
+        DEBUG_ASSERT(this == GetCurrentThreadPointer(kernel));
+        DEBUG_ASSERT(KScheduler::IsSchedulerLockedByCurrentThread(kernel));
         thread->Open(kernel);
         m_pending_started_threads.push_back(thread);
     }
 
     void KThread::WaitForStartupThreads(KernelCore& kernel) {
-        ASSERT(this == GetCurrentThreadPointer(kernel));
+        DEBUG_ASSERT(this == GetCurrentThreadPointer(kernel));
         if (m_pending_started_threads.empty()) {
             return;
         }
@@ -1344,8 +1509,8 @@ namespace Kernel {
     }
 
     Result KThread::Sleep(KernelCore& kernel, s64 timeout) {
-        ASSERT(!KScheduler::IsSchedulerLockedByCurrentThread(kernel));
-        ASSERT(this == GetCurrentThreadPointer(kernel));
+        DEBUG_ASSERT(!KScheduler::IsSchedulerLockedByCurrentThread(kernel));
+        DEBUG_ASSERT(this == GetCurrentThreadPointer(kernel));
         ASSERT(timeout > 0);
 
         ThreadQueueImplForKThreadSleep wait_queue(kernel);
@@ -1370,12 +1535,11 @@ namespace Kernel {
     }
 
     void KThread::RequestDummyThreadWait(KernelCore& kernel) {
-        ASSERT(KScheduler::IsSchedulerLockedByCurrentThread(kernel));
-        ASSERT(this->IsDummyThread());
+        DEBUG_ASSERT(KScheduler::IsSchedulerLockedByCurrentThread(kernel));
+        DEBUG_ASSERT(this->IsDummyThread());
 
         // We will block when the scheduler lock is released.
-        std::scoped_lock lock{m_dummy_thread_mutex};
-        m_dummy_thread_runnable = false;
+        m_dummy_thread_state.store(DummyWaiting, std::memory_order_release);
     }
 
     void KThread::DummyThreadBeginWait(KernelCore& kernel) {
@@ -1384,46 +1548,88 @@ namespace Kernel {
             return;
         }
 
-        // Block until runnable is no longer false.
-        std::unique_lock lock{m_dummy_thread_mutex};
-        m_dummy_thread_cv.wait(lock, [this] { return m_dummy_thread_runnable; });
+        // Fast path: already runnable (no mutex, no syscall).
+        if (m_dummy_thread_state.load(std::memory_order_acquire) == DummyRunnable) [[likely]] {
+            return;
+        }
+
+        // Block on WaitOnAddress / futex until runnable.
+        while (true) {
+            u32 expected = DummyWaiting;
+            if (m_dummy_thread_state.compare_exchange_strong(expected, DummySleeping,
+                                                             std::memory_order_seq_cst,
+                                                             std::memory_order_acquire)) {
+                while (m_dummy_thread_state.load(std::memory_order_acquire) == DummySleeping) {
+                    m_dummy_thread_state.wait(DummySleeping, std::memory_order_relaxed);
+                }
+                return;
+            }
+            if (expected == DummyRunnable) {
+                return;
+            }
+            // expected == DummySleeping (only possible on spurious loop): wait until cleared.
+            m_dummy_thread_state.wait(DummySleeping, std::memory_order_relaxed);
+        }
+    }
+
+    bool KThread::DummyThreadMarkRunnableLocked(KernelCore& kernel) noexcept {
+        DEBUG_ASSERT(KScheduler::IsSchedulerLockedByCurrentThread(kernel));
+        DEBUG_ASSERT(this->IsDummyThread());
+
+        // If the dummy thread has not entered DummySleeping yet, transition 0 -> 1 with zero wake.
+        u32 expected = DummyWaiting;
+        if (m_dummy_thread_state.compare_exchange_strong(expected, DummyRunnable,
+                                                         std::memory_order_seq_cst,
+                                                         std::memory_order_acquire)) {
+            return false;
+        }
+        if (expected == DummySleeping) {
+            // Pin lifetime across KSpinLock unlock until DummyThreadNotifyWake completes.
+            m_dummy_thread_wakers.fetch_add(1, std::memory_order_relaxed);
+            m_dummy_thread_state.store(DummyRunnable, std::memory_order_seq_cst);
+            return true;
+        }
+        return false;
+    }
+
+    void KThread::DummyThreadNotifyWake() noexcept {
+        m_dummy_thread_state.notify_one();
+        m_dummy_thread_wakers.fetch_sub(1, std::memory_order_release);
     }
 
     void KThread::DummyThreadEndWait(KernelCore& kernel) {
-        ASSERT(KScheduler::IsSchedulerLockedByCurrentThread(kernel));
-        ASSERT(this->IsDummyThread());
-
-        // Wake up the waiting thread.
-        {
-            std::scoped_lock lock{m_dummy_thread_mutex};
-            m_dummy_thread_runnable = true;
+        if (DummyThreadMarkRunnableLocked(kernel)) {
+            DummyThreadNotifyWake();
         }
-        m_dummy_thread_cv.notify_one();
     }
 
     void KThread::BeginWait(KernelCore& kernel, KThreadQueue* queue) {
-        // Set our state as waiting.
-        this->SetState(kernel, ThreadState::Waiting);
+        // Set our state as waiting (caller holds scheduler lock).
+        this->SetStateLocked(kernel, ThreadState::Waiting);
 
         // Set our wait queue.
         m_wait_queue = queue;
     }
 
-    void KThread::NotifyAvailable(KernelCore& kernel, KSynchronizationObject* signaled_object, Result wait_result) {
-        // Lock the scheduler.
-        KScopedSchedulerLock sl(kernel);
+    void KThread::NotifyAvailableLocked(KernelCore& kernel, KSynchronizationObject* signaled_object, Result wait_result) {
+        DEBUG_ASSERT(KScheduler::IsSchedulerLockedByCurrentThread(kernel));
         // If we're waiting, notify our queue that we're available.
         if (this->GetState() == ThreadState::Waiting) {
             m_wait_queue->NotifyAvailable(kernel, this, signaled_object, wait_result);
         }
     }
 
-    void KThread::EndWait(KernelCore& kernel, Result wait_result) {
+    void KThread::NotifyAvailable(KernelCore& kernel, KSynchronizationObject* signaled_object, Result wait_result) {
         // Lock the scheduler.
         KScopedSchedulerLock sl(kernel);
+        this->NotifyAvailableLocked(kernel, signaled_object, wait_result);
+    }
+
+    void KThread::EndWaitLocked(KernelCore& kernel, Result wait_result) {
+        DEBUG_ASSERT(KScheduler::IsSchedulerLockedByCurrentThread(kernel));
         // If we're waiting, notify our queue that we're available.
         if (this->GetState() == ThreadState::Waiting) {
-            if (m_wait_queue == nullptr) {
+            if (m_wait_queue == nullptr) [[unlikely]] {
                 // This should never happen, but avoid a hard crash below to get this logged.
                 ASSERT_MSG(false, "wait_queue is nullptr!");
                 return;
@@ -1431,6 +1637,12 @@ namespace Kernel {
 
             m_wait_queue->EndWait(kernel, this, wait_result);
         }
+    }
+
+    void KThread::EndWait(KernelCore& kernel, Result wait_result) {
+        // Lock the scheduler.
+        KScopedSchedulerLock sl(kernel);
+        this->EndWaitLocked(kernel, wait_result);
     }
 
     void KThread::CancelWait(KernelCore& kernel, Result wait_result, bool cancel_timer_task) {
@@ -1442,49 +1654,26 @@ namespace Kernel {
         }
     }
 
-    void KThread::SetState(KernelCore& kernel, ThreadState state) {
-        KScopedSchedulerLock sl{kernel};
+    void KThread::SetStateLocked(KernelCore& kernel, ThreadState state) {
+        DEBUG_ASSERT(KScheduler::IsSchedulerLockedByCurrentThread(kernel));
         // Clear debugging state
         this->SetWaitReasonForDebugging({});
         const ThreadState old_state = m_thread_state.load(std::memory_order_relaxed);
-        m_thread_state.store(
-            static_cast<ThreadState>((old_state & ~ThreadState::Mask) | (state & ThreadState::Mask)),
-            std::memory_order_relaxed);
-        if (m_thread_state.load(std::memory_order_relaxed) != old_state) {
+        const ThreadState new_state =
+            static_cast<ThreadState>((old_state & ~ThreadState::Mask) | (state & ThreadState::Mask));
+        m_thread_state.store(new_state, std::memory_order_relaxed);
+        if (new_state != old_state) {
             KScheduler::OnThreadStateChanged(kernel, this, old_state);
         }
     }
 
+    void KThread::SetState(KernelCore& kernel, ThreadState state) {
+        KScopedSchedulerLock sl{kernel};
+        this->SetStateLocked(kernel, state);
+    }
+
     std::shared_ptr<Common::Fiber>& KThread::GetHostContext() {
         return m_host_context;
-    }
-
-    void SetCurrentThread(KernelCore& kernel, KThread* thread) {
-        kernel.SetCurrentEmuThread(thread);
-    }
-
-    KThread* GetCurrentThreadPointer(KernelCore& kernel) {
-        return kernel.GetCurrentEmuThread();
-    }
-
-    KThread& GetCurrentThread(KernelCore& kernel) {
-        return *GetCurrentThreadPointer(kernel);
-    }
-
-    KProcess* GetCurrentProcessPointer(KernelCore& kernel) {
-        return GetCurrentThread(kernel).GetOwnerProcess();
-    }
-
-    KProcess& GetCurrentProcess(KernelCore& kernel) {
-        return *GetCurrentProcessPointer(kernel);
-    }
-
-    s32 GetCurrentCoreId(KernelCore& kernel) {
-        return GetCurrentThread(kernel).GetCurrentCore();
-    }
-
-    Core::Memory::Memory& GetCurrentMemory(KernelCore& kernel) {
-        return GetCurrentProcess(kernel).GetMemory();
     }
 
     KScopedDisableDispatch::~KScopedDisableDispatch() {
@@ -1493,16 +1682,17 @@ namespace Kernel {
             return;
         }
 
-        if (GetCurrentThread(m_kernel).GetDisableDispatchCount() <= 1) {
+        KThread* const cur_thread = GetCurrentThreadPointer(m_kernel);
+        if (cur_thread->GetDisableDispatchCount() <= 1) {
             auto* scheduler = m_kernel.CurrentScheduler();
 
             if (scheduler && !m_kernel.IsPhantomModeForSingleCore()) {
-                scheduler->RescheduleCurrentCore(m_kernel);
+                scheduler->RescheduleCurrentCore(m_kernel, cur_thread);
             } else {
-                KScheduler::RescheduleCurrentHLEThread(m_kernel);
+                KScheduler::RescheduleCurrentHLEThread(m_kernel, cur_thread);
             }
         } else {
-            GetCurrentThread(m_kernel).EnableDispatch(m_kernel);
+            cur_thread->EnableDispatch(m_kernel);
         }
     }
 }

@@ -7,14 +7,39 @@
 #include "core/hle/kernel/k_process.h"
 #include "core/hle/kernel/kernel.h"
 
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
+
 namespace Kernel {
+
+void KHandleTable::WriterMemoryBarrier() noexcept {
+#ifdef _WIN32
+    ::FlushProcessWriteBuffers();
+#endif
+}
 
 void KHandleTable::Finalize(KernelCore& kernel) {
     // Get the table and clear our record of it.
     u16 saved_table_size = 0;
     {
         KScopedDisableDispatch dd{kernel};
-        KScopedSpinLock lk(m_lock);
+        ScopedWriteLock lk{*this};
+
+        for (size_t i = 0; i < m_table_size; i++) {
+            if (KAutoObject* obj = m_objects[i]; obj != nullptr) {
+                if (auto* const thread = obj->DynamicCast<KThread*>(); thread != nullptr)
+                    [[unlikely]] {
+                    thread->ClearCachedSelfHandle();
+                }
+            }
+        }
 
         std::swap(m_table_size, saved_table_size);
     }
@@ -41,12 +66,19 @@ bool KHandleTable::Remove(KernelCore& kernel, Handle handle) {
     KAutoObject* obj = nullptr;
     {
         KScopedDisableDispatch dd{kernel};
-        KScopedSpinLock lk(m_lock);
+        ScopedWriteLock lk{*this};
 
         if (this->IsValidHandle(handle)) [[likely]] {
             const auto index = handle_pack.index;
 
             obj = m_objects[index];
+
+            // Strictly invalidate cached self-handle under ScopedWriteLock before slot reuse or
+            // return to userspace so stale handles can never alias in SignalImpl.
+            if (auto* const thread = obj->DynamicCast<KThread*>(); thread != nullptr) [[unlikely]] {
+                thread->ClearCachedSelfHandleIf(handle);
+            }
+
             this->FreeEntry(index);
         } else {
             return false;
@@ -61,7 +93,7 @@ bool KHandleTable::Remove(KernelCore& kernel, Handle handle) {
 
 Result KHandleTable::Add(KernelCore& kernel, Handle* out_handle, KAutoObject* obj) {
     KScopedDisableDispatch dd{kernel};
-    KScopedSpinLock lk(m_lock);
+    ScopedWriteLock lk{*this};
 
     // Never exceed our capacity.
     R_UNLESS(m_count < m_table_size, ResultOutOfHandles);
@@ -77,6 +109,14 @@ Result KHandleTable::Add(KernelCore& kernel, Handle* out_handle, KAutoObject* ob
         obj->Open(kernel);
 
         *out_handle = EncodeHandle(static_cast<u16>(index), linear_id);
+
+        if (auto* const thread = obj->DynamicCast<KThread*>(); thread != nullptr) [[unlikely]] {
+            if (KProcess* const owner = thread->GetOwnerProcess();
+                owner != nullptr && std::addressof(owner->GetHandleTable()) == this &&
+                thread->GetCachedSelfHandle() == Svc::InvalidHandle) {
+                thread->SetCachedSelfHandle(*out_handle);
+            }
+        }
     }
 
     R_SUCCEED();
@@ -98,7 +138,7 @@ KScopedAutoObject<KAutoObject> KHandleTable::GetObjectForIpc(KernelCore& kernel,
 
 Result KHandleTable::Reserve(KernelCore& kernel, Handle* out_handle) {
     KScopedDisableDispatch dd{kernel};
-    KScopedSpinLock lk(m_lock);
+    ScopedWriteLock lk{*this};
 
     // Never exceed our capacity.
     R_UNLESS(m_count < m_table_size, ResultOutOfHandles);
@@ -109,7 +149,7 @@ Result KHandleTable::Reserve(KernelCore& kernel, Handle* out_handle) {
 
 void KHandleTable::Unreserve(KernelCore& kernel, Handle handle) {
     KScopedDisableDispatch dd{kernel};
-    KScopedSpinLock lk(m_lock);
+    ScopedWriteLock lk{*this};
 
     // Unpack the handle.
     const auto handle_pack = HandlePack(handle);
@@ -128,7 +168,7 @@ void KHandleTable::Unreserve(KernelCore& kernel, Handle handle) {
 
 void KHandleTable::Register(KernelCore& kernel, Handle handle, KAutoObject* obj) {
     KScopedDisableDispatch dd{kernel};
-    KScopedSpinLock lk(m_lock);
+    ScopedWriteLock lk{*this};
 
     // Unpack the handle.
     const auto handle_pack = HandlePack(handle);

@@ -27,7 +27,9 @@ class Session;
 
 namespace Kernel {
 enum class DebugWatchpointType : u8;
-class KPRocess;
+class KProcess;
+class KScheduler;
+class KThread;
 }
 
 namespace Core {
@@ -43,10 +45,15 @@ public:
     u64 MemoryRead(u64 vaddr, size_t size) override;
     Dynarmic::A64::Vector MemoryRead128(u64 vaddr) override;
     std::optional<u32> MemoryReadCode(u64 vaddr) override;
+    bool IsReadOnlyMemory(Dynarmic::A64::VAddr vaddr) override;
     void InstructionSynchronizationBarrierRaised() override {
         last_code_addr = u64(-1); //reset back, force refetch
     }
     void MemoryWrite(Dynarmic::A64::VAddr vaddr, u64 value, std::size_t size) override;
+    void MemoryWrite8(Dynarmic::A64::VAddr vaddr, u8 value) override;
+    void MemoryWrite16(Dynarmic::A64::VAddr vaddr, u16 value) override;
+    void MemoryWrite32(Dynarmic::A64::VAddr vaddr, u32 value) override;
+    void MemoryWrite64(Dynarmic::A64::VAddr vaddr, u64 value) override;
     void MemoryWrite128(u64 vaddr, Dynarmic::A64::Vector value) override;
     bool MemoryWriteExclusive8(u64 vaddr, std::uint8_t value, std::uint8_t expected) override;
     bool MemoryWriteExclusive16(u64 vaddr, std::uint16_t value, std::uint16_t expected) override;
@@ -56,10 +63,20 @@ public:
     void InstructionCacheOperationRaised(Dynarmic::A64::InstructionCacheOperation op, u64 value) override;
     void ExceptionRaised(u64 pc, Dynarmic::A64::Exception exception) override;
     void CallSVC(u32 svc) override;
+    static void FastSvc0B(void* cb);
+    static void FastSvc1A(void* cb);
+    static void FastSvc1B(void* cb);
+    static void FastSvc1D(void* cb);
     void AddTicks(u64 ticks) override;
     u64 GetTicksRemaining() override;
     u64 GetCNTPCT() override;
-    bool CheckMemoryAccess(u64 addr, u64 size, Kernel::DebugWatchpointType type);
+    bool CheckMemoryAccess(u64 addr, u64 size, Kernel::DebugWatchpointType type) {
+        if (!m_check_memory_access) [[likely]] {
+            return true;
+        }
+        return CheckMemoryAccessSlow(addr, size, type);
+    }
+    bool CheckMemoryAccessSlow(u64 addr, u64 size, Kernel::DebugWatchpointType type);
     void ReturnException(u64 pc, Dynarmic::HaltReason hr);
 
     Dynarmic::CodePage cached_code_page;
@@ -73,9 +90,12 @@ public:
     u64 m_last_cntpct{}; ///< The previous counter read (GetCNTPCT spin detection)
     u64 m_spin_ticks{32}; ///< Reads closer than this (~1.7 us) count as a polling loop
     Kernel::KProcess* m_process{};
+    Kernel::KThread* m_current_thread{};
+    Kernel::KScheduler* m_current_scheduler{};
     std::shared_ptr<WindowTrace::Session> m_window_trace;
     const bool m_debugger_enabled{};
     const bool m_check_memory_access{};
+    const bool m_allow_ro_const_fold{};
     static constexpr u64 MinimumRunCycles = 10000U;
 };
 

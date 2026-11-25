@@ -29,7 +29,6 @@ void KHardwareTimer::DoTask() {
     // Handle the interrupt.
     {
         KScopedSchedulerLock slk{m_kernel};
-        KScopedSpinLock lk(this->GetLock());
 
         //! Ignore this event if needed.
         if (!this->GetInterruptEnabled()) {
@@ -55,11 +54,9 @@ void KHardwareTimer::DoTask() {
 }
 
 void KHardwareTimer::EnableInterrupt(s64 wakeup_time) {
-    this->DisableInterrupt();
-
     m_wakeup_time = wakeup_time;
-    m_kernel.System().CoreTiming().ScheduleEvent(std::chrono::nanoseconds{m_wakeup_time},
-                                                 m_event_type, true);
+    m_kernel.System().CoreTiming().RescheduleEvent(std::chrono::nanoseconds{m_wakeup_time},
+                                                   m_event_type, true);
 }
 
 void KHardwareTimer::DisableInterrupt() {

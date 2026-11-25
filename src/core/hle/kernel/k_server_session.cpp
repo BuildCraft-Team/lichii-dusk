@@ -29,6 +29,7 @@
 #include "core/hle/kernel/kernel.h"
 #include "core/hle/kernel/message_buffer.h"
 #include "core/hle/kernel/nx2_thread_stats.h"
+#include "core/hle/kernel/thread_startup_policy.h"
 #include "core/hle/service/hle_ipc.h"
 #include "core/hle/service/ipc_helpers.h"
 #include "core/memory.h"
@@ -1164,8 +1165,12 @@ Result KServerSession::ReceiveRequest(KernelCore& kernel, uintptr_t server_messa
         }
         Core::Memory::Memory& memory{client_thread->GetOwnerProcess()->GetMemory()};
         u32* cmd_buf{reinterpret_cast<u32*>(memory.GetPointer(client_message))};
-        *out_context =
-            std::make_shared<Service::HLERequestContext>(kernel, memory, this, client_thread);
+        if (*out_context && out_context->use_count() == 1) {
+            (*out_context)->ResetForRequest(memory, this, client_thread);
+        } else {
+            *out_context =
+                std::make_shared<Service::HLERequestContext>(kernel, memory, this, client_thread);
+        }
         (*out_context)->SetSessionRequestManager(manager);
         (*out_context)->PopulateFromIncomingCommandBuffer(cmd_buf);
         // We succeeded.
@@ -1245,14 +1250,28 @@ namespace {
 // main thread's next IPC waits, before that frame is reused (otherwise it reads zeros and crashes).
 // When another guest thread got the client's core, give it up to this long before the reply
 // wakes the client. EDEN_NX2_IPC_MIN_US=<n> changes it; 0 turns it off.
-void HoldHleReply(KernelCore& kernel, KThread* client_thread) {
-    static const auto hold = std::chrono::microseconds{[] {
+s64 GetHleReplyHoldUs(const KThread* client_thread) noexcept {
+    static const s64 env_hold = []() -> s64 {
         const char* text = std::getenv("EDEN_NX2_IPC_MIN_US");
-        return text ? std::strtoll(text, nullptr, 10) : 50LL;
-    }()};
-    if (hold.count() <= 0) {
+        return text ? std::strtoll(text, nullptr, 10) : -1LL;
+    }();
+    if (env_hold >= 0) {
+        return env_hold;
+    }
+    const auto* owner = client_thread->GetOwnerProcess();
+    return (owner != nullptr && owner->GetProgramId() == MarioTennisFeverProgramId) ? 50LL : 0LL;
+}
+
+bool ShouldHoldHleReply(const KThread* client_thread) noexcept {
+    return GetHleReplyHoldUs(client_thread) > 0;
+}
+
+void HoldHleReply(KernelCore& kernel, KThread* client_thread) {
+    const s64 hold_us = GetHleReplyHoldUs(client_thread);
+    if (hold_us <= 0) {
         return;
     }
+    const auto hold = std::chrono::microseconds{hold_us};
     const s32 core = client_thread->GetActiveCore();
     if (core < 0 || core >= static_cast<s32>(Core::Hardware::NUM_CPU_CORES)) {
         return;
@@ -1283,6 +1302,77 @@ Result KServerSession::SendReply(KernelCore& kernel, uintptr_t server_message, u
                                  KPhysicalAddress server_message_paddr, bool is_hle, bool session_closed) {
     // Lock the session.
     KScopedLightLock lk{m_lock};
+
+    // Fast path for HLE replies: combine popping m_current_request, notifying any queued request,
+    // and waking the waiting client thread under a single KScopedSchedulerLock.
+    if (is_hle) [[likely]] {
+        KSessionRequest* request = nullptr;
+        KThread* held_client_thread = nullptr;
+        KEvent* async_event = nullptr;
+        KThread* async_client_thread = nullptr;
+        uint64_t client_message = 0;
+        size_t client_buffer_size = 0;
+        Result result = ResultSuccess;
+        Result client_result = ResultSuccess;
+
+        {
+            KScopedSchedulerLock sl{kernel};
+
+            request = m_current_request;
+            R_UNLESS(request != nullptr, ResultInvalidState);
+
+            m_current_request = nullptr;
+            if (!m_request_list.empty()) {
+                this->NotifyAvailable(kernel);
+            }
+
+            KThread* const client_thread = request->GetThread();
+            KEvent* const event = request->GetEvent();
+            const bool closed =
+                (client_thread == nullptr || m_parent->IsClientClosed() || session_closed);
+
+            if (closed) {
+                result = ResultSessionClosed;
+                client_result = ResultSessionClosed;
+            }
+
+            if (client_thread != nullptr) {
+                if (event != nullptr) [[unlikely]] {
+                    async_event = event;
+                    async_client_thread = client_thread;
+                    client_message = request->GetAddress();
+                    client_buffer_size = request->GetSize();
+                } else if (ShouldHoldHleReply(client_thread)) [[unlikely]] {
+                    held_client_thread = client_thread;
+                } else if (!client_thread->IsTerminationRequested()) [[likely]] {
+                    client_thread->EndWaitLocked(kernel, client_result);
+                }
+            }
+        }
+
+        // Close reference to the request once we're done processing it.
+        SCOPE_EXIT {
+            request->Close(kernel);
+        };
+
+        if (async_event != nullptr) [[unlikely]] {
+            KProcess* client_process = async_client_thread->GetOwnerProcess();
+            KProcessPageTable* client_page_table = std::addressof(client_process->GetPageTable());
+            if (R_FAILED(client_result)) {
+                ReplyAsyncError(client_process, client_message, client_buffer_size, client_result);
+            }
+            client_page_table->UnlockForIpcUserBuffer(client_message, client_buffer_size);
+            async_event->Signal(kernel);
+        } else if (held_client_thread != nullptr) [[unlikely]] {
+            HoldHleReply(kernel, held_client_thread);
+            KScopedSchedulerLock sl{kernel};
+            if (!held_client_thread->IsTerminationRequested()) {
+                held_client_thread->EndWaitLocked(kernel, client_result);
+            }
+        }
+
+        R_RETURN(result);
+    }
 
     // Get the request.
     KSessionRequest* request;
@@ -1427,7 +1517,7 @@ Result KServerSession::OnRequest(KernelCore& kernel, KSessionRequest* request) {
 }
 
 bool KServerSession::IsSignaled(KernelCore& kernel) const {
-    ASSERT(KScheduler::IsSchedulerLockedByCurrentThread(kernel));
+    DEBUG_ASSERT(KScheduler::IsSchedulerLockedByCurrentThread(kernel));
 
     // If the client is closed, we're always signaled.
     if (m_parent->IsClientClosed()) {

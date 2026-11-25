@@ -131,7 +131,7 @@ HLERequestContext::HLERequestContext(Kernel::KernelCore& kernel_, Core::Memory::
     : server_session(server_session_)
     , thread(thread_)
     , kernel{kernel_}
-    , memory{memory_}
+    , memory{&memory_}
 {
     cmd_buf[0] = 0;
     if (thread != nullptr) {
@@ -142,6 +142,50 @@ HLERequestContext::HLERequestContext(Kernel::KernelCore& kernel_, Core::Memory::
 HLERequestContext::~HLERequestContext() {
     if (thread != nullptr) {
         thread->Close(kernel);
+    }
+}
+
+void HLERequestContext::ReleaseRequest() {
+    if (thread != nullptr) {
+        thread->Close(kernel);
+        thread = nullptr;
+    }
+    server_session = nullptr;
+    client_handle_table = nullptr;
+    buffer_x_descriptors.clear();
+    buffer_a_descriptors.clear();
+    buffer_b_descriptors.clear();
+    buffer_w_descriptors.clear();
+    buffer_c_descriptors.clear();
+    incoming_move_handles.clear();
+    incoming_copy_handles.clear();
+    outgoing_move_objects.clear();
+    outgoing_copy_objects.clear();
+    outgoing_domain_objects.clear();
+    command_header.reset();
+    handle_descriptor_header.reset();
+    data_payload_header.reset();
+    domain_message_header.reset();
+    manager.reset();
+    pid = 0;
+    command = 0;
+    write_size = 0;
+    data_payload_offset = 0;
+    handles_offset = 0;
+    domain_offset = 0;
+    is_deferred = false;
+}
+
+void HLERequestContext::ResetForRequest(Core::Memory::Memory& memory_,
+                                        Kernel::KServerSession* server_session_,
+                                        Kernel::KThread* thread_) {
+    ReleaseRequest();
+    memory = &memory_;
+    server_session = server_session_;
+    thread = thread_;
+    cmd_buf[0] = 0;
+    if (thread != nullptr) {
+        thread->Open(kernel);
     }
 }
 
@@ -312,7 +356,7 @@ Result HLERequestContext::WriteToOutgoingCommandBuffer() {
     }
 
     // Copy the translated command buffer back into the thread's command buffer area.
-    memory.WriteBlock(thread->GetTlsAddress(), cmd_buf.data(), write_size * sizeof(u32));
+    memory->WriteBlock(thread->GetTlsAddress(), cmd_buf.data(), write_size * sizeof(u32));
 
     return ResultSuccess;
 }
@@ -325,20 +369,20 @@ std::vector<u8> HLERequestContext::ReadBufferCopy(std::size_t buffer_index) cons
             BufferDescriptorA().size() > buffer_index, { return {}; },
             "BufferDescriptorA invalid buffer_index {}", buffer_index);
         std::vector<u8> buffer(BufferDescriptorA()[buffer_index].Size());
-        memory.ReadBlock(BufferDescriptorA()[buffer_index].Address(), buffer.data(), buffer.size());
+        memory->ReadBlock(BufferDescriptorA()[buffer_index].Address(), buffer.data(), buffer.size());
         return buffer;
     } else {
         ASSERT_OR_EXECUTE_MSG(
             BufferDescriptorX().size() > buffer_index, { return {}; },
             "BufferDescriptorX invalid buffer_index {}", buffer_index);
         std::vector<u8> buffer(BufferDescriptorX()[buffer_index].Size());
-        memory.ReadBlock(BufferDescriptorX()[buffer_index].Address(), buffer.data(), buffer.size());
+        memory->ReadBlock(BufferDescriptorX()[buffer_index].Address(), buffer.data(), buffer.size());
         return buffer;
     }
 }
 
 std::span<const u8> HLERequestContext::ReadBufferA(std::size_t buffer_index) const {
-    Core::Memory::CpuGuestMemory<u8, Core::Memory::GuestMemoryFlags::UnsafeRead> gm(memory, 0, 0);
+    Core::Memory::CpuGuestMemory<u8, Core::Memory::GuestMemoryFlags::UnsafeRead> gm(*memory, 0, 0);
 
     ASSERT_OR_EXECUTE_MSG(
         BufferDescriptorA().size() > buffer_index, { return {}; },
@@ -348,7 +392,7 @@ std::span<const u8> HLERequestContext::ReadBufferA(std::size_t buffer_index) con
 }
 
 std::span<const u8> HLERequestContext::ReadBufferX(std::size_t buffer_index) const {
-    Core::Memory::CpuGuestMemory<u8, Core::Memory::GuestMemoryFlags::UnsafeRead> gm(memory, 0, 0);
+    Core::Memory::CpuGuestMemory<u8, Core::Memory::GuestMemoryFlags::UnsafeRead> gm(*memory, 0, 0);
 
     ASSERT_OR_EXECUTE_MSG(
         BufferDescriptorX().size() > buffer_index, { return {}; },
@@ -358,7 +402,7 @@ std::span<const u8> HLERequestContext::ReadBufferX(std::size_t buffer_index) con
 }
 
 std::span<const u8> HLERequestContext::ReadBuffer(std::size_t buffer_index) const {
-    Core::Memory::CpuGuestMemory<u8, Core::Memory::GuestMemoryFlags::UnsafeRead> gm(memory, 0, 0);
+    Core::Memory::CpuGuestMemory<u8, Core::Memory::GuestMemoryFlags::UnsafeRead> gm(*memory, 0, 0);
 
     const bool is_buffer_a{BufferDescriptorA().size() > buffer_index &&
                            BufferDescriptorA()[buffer_index].Size()};
@@ -432,7 +476,7 @@ std::size_t HLERequestContext::WriteBufferB(const void* buffer, std::size_t size
         size = buffer_size; // TODO(bunnei): This needs to be HW tested
     }
 
-    memory.WriteBlock(BufferDescriptorB()[buffer_index].Address(), buffer, size);
+    memory->WriteBlock(BufferDescriptorB()[buffer_index].Address(), buffer, size);
     return size;
 }
 
@@ -449,7 +493,7 @@ std::size_t HLERequestContext::WriteBufferC(const void* buffer, std::size_t size
         size = buffer_size; // TODO(bunnei): This needs to be HW tested
     }
 
-    memory.WriteBlock(BufferDescriptorC()[buffer_index].Address(), buffer, size);
+    memory->WriteBlock(BufferDescriptorC()[buffer_index].Address(), buffer, size);
     return size;
 }
 
@@ -458,15 +502,15 @@ void HLERequestContext::ReadWriteBufferContents(std::span<u8> out, bool buffer_b
     if (buffer_b) {
         if (buffer_index < BufferDescriptorB().size()) {
             const auto& descriptor = BufferDescriptorB()[buffer_index];
-            memory.ReadBlock(descriptor.Address(), out.data(),
-                             (std::min)(out.size(), static_cast<std::size_t>(descriptor.Size())));
+            memory->ReadBlock(descriptor.Address(), out.data(),
+                              (std::min)(out.size(), static_cast<std::size_t>(descriptor.Size())));
         }
         return;
     }
     if (buffer_index < BufferDescriptorC().size()) {
         const auto& descriptor = BufferDescriptorC()[buffer_index];
-        memory.ReadBlock(descriptor.Address(), out.data(),
-                         (std::min)(out.size(), static_cast<std::size_t>(descriptor.Size())));
+        memory->ReadBlock(descriptor.Address(), out.data(),
+                          (std::min)(out.size(), static_cast<std::size_t>(descriptor.Size())));
     }
 }
 

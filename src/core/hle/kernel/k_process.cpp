@@ -129,6 +129,9 @@ void GenerateRandom(std::span<u64> out_random) {
 } // namespace
 
 void KProcess::Finalize(KernelCore& kernel) {
+    // Clear immutable RO code/rodata ranges before tearing down the page table.
+    this->ClearReadOnlyCodeRanges();
+
     // Delete the process local region.
     this->DeleteThreadLocalRegion(kernel, m_plr_address);
 
@@ -204,6 +207,7 @@ Result KProcess::Initialize(KernelCore& kernel, const Svc::CreateProcessParamete
     m_name[sizeof(params.name)] = 0;
 
     // Set misc fields.
+    this->ClearReadOnlyCodeRanges();
     m_state = State::Created;
     m_main_thread_stack_size = 0;
     m_used_kernel_memory_size = 0;
@@ -224,6 +228,7 @@ Result KProcess::Initialize(KernelCore& kernel, const Svc::CreateProcessParamete
         m_pinned_threads[i] = nullptr;
         m_running_thread_idle_counts[i] = 0;
         m_running_thread_switch_counts[i] = 0;
+        m_cpu_time[i].value.store(0, std::memory_order_relaxed);
     }
 
     // Set max memory based on address space type.
@@ -1117,6 +1122,7 @@ void KProcess::PinCurrentThread(KernelCore& kernel) {
     if (!cur_thread->IsTerminationRequested()) {
         // Pin it.
         this->PinThread(core_id, cur_thread);
+        kernel.GlobalSchedulerContext().IncrementPinnedThreadCount();
         cur_thread->Pin(kernel, core_id);
 
         // An update is needed.
@@ -1134,6 +1140,7 @@ void KProcess::UnpinCurrentThread(KernelCore& kernel) {
     // Unpin it.
     cur_thread->Unpin(kernel);
     this->UnpinThread(core_id, cur_thread);
+    kernel.GlobalSchedulerContext().DecrementPinnedThreadCount();
 
     // An update is needed.
     KScheduler::SetSchedulerUpdateNeeded(kernel);
@@ -1147,6 +1154,7 @@ void KProcess::UnpinThread(KernelCore& kernel, KThread* thread) {
 
     // Unpin it.
     this->UnpinThread(core_id, thread);
+    kernel.GlobalSchedulerContext().DecrementPinnedThreadCount();
     thread->Unpin(kernel);
 
     // An update is needed.
@@ -1190,7 +1198,7 @@ KProcess::KProcess(KernelCore& kernel)
     , m_exclusive_monitor{}
     , m_memory{kernel.System()}
     , m_handle_table{kernel}
-    , m_page_table{kernel}
+    , m_page_table{kernel, this}
     , m_state_lock{kernel}
     , m_list_lock{kernel}
     , m_cond_var{kernel.System()}
@@ -1198,6 +1206,153 @@ KProcess::KProcess(KernelCore& kernel)
 {}
 
 KProcess::~KProcess() = default;
+
+void KProcess::RegisterReadOnlyCodeRange(u64 addr, u64 size) noexcept {
+    if (size == 0 || addr > (std::numeric_limits<u64>::max)() - size) {
+        return;
+    }
+    const u64 new_begin = addr;
+    const u64 new_end = addr + size;
+
+    KScopedSpinLock lk{m_ro_ranges_write_lock};
+
+    struct RoRange {
+        u64 begin;
+        u64 end;
+    };
+    std::array<RoRange, MaxRoRanges + 1> tmp{};
+    const u32 old_count = m_ro_ranges_count.load(std::memory_order_relaxed);
+    u32 tmp_count = 0;
+    bool inserted = false;
+
+    const auto AppendMerged = [&](u64 begin, u64 end) {
+        if (tmp_count > 0 && begin <= tmp[tmp_count - 1].end) {
+            if (end > tmp[tmp_count - 1].end) {
+                tmp[tmp_count - 1].end = end;
+            }
+        } else if (tmp_count < tmp.size()) {
+            tmp[tmp_count++] = {begin, end};
+        }
+    };
+
+    for (u32 i = 0; i < old_count; ++i) {
+        const u64 cur_begin = m_ro_ranges[i].begin.load(std::memory_order_relaxed);
+        const u64 cur_end = m_ro_ranges[i].end.load(std::memory_order_relaxed);
+        if (!inserted && new_begin <= cur_begin) {
+            AppendMerged(new_begin, new_end);
+            inserted = true;
+        }
+        AppendMerged(cur_begin, cur_end);
+    }
+    if (!inserted) {
+        AppendMerged(new_begin, new_end);
+    }
+
+    // If > MaxRoRanges disjoint ranges exist, drop the overflow tail conservatively
+    // (returning false from IsReadOnlyCodeAddress is always safe).
+    const u32 final_count = tmp_count <= MaxRoRanges ? tmp_count : static_cast<u32>(MaxRoRanges);
+
+    const u32 seq = m_ro_ranges_seq.load(std::memory_order_relaxed);
+    m_ro_ranges_seq.store(seq + 1, std::memory_order_release);
+    std::atomic_thread_fence(std::memory_order_acq_rel);
+
+    for (u32 i = 0; i < final_count; ++i) {
+        m_ro_ranges[i].begin.store(tmp[i].begin, std::memory_order_relaxed);
+        m_ro_ranges[i].end.store(tmp[i].end, std::memory_order_relaxed);
+    }
+    m_ro_ranges_count.store(final_count, std::memory_order_relaxed);
+
+    m_ro_ranges_seq.store(seq + 2, std::memory_order_release);
+}
+
+bool KProcess::InvalidateReadOnlyCodeRange(u64 addr, u64 size) noexcept {
+    if (size == 0) {
+        return false;
+    }
+    const u64 inv_begin = addr;
+    const u64 inv_end = (addr <= (std::numeric_limits<u64>::max)() - size)
+                            ? (addr + size)
+                            : (std::numeric_limits<u64>::max)();
+
+    // Fast lockless skip when no RO ranges are registered.
+    if (m_ro_ranges_count.load(std::memory_order_acquire) == 0) [[likely]] {
+        return false;
+    }
+
+    KScopedSpinLock lk{m_ro_ranges_write_lock};
+
+    struct RoRange {
+        u64 begin;
+        u64 end;
+    };
+    std::array<RoRange, MaxRoRanges> tmp{};
+    const u32 old_count = m_ro_ranges_count.load(std::memory_order_relaxed);
+    u32 new_count = 0;
+    bool had_overlap = false;
+
+    for (u32 i = 0; i < old_count; ++i) {
+        const u64 cur_begin = m_ro_ranges[i].begin.load(std::memory_order_relaxed);
+        const u64 cur_end = m_ro_ranges[i].end.load(std::memory_order_relaxed);
+        if (cur_end <= inv_begin || cur_begin >= inv_end) {
+            if (new_count < MaxRoRanges) {
+                tmp[new_count++] = {cur_begin, cur_end};
+            }
+            continue;
+        }
+        had_overlap = true;
+        if (cur_begin < inv_begin && new_count < MaxRoRanges) {
+            tmp[new_count++] = {cur_begin, inv_begin};
+        }
+        if (inv_end < cur_end && new_count < MaxRoRanges) {
+            tmp[new_count++] = {inv_end, cur_end};
+        }
+    }
+
+    if (!had_overlap) {
+        return false;
+    }
+
+    const u32 seq = m_ro_ranges_seq.load(std::memory_order_relaxed);
+    m_ro_ranges_seq.store(seq + 1, std::memory_order_release);
+    std::atomic_thread_fence(std::memory_order_acq_rel);
+
+    for (u32 i = 0; i < new_count; ++i) {
+        m_ro_ranges[i].begin.store(tmp[i].begin, std::memory_order_relaxed);
+        m_ro_ranges[i].end.store(tmp[i].end, std::memory_order_relaxed);
+    }
+    m_ro_ranges_count.store(new_count, std::memory_order_relaxed);
+
+    m_ro_ranges_seq.store(seq + 2, std::memory_order_release);
+    return true;
+}
+
+void KProcess::ClearReadOnlyCodeRanges() noexcept {
+    KScopedSpinLock lk{m_ro_ranges_write_lock};
+    if (m_ro_ranges_count.load(std::memory_order_relaxed) == 0) {
+        return;
+    }
+    const u32 seq = m_ro_ranges_seq.load(std::memory_order_relaxed);
+    m_ro_ranges_seq.store(seq + 1, std::memory_order_release);
+    std::atomic_thread_fence(std::memory_order_acq_rel);
+    m_ro_ranges_count.store(0, std::memory_order_relaxed);
+    m_ro_ranges_seq.store(seq + 2, std::memory_order_release);
+}
+
+void NotifyProcessRoRangeRegistered(KProcess* process, u64 addr, u64 size) {
+    if (process != nullptr) {
+        process->RegisterReadOnlyCodeRange(addr, size);
+    }
+}
+
+void NotifyProcessRoRangeInvalidated(KProcess* process, u64 addr, u64 size) {
+    if (process != nullptr && process->InvalidateReadOnlyCodeRange(addr, size)) {
+        for (size_t i = 0; i < Core::Hardware::NUM_CPU_CORES; ++i) {
+            if (auto* arm = process->GetArmInterface(i); arm != nullptr) {
+                arm->InvalidateCacheRange(addr, size);
+            }
+        }
+    }
+}
 
 Result KProcess::LoadFromMetadata(KernelCore& kernel, const FileSys::ProgramMetadata& metadata, std::size_t code_size, KProcessAddress aslr_space_start, size_t aslr_space_offset) {
     // Create a resource limit for the process.

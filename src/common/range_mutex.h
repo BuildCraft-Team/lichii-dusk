@@ -26,6 +26,7 @@ private:
 private:
     std::mutex m_mutex;
     std::condition_variable m_cv;
+    u32 m_waiters{};
 
     using LockList = Common::IntrusiveListBaseTraits<ScopedRangeLock>::ListType;
     LockList m_list;
@@ -61,16 +62,24 @@ private:
 
 inline void RangeMutex::Lock(ScopedRangeLock& l) {
     std::unique_lock lk{m_mutex};
-    m_cv.wait(lk, [&] { return !HasIntersectionLocked(l); });
+    if (HasIntersectionLocked(l)) [[unlikely]] {
+        ++m_waiters;
+        m_cv.wait(lk, [&] { return !HasIntersectionLocked(l); });
+        --m_waiters;
+    }
     m_list.push_back(l);
 }
 
 inline void RangeMutex::Unlock(ScopedRangeLock& l) {
+    bool notify = false;
     {
         std::scoped_lock lk{m_mutex};
         m_list.erase(m_list.iterator_to(l));
+        notify = m_waiters > 0;
     }
-    m_cv.notify_all();
+    if (notify) [[unlikely]] {
+        m_cv.notify_all();
+    }
 }
 
 inline bool RangeMutex::HasIntersectionLocked(ScopedRangeLock& l) {

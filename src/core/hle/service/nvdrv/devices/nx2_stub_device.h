@@ -109,6 +109,9 @@ public:
             std::scoped_lock lk{mutex};
             TrimMappings(gpu_address, size);
             mappings.push_back({gpu_address, cpu_address, size, handle, offset});
+            if (size != 0) {
+                gpu_ranges[gpu_address] = {size, cpu_address};
+            }
             Collect(notification, &Listeners::map, gpu_address, cpu_address, size);
             Seal(notification);
         }
@@ -329,6 +332,7 @@ public:
         }
         std::scoped_lock lk{mutex};
         mappings.clear();
+        gpu_ranges.clear();
         sparse_regions.clear();
     }
 
@@ -404,11 +408,12 @@ public:
         std::optional<u64> cpu_address;
         {
             std::scoped_lock lk{mutex};
-            for (const auto& mapping : mappings) {
-                if (gpu_address >= mapping.gpu_address &&
-                    gpu_address - mapping.gpu_address < mapping.size) {
-                    cpu_address = mapping.cpu_address + (gpu_address - mapping.gpu_address);
-                    break;
+            auto it = gpu_ranges.upper_bound(gpu_address);
+            if (it != gpu_ranges.begin()) {
+                --it;
+                const auto& [start, range] = *it;
+                if (gpu_address - start < range.first) {
+                    cpu_address = range.second + (gpu_address - start);
                 }
             }
         }
@@ -451,6 +456,9 @@ private:
 
     // Drops [gpu_address, +size) from the recorded mappings, keeping the parts outside it.
     void TrimMappings(u64 gpu_address, u64 size) {
+        if (size == 0) {
+            return;
+        }
         const u64 end = gpu_address + size;
         std::vector<Mapping> kept;
         kept.reserve(mappings.size() + 1);
@@ -470,10 +478,41 @@ private:
             }
         }
         mappings = std::move(kept);
+
+        auto it = gpu_ranges.lower_bound(gpu_address);
+        if (it != gpu_ranges.begin()) {
+            auto prev = std::prev(it);
+            if (prev->second.first > gpu_address - prev->first) {
+                it = prev;
+            }
+        }
+        while (it != gpu_ranges.end() && it->first < end) {
+            const u64 m_start = it->first;
+            const u64 m_size = it->second.first;
+            const u64 m_cpu = it->second.second;
+            const u64 m_end = m_start + m_size;
+            if (m_start < gpu_address) {
+                it->second.first = gpu_address - m_start;
+                ++it;
+                if (m_end > end) {
+                    gpu_ranges.emplace_hint(
+                        it, end, std::pair<u64, u64>{m_end - end, m_cpu + (end - m_start)});
+                    break;
+                }
+            } else {
+                it = gpu_ranges.erase(it);
+                if (m_end > end) {
+                    gpu_ranges.emplace_hint(
+                        it, end, std::pair<u64, u64>{m_end - end, m_cpu + (end - m_start)});
+                    break;
+                }
+            }
+        }
     }
 
     std::mutex mutex;
     std::vector<Mapping> mappings;
+    std::map<u64, std::pair<u64, u64>> gpu_ranges; // gpu start -> (size, cpu start)
     std::map<u64, u64> sparse_regions; ///< GPU address -> size
     std::map<const void*, Listeners> listeners;
 
