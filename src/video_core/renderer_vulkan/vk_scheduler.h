@@ -261,6 +261,8 @@ public:
     /// Transform feedback was begun inside the active render pass, so EndRenderPass needs an XFB barrier.
     void NoteTransformFeedbackUsed() noexcept {
         render_pass_used_xfb = true;
+        // XFB writes buffers inside the pass: a WFI must end it (no DEFER_RP_WFI deferral).
+        render_pass_has_stores = true;
     }
 
     /// A dispatch was recorded: the next render pass must see what it wrote.
