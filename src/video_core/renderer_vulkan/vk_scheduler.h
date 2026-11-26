@@ -304,6 +304,11 @@ public:
         state.compute_rescaling_words_defined = false;
     }
 
+    /// Forget the cached graphics rescaling words (their push-constant bytes were overwritten).
+    void InvalidateRescalingWords() noexcept {
+        state.rescaling_words_defined = false;
+    }
+
     /// Update the graphics rescaling words push constant. Returns true if it must be pushed.
     bool UpdateRescalingWords(const std::array<u32, 6>& words, VkShaderStageFlags push_stages);
 

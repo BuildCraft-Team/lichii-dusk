@@ -1888,6 +1888,11 @@ void GraphicsPipeline::RecordBinding(const PreparedBinding& binding,
         update_rescaling = true;
         update_rescaling_words = true;
     }
+    if (binding.render_area.uses_render_area) {
+        // RenderAreaLayout (offset 0, 16 B) overwrites rescaling_textures [0, 16): the next draw
+        // must push its rescaling words again.
+        scheduler.InvalidateRescalingWords();
+    }
     const bool bind_pipeline = binding.bind_pipeline ? *binding.bind_pipeline
                                                      : scheduler.UpdateGraphicsPipeline(this);
     const bool bind_descriptor_buffer{
