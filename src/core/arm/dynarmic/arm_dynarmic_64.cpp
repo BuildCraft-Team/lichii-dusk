@@ -635,7 +635,10 @@ void ArmDynarmic64::MakeJit(Common::PageTable* page_table, std::size_t address_s
     config.wall_clock_cntpct = m_uses_wall_clock;
     config.enable_cycle_counting = !m_uses_wall_clock;
 #if defined(ARCHITECTURE_x86_64)
+    // Inline CNTPCT returns raw rdtsc*factor, so only use it when CoreTiming does not
+    // rescale the counter (cpu_clock / sync_core_speed); same gate as the inline SVCs.
     if (m_uses_wall_clock && Common::g_wall_clock.IsNative() &&
+        m_system.CoreTiming().IsFastClockMode() &&
         !Kernel::Nx2ThreadStats::g_enabled) {
         static const bool inline_cntpct = [] {
             const char* v = std::getenv("EDEN_NX2_INLINE_CNTPCT");
