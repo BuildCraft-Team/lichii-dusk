@@ -122,6 +122,19 @@ struct Memory::Impl {
         } else {
             current_page_table->fastmem_arena = nullptr;
         }
+        if (process.IsApplication()) {
+            // Which GPU read-back mode runs, so every tester log shows it (flicker A/B lever).
+            const bool reactive_setting = Settings::values.use_reactive_flushing.GetValue() ||
+                                          Settings::values.force_reactive_flushing;
+            LOG_INFO(HW_Memory,
+                     "Nx2Summary read traps: {}, selective {} (EDEN_NX2_SELECTIVE_READ_TRAPS), "
+                     "sticky RO {} (EDEN_NX2_STICKY_RO), reactive flushing setting {}{}",
+                     ReadTrapsEnabled() ? "on" : "off", cached_use_selective,
+                     cached_use_sticky_ro, reactive_setting,
+                     cached_suppress_blanket_reactive && reactive_setting
+                         ? " (overridden on Switch 2)"
+                         : "");
+        }
 
 #ifdef __ANDROID__
         heap_tracker.emplace(system.DeviceMemory().buffer);
