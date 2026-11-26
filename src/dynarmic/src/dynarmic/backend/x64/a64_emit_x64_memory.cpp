@@ -854,9 +854,14 @@ u64 AtomicMemoryFallback(A64::UserCallbacks* cb, A64::VAddr vaddr, u64 arg1, u64
         }
     };
 
+    // Loop until the exclusive write succeeds: a CAS failure with a changed value is contention
+    // and must never degrade into a plain read-modify-write. Only a write that keeps failing while
+    // memory does not change is a non-memory failure (debugger watchpoint or unmapped page: the
+    // callback halts the JIT); then fall back to a plain write, which applies the update unless that
+    // same check rejects it too.
     T prev_old{};
     unsigned unchanged_failures = 0;
-    for (unsigned attempt = 0; attempt < 4096; ++attempt) {
+    for (bool first = true;; first = false) {
         const T old = static_cast<T>(cb->MemoryRead(vaddr, sizeof(T)));
         if constexpr (op == A64EmitX64::AtomicOp::CompareAndSwap) {
             const T expected = static_cast<T>(arg1);
@@ -873,8 +878,8 @@ u64 AtomicMemoryFallback(A64::UserCallbacks* cb, A64::VAddr vaddr, u64 arg1, u64
                 return static_cast<u64>(old);
             }
         }
-        if (attempt > 0 && old == prev_old) {
-            if (++unchanged_failures >= 16) {
+        if (!first && old == prev_old) {
+            if (++unchanged_failures >= 256) {
                 // MemoryWriteExclusive always returned false without memory changing
                 // (e.g. debugger watchpoint abort or unimplemented exclusive callback).
                 if constexpr (op == A64EmitX64::AtomicOp::CompareAndSwap) {
@@ -891,16 +896,6 @@ u64 AtomicMemoryFallback(A64::UserCallbacks* cb, A64::VAddr vaddr, u64 arg1, u64
         }
         prev_old = old;
     }
-
-    const T old = static_cast<T>(cb->MemoryRead(vaddr, sizeof(T)));
-    if constexpr (op == A64EmitX64::AtomicOp::CompareAndSwap) {
-        if (old == static_cast<T>(arg1)) {
-            cb->MemoryWrite(vaddr, static_cast<u64>(static_cast<T>(arg2)), sizeof(T));
-        }
-    } else {
-        cb->MemoryWrite(vaddr, static_cast<u64>(compute_next(old)), sizeof(T));
-    }
-    return static_cast<u64>(old);
 }
 
 }  // namespace
