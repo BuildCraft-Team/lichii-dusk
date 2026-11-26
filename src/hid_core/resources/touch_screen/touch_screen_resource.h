@@ -3,7 +3,6 @@
 #pragma once
 
 #include <array>
-#include <atomic>
 #include <mutex>
 
 #include "common/common_types.h"
@@ -51,9 +50,6 @@ public:
 
     bool IsTouchActive() const;
     bool IsGestureActive() const;
-    bool IsTimerActive() const noexcept {
-        return timer_active.load(std::memory_order_acquire);
-    }
 
     void SetTouchDriver(std::shared_ptr<TouchDriver> driver);
     void SetAppletResource(std::shared_ptr<AppletResource> shared, std::recursive_mutex* mutex);
@@ -98,7 +94,6 @@ private:
     s32 gesture_ref_counter{};
     s32 touch_ref_counter{};
     bool is_initalized{};
-    std::atomic<bool> timer_active{false};
     u64 sample_number{};
 
     // External resources

@@ -150,7 +150,6 @@ private:
     std::shared_ptr<Core::Timing::EventType> default_update_event;
     std::shared_ptr<Core::Timing::EventType> mouse_keyboard_update_event;
     std::shared_ptr<Core::Timing::EventType> motion_update_event;
-    u64 hid_tick_count{};
 
     // TODO: Create these resources
     // std::shared_ptr<AudioControl> audio_control{nullptr};

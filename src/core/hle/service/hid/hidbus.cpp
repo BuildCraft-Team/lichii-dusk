@@ -49,7 +49,7 @@ Hidbus::Hidbus(Core::System& system_)
 
     RegisterHandlers(functions);
 
-    // Register update callbacks (scheduled lazily when Initialize enables hidbus).
+    // Register update callbacks
     hidbus_update_event = Core::Timing::CreateEvent(
         "Hidbus::UpdateCallback",
         [this](s64 time,
@@ -58,12 +58,13 @@ Hidbus::Hidbus(Core::System& system_)
             UpdateHidbus(ns_late);
             return std::nullopt;
         });
+
+    system_.CoreTiming().ScheduleLoopingEvent(hidbus_update_ns, hidbus_update_ns,
+                                              hidbus_update_event);
 }
 
 Hidbus::~Hidbus() {
-    if (is_hidbus_enabled) {
-        system.CoreTiming().UnscheduleEvent(hidbus_update_event);
-    }
+    system.CoreTiming().UnscheduleEvent(hidbus_update_event);
 }
 
 void Hidbus::UpdateHidbus(std::chrono::nanoseconds ns_late) {
@@ -146,11 +147,7 @@ Result Hidbus::Initialize(BusHandle bus_handle, AppletResourceUserId aruid) {
              bus_handle.abstracted_pad_id, bus_handle.bus_type_id, bus_handle.internal_index,
              bus_handle.player_number, bus_handle.is_valid, aruid.pid);
 
-    if (!is_hidbus_enabled) {
-        is_hidbus_enabled = true;
-        system.CoreTiming().ScheduleLoopingEvent(hidbus_update_ns, hidbus_update_ns,
-                                                 hidbus_update_event);
-    }
+    is_hidbus_enabled = true;
 
     const auto device_index = GetDeviceIndexFromHandle(bus_handle);
 

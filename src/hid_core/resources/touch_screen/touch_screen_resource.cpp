@@ -41,11 +41,8 @@ Result TouchResource::ActivateTouch() {
         }
 
         is_initalized = true;
-        timer_active.store(true, std::memory_order_release);
-        if (timer_event) {
-            system.CoreTiming().ScheduleLoopingEvent(GestureUpdatePeriod, GestureUpdatePeriod,
-                                                     timer_event);
-        }
+        system.CoreTiming().ScheduleLoopingEvent(GestureUpdatePeriod, GestureUpdatePeriod,
+                                                 timer_event);
         current_touch_state = {};
         ReadTouchInput();
         gesture_handler.SetTouchState(current_touch_state.states, current_touch_state.entry_count,
@@ -109,11 +106,8 @@ Result TouchResource::ActivateGesture() {
         }
 
         is_initalized = true;
-        timer_active.store(true, std::memory_order_release);
-        if (timer_event) {
-            system.CoreTiming().ScheduleLoopingEvent(GestureUpdatePeriod, GestureUpdatePeriod,
-                                                     timer_event);
-        }
+        system.CoreTiming().ScheduleLoopingEvent(GestureUpdatePeriod, GestureUpdatePeriod,
+                                                 timer_event);
         current_touch_state = {};
         ReadTouchInput();
         gesture_handler.SetTouchState(current_touch_state.states, current_touch_state.entry_count,
@@ -379,10 +373,7 @@ Result TouchResource::GetTouchScreenDefaultConfiguration(
 Result TouchResource::Finalize() {
     is_auto_pilot_initialized = false;
     auto_pilot = {};
-    timer_active.store(false, std::memory_order_release);
-    if (timer_event) {
-        system.CoreTiming().UnscheduleEvent(timer_event);
-    }
+    system.CoreTiming().UnscheduleEvent(timer_event);
 
     const auto result = touch_driver->StopTouchSensor();
     if (result.IsError()) {
