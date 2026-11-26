@@ -3004,10 +3004,13 @@ void BufferCache<P>::BindHostVertexBuffers() {
 
 template <class P>
 void BufferCache<P>::BindHostDrawIndirectBuffers() {
-    const auto bind_buffer = [this](const Binding& binding) {
+    const u64 current_tick = CurrentUsageTick();
+    const auto bind_buffer = [this, current_tick](const Binding& binding) {
         Buffer& buffer = slot_buffers[binding.buffer_id];
         TouchBuffer(buffer, binding.buffer_id);
         SynchronizeBuffer(buffer, binding.device_addr, binding.size);
+        // As ObtainIndirectBuffer: a later upload must not be reordered ahead of the draw.
+        MarkBufferUsage(buffer, buffer.Offset(binding.device_addr), binding.size, current_tick);
     };
     if (current_draw_indirect->include_count) {
         bind_buffer(channel_state->count_buffer_binding);
