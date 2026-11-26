@@ -2332,6 +2332,11 @@ void EmitFPVectorToFixed(BlockOfCode& code, EmitContext& ctx, IR::Inst* inst) {
             const Xbyak::Xmm nan_mask = xmm0;
             if (code.HasHostFeature(HostFeature::AVX512_OrthoFloat)) {
                 static constexpr u32 nan_to_zero = FixupLUT(FpFixup::PosZero, FpFixup::PosZero);
+                // vfixupimm keeps the destination for non-NaN lanes, so dst must hold the value first.
+                if (cur != dst) {
+                    code.vmovaps(dst, cur);
+                    cur = dst;
+                }
                 FCODE(vfixupimmp)(dst, cur, code.BConst<32>(ptr_b, nan_to_zero), u8(0));
                 cur = dst;
             } else if (has_avx) {
