@@ -291,6 +291,22 @@ std::array<Vector, 32> Jit::GetVectors() const {
     return ret;
 }
 
+std::uint64_t* Jit::RegistersData() noexcept {
+    return impl->Regs().data();
+}
+
+const std::uint64_t* Jit::RegistersData() const noexcept {
+    return impl->Regs().data();
+}
+
+std::uint64_t* Jit::VectorsData() noexcept {
+    return impl->VecRegs().data();
+}
+
+const std::uint64_t* Jit::VectorsData() const noexcept {
+    return impl->VecRegs().data();
+}
+
 void Jit::SetVectors(const std::array<Vector, 32>& value) {
     std::memcpy(impl->VecRegs().data(), value.data(), sizeof(value));
 }

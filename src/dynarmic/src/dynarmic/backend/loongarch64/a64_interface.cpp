@@ -100,6 +100,14 @@ struct Jit::Impl final {
         return vectors;
     }
 
+    u64* RegistersData() noexcept {
+        return regs.data();
+    }
+
+    u64* VectorsData() noexcept {
+        return vectors.front().data();
+    }
+
     void SetVectors(const std::array<Vector, 32>& value) {
         vectors = value;
     }
@@ -231,6 +239,22 @@ void Jit::SetVector(std::size_t index, Vector value) {
 
 std::array<Vector, 32> Jit::GetVectors() const {
     return impl->GetVectors();
+}
+
+u64* Jit::RegistersData() noexcept {
+    return impl->RegistersData();
+}
+
+const u64* Jit::RegistersData() const noexcept {
+    return impl->RegistersData();
+}
+
+u64* Jit::VectorsData() noexcept {
+    return impl->VectorsData();
+}
+
+const u64* Jit::VectorsData() const noexcept {
+    return impl->VectorsData();
 }
 
 void Jit::SetVectors(const std::array<Vector, 32>& value) {

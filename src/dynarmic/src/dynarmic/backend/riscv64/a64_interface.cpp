@@ -155,6 +155,15 @@ struct Jit::Impl final {
 
     void SetTpidrroEl0(u64) {}
 
+    // No guest state on this backend yet; give callers zeroed storage.
+    u64* RegistersData() noexcept {
+        return regs_stub.data();
+    }
+
+    u64* VectorsData() noexcept {
+        return vec_stub.data();
+    }
+
     bool IsExecuting() const {
         return is_executing;
     }
@@ -183,6 +192,8 @@ private:
     boost::icl::interval_set<u64> invalid_cache_ranges;
     bool invalidate_entire_cache = false;
     std::mutex invalidation_mutex;
+    std::array<u64, 31> regs_stub{};
+    std::array<u64, 64> vec_stub{};
 };
 
 Jit::Jit(UserConfig conf) : impl(std::make_unique<Jit::Impl>(this, conf)) {}
@@ -258,6 +269,22 @@ void Jit::SetVector(size_t index, Vector value) {
 
 std::array<Vector, 32> Jit::GetVectors() const {
     return impl->GetVectors();
+}
+
+u64* Jit::RegistersData() noexcept {
+    return impl->RegistersData();
+}
+
+const u64* Jit::RegistersData() const noexcept {
+    return impl->RegistersData();
+}
+
+u64* Jit::VectorsData() noexcept {
+    return impl->VectorsData();
+}
+
+const u64* Jit::VectorsData() const noexcept {
+    return impl->VectorsData();
 }
 
 void Jit::SetVectors(const std::array<Vector, 32>& value) {
