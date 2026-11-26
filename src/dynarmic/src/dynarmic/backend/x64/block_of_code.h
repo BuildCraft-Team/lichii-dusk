@@ -203,6 +203,9 @@ public:
     // Dead-NZCV elimination (A64 reuse_host_flags), per block: GetNZCVFromOp, FPCompare32/64,
     // and A64SetNZCV instructions whose materialization into [r15 + cpsr_nzcv] can be skipped.
     std::vector<const void*> dead_nzcv_insts;
+    // Debug check: an A64SetNZCV store was elided and no real store has followed yet, so
+    // [r15 + cpsr_nzcv] is stale and nothing in this block may read it.
+    bool nzcv_mem_stale = false;
 
     // Address folding (A64 fold_address_offsets), per block: Add64(base, disp) instructions whose
     // uses are all eligible fastmem accesses. The Add is not emitted (its value is the base);

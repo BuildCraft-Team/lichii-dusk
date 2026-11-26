@@ -572,7 +572,7 @@ static void ReplaceUsesWith(IR::Inst& inst, bool is_32_bit, u64 value) {
     }
 }
 
-static void A64GetSetElimination(IR::Block& block) {
+static void A64GetSetElimination(IR::Block& block, bool cross_width) {
     using Iterator = IR::Block::iterator;
 
     enum class TrackingType {
@@ -649,7 +649,7 @@ static void A64GetSetElimination(IR::Block& block) {
             return false;
         }
     };
-    const auto do_get = [&block, &is_upper_64_zero, &is_upper_96_zero](RegisterInfo& info, Iterator get_inst, TrackingType tracking_type) {
+    const auto do_get = [&block, &is_upper_64_zero, &is_upper_96_zero, cross_width](RegisterInfo& info, Iterator get_inst, TrackingType tracking_type) {
         if (!info.register_value.IsEmpty() && info.tracking_type == tracking_type) {
             get_inst->ReplaceUsesWith(info.register_value);
         } else if (!info.register_value.IsEmpty()
@@ -664,7 +664,8 @@ static void A64GetSetElimination(IR::Block& block) {
                 ir.SetInsertionPointBefore(&*get_inst);
                 get_inst->ReplaceUsesWith(ir.LeastSignificantWord(IR::U64{info.register_value}));
             }
-        } else if (!info.register_value.IsEmpty()
+        } else if (cross_width
+            && !info.register_value.IsEmpty()
             && tracking_type == TrackingType::X
             && info.tracking_type == TrackingType::W
             && info.set_instruction_present) {
@@ -676,7 +677,8 @@ static void A64GetSetElimination(IR::Block& block) {
                 ir.SetInsertionPointBefore(&*get_inst);
                 get_inst->ReplaceUsesWith(ir.ZeroExtendWordToLong(IR::U32{info.register_value}));
             }
-        } else if (!info.register_value.IsEmpty()
+        } else if (cross_width
+            && !info.register_value.IsEmpty()
             && !info.register_value.IsImmediate()
             && tracking_type == TrackingType::Q
             && info.tracking_type == TrackingType::D
@@ -689,7 +691,8 @@ static void A64GetSetElimination(IR::Block& block) {
                 ir.SetInsertionPointBefore(&*get_inst);
                 get_inst->ReplaceUsesWith(ir.VectorZeroUpper(IR::U128{info.register_value}));
             }
-        } else if (!info.register_value.IsEmpty()
+        } else if (cross_width
+            && !info.register_value.IsEmpty()
             && !info.register_value.IsImmediate()
             && (tracking_type == TrackingType::Q || tracking_type == TrackingType::D)
             && info.tracking_type == TrackingType::S
@@ -703,7 +706,8 @@ static void A64GetSetElimination(IR::Block& block) {
                 const IR::U32 lo = ir.VectorGetElement(32, IR::U128{info.register_value}, 0);
                 get_inst->ReplaceUsesWith(ir.ZeroExtendToQuad(lo));
             }
-        } else if (!info.register_value.IsEmpty()
+        } else if (cross_width
+            && !info.register_value.IsEmpty()
             && !info.register_value.IsImmediate()
             && tracking_type == TrackingType::D
             && info.tracking_type == TrackingType::Q) {
@@ -715,7 +719,8 @@ static void A64GetSetElimination(IR::Block& block) {
                 ir.SetInsertionPointBefore(&*get_inst);
                 get_inst->ReplaceUsesWith(ir.VectorZeroUpper(IR::U128{info.register_value}));
             }
-        } else if (!info.register_value.IsEmpty()
+        } else if (cross_width
+            && !info.register_value.IsEmpty()
             && !info.register_value.IsImmediate()
             && tracking_type == TrackingType::S
             && (info.tracking_type == TrackingType::Q || info.tracking_type == TrackingType::D)) {
@@ -808,6 +813,9 @@ static void A64GetSetElimination(IR::Block& block) {
             break;
         }
         case IR::Opcode::A64GetTPIDRRO: {
+            if (!cross_width) {
+                break;
+            }
             if (!tpidrro_value.IsEmpty()) {
                 inst->ReplaceUsesWith(tpidrro_value);
             } else {
@@ -816,6 +824,9 @@ static void A64GetSetElimination(IR::Block& block) {
             break;
         }
         case IR::Opcode::A64GetTPIDR: {
+            if (!cross_width) {
+                break;
+            }
             if (!tpidr_value.IsEmpty()) {
                 inst->ReplaceUsesWith(tpidr_value);
             } else {
@@ -867,6 +878,9 @@ static void A64GetSetElimination(IR::Block& block) {
     // Fold lane-0 scalar vector extractions through ZeroExtendLongToQuad / ZeroExtend*ToLong
     // and peel redundant VectorZeroUpper wrappers before DeadCodeElimination so dead
     // ZeroExtendWordToLong / ZeroExtendLongToQuad / VectorZeroUpper chains vanish early.
+    if (!cross_width) {
+        return;
+    }
     for (auto& inst : block.instructions) {
         const auto op = inst.GetOpcode();
         if (op != IR::Opcode::VectorGetElement8 && op != IR::Opcode::VectorGetElement16 &&
@@ -1940,7 +1954,7 @@ void Optimize(IR::Block& block, const A64::UserConfig& conf, const Optimization:
     Optimization::A64CallbackConfigPass(block, conf);
     Optimization::NamingPass(block);
     if (conf.HasOptimization(OptimizationFlag::GetSetElimination) && !conf.check_halt_on_memory_access) {
-        Optimization::A64GetSetElimination(block);
+        Optimization::A64GetSetElimination(block, conf.getset_cross_width_forwarding);
         Optimization::DeadCodeElimination(block);
     }
     if (conf.HasOptimization(OptimizationFlag::ConstProp)) {

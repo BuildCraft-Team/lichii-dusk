@@ -460,6 +460,7 @@ Xbyak::Label EmitX64::EmitCond(IR::Cond cond) {
         code.nzcv_live_pos = nullptr;
         code.nzcv_live_cf_inverted = false;
     } else {
+        DEBUG_ASSERT_MSG(!code.nzcv_mem_stale, "dead-NZCV mismatch: condition reads an elided NZCV");
         code.mov(eax, dword[code.ABI_JIT_PTR + code.GetJitStateInfo().offsetof_cpsr_nzcv]);
         code.LoadRequiredFlagsForCondFromRax(cond);
     }

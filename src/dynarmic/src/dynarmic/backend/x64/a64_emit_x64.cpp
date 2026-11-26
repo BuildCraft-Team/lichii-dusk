@@ -9,6 +9,7 @@
 #include "dynarmic/backend/x64/a64_emit_x64.h"
 
 #include <algorithm>
+#include <cstdlib>
 #include <utility>
 #include <fmt/format.h>
 #include <fmt/ostream.h>
@@ -40,6 +41,15 @@
 namespace Dynarmic::Backend::X64 {
 
 using namespace Xbyak::util;
+
+// EDEN_NX2_DEAD_NZCV=0 turns off dead-NZCV elision (skipping unused guest NZCV stores).
+static bool DeadNzcvEnabled() {
+    static const bool enabled = [] {
+        const char* v = std::getenv("EDEN_NX2_DEAD_NZCV");
+        return v == nullptr || v[0] != '0';
+    }();
+    return enabled;
+}
 
 static void EmitMovImm64(BlockOfCode& code, Xbyak::Reg64 reg, u64 value) {
     if (value <= 0xFFFF'FFFFULL) {
@@ -121,6 +131,7 @@ A64EmitX64::BlockDescriptor A64EmitX64::Emit(IR::Block& block) noexcept {
     code.folded_scaled_shifts.clear();
     code.folded_scaled_disp_adds.clear();
     code.dead_nzcv_insts.clear();
+    code.nzcv_mem_stale = false;
     code.ResetUpperZeroTracking();
     if (conf.fold_address_offsets && conf.fastmem_address_space_bits == 64) {
         boost::container::small_vector<std::tuple<IR::Inst*, s32, u32>, 16> add_candidates;
@@ -850,7 +861,7 @@ A64EmitX64::BlockDescriptor A64EmitX64::Emit(IR::Block& block) noexcept {
     // Skip materializing NZCV into RAX + [r15 + cpsr_nzcv] when every consumer reads live host flags
     // directly and NZCV is overwritten before exit (or proved overwritten on both direct Term::If targets).
     if (conf.reuse_host_flags && !conf.enable_cycle_counting && !ctx.IsSingleStep() &&
-        !conf.check_halt_on_memory_access) {
+        !conf.check_halt_on_memory_access && DeadNzcvEnabled()) {
         const auto fits_s32 = [](IR::Value v) -> bool {
             return v.IsImmediate() && std::in_range<s32>(static_cast<s64>(v.GetImmediateAsU64()));
         };
@@ -1409,6 +1420,7 @@ finish_this_inst:
     code.folded_fma_negs.clear();
     code.folded_vec_gets.clear();
     code.dead_nzcv_insts.clear();
+    code.nzcv_mem_stale = false;
     code.ResetUpperZeroTracking();
     write_bursts.clear();
     deferred_burst_writes.clear();
@@ -1854,6 +1866,7 @@ void A64EmitX64::EmitHostCall(const IR::LocationDescriptor& return_target) {
 }
 
 void A64EmitX64::EmitA64GetCFlag(A64EmitContext& ctx, IR::Inst* inst) {
+    DEBUG_ASSERT_MSG(!code.nzcv_mem_stale, "dead-NZCV mismatch: GetCFlag reads an elided NZCV");
     const Xbyak::Reg32 result = ctx.reg_alloc.ScratchGpr(code).cvt32();
     code.mov(result, dword[code.ABI_JIT_PTR + A64JitState::JitOff(offsetof(A64JitState, cpsr_nzcv))]);
     code.shr(result, NZCV::x64_c_flag_bit);
@@ -1862,6 +1875,7 @@ void A64EmitX64::EmitA64GetCFlag(A64EmitContext& ctx, IR::Inst* inst) {
 }
 
 void A64EmitX64::EmitA64GetNZCVRaw(A64EmitContext& ctx, IR::Inst* inst) {
+    DEBUG_ASSERT_MSG(!code.nzcv_mem_stale, "dead-NZCV mismatch: GetNZCVRaw reads an elided NZCV");
     const Xbyak::Reg32 nzcv_raw = ctx.reg_alloc.ScratchGpr(code).cvt32();
 
     code.mov(nzcv_raw, dword[code.ABI_JIT_PTR + A64JitState::JitOff(offsetof(A64JitState, cpsr_nzcv))]);
@@ -1894,6 +1908,7 @@ void A64EmitX64::EmitA64SetNZCVRaw(A64EmitContext& ctx, IR::Inst* inst) {
         code.and_(nzcv_raw, NZCV::x64_mask);
     }
     code.mov(dword[code.ABI_JIT_PTR + A64JitState::JitOff(offsetof(A64JitState, cpsr_nzcv))], nzcv_raw);
+    code.nzcv_mem_stale = false;
 }
 
 void A64EmitX64::EmitA64SetNZCV(A64EmitContext& ctx, IR::Inst* inst) {
@@ -1908,11 +1923,13 @@ void A64EmitX64::EmitA64SetNZCV(A64EmitContext& ctx, IR::Inst* inst) {
         code.nzcv_live_pos = flags_live ? code.getCurr() : nullptr;
         code.nzcv_live_cf_inverted = flags_live ? code.nzcv_cf_inverted : false;
         code.nzcv_fp_live_pos = fp_flags_live ? code.getCurr() : nullptr;
+        code.nzcv_mem_stale = true;
         return;
     }
     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
     const Xbyak::Reg32 to_store = ctx.reg_alloc.UseGpr(code, args[0]).cvt32();
     code.mov(dword[code.ABI_JIT_PTR + A64JitState::JitOff(offsetof(A64JitState, cpsr_nzcv))], to_store);
+    code.nzcv_mem_stale = false;
     code.nzcv_live_pos = flags_live ? code.getCurr() : nullptr;
     code.nzcv_live_cf_inverted = false;
     code.nzcv_fp_live_pos = fp_flags_live ? code.getCurr() : nullptr;
@@ -2913,6 +2930,7 @@ bool EmitTerminalImpl(A64EmitX64& e, IR::Term::If terminal, IR::LocationDescript
                     e.code.nzcv_live_pos = nullptr;
                     e.code.nzcv_live_cf_inverted = false;
                 } else {
+                    DEBUG_ASSERT_MSG(!e.code.nzcv_mem_stale, "dead-NZCV mismatch: If terminal reads an elided NZCV");
                     e.code.mov(eax, dword[e.code.ABI_JIT_PTR + e.code.GetJitStateInfo().offsetof_cpsr_nzcv]);
                     e.code.LoadRequiredFlagsForCondFromRax(terminal.if_);
                 }

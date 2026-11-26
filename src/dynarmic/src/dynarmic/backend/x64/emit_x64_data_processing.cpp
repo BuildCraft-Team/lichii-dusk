@@ -556,6 +556,7 @@ static void EmitConditionalSelect(BlockOfCode& code, EmitContext& ctx, IR::Inst*
     const Xbyak::Reg then_ = ctx.reg_alloc.UseGpr(code, args[1]).changeBit(bitsize);
     const Xbyak::Reg else_ = ctx.reg_alloc.UseScratchGpr(code, args[2]).changeBit(bitsize);
 
+    DEBUG_ASSERT_MSG(!code.nzcv_mem_stale, "dead-NZCV mismatch: CSEL reads an elided NZCV");
     code.mov(nzcv, dword[code.ABI_JIT_PTR + code.GetJitStateInfo().offsetof_cpsr_nzcv]);
     code.LoadRequiredFlagsForCondFromRax(cond);
     EmitCmovccForIntCond(code, cond, else_, then_);

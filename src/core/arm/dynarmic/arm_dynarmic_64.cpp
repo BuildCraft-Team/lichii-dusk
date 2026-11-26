@@ -622,6 +622,13 @@ void ArmDynarmic64::MakeJit(Common::PageTable* page_table, std::size_t address_s
 #if defined(ARCHITECTURE_x86_64)
     config.inline_tpidr_in_jit_state = true;
 #endif
+    // EDEN_NX2_GETSET_FORWARD=0 keeps GetSetElimination but drops its cross-width forwarding
+    // (SetW->GetX, S/D/Q), TPIDR caching and lane-0 fold.
+    static const bool getset_forward = [] {
+        const char* v = std::getenv("EDEN_NX2_GETSET_FORWARD");
+        return v == nullptr || v[0] != '0';
+    }();
+    config.getset_cross_width_forwarding = getset_forward;
     config.dczid_el0 = 4;
     config.ctr_el0 = 0x8444c004;
     // 31.25 MHz for Switch 2 titles (Common::WallClock::SetGuestCNTFRQ, set at boot).

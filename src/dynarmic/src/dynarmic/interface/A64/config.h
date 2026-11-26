@@ -396,6 +396,10 @@ struct UserConfig {
     /// Callers must synchronize via Jit::SetTpidrroEl0 / Jit::SetTpidrEl0 / Jit::GetTpidrEl0.
     bool inline_tpidr_in_jit_state = false;
 
+    /// GetSetElimination extras on top of upstream: SetW->GetX, S/D/Q cross-width forwarding,
+    /// TPIDR read caching and the lane-0 extract fold. False restores upstream behaviour.
+    bool getset_cross_width_forwarding = true;
+
     /// This allows accurately emulating protection fault handlers. If true, we check
     /// for exit after every data memory access by the emulated program.
     bool check_halt_on_memory_access = false;
