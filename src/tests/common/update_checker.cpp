@@ -368,6 +368,22 @@ TEST_CASE("Duskbloods selects only Lichii-Duskbloods.zip from Mr-Tb/lichii-dusk"
     CHECK(unverified->sha256.empty());
 }
 
+TEST_CASE("Duskbloods accepts the package after the repo moves to BuildCraft-Team", "[updater]") {
+    const std::string tag = "duskbloods-v5";
+    const std::string moved = "https://github.com/BuildCraft-Team/lichii-dusk/releases/download/" +
+                              tag + "/Lichii-Duskbloods.zip";
+    const auto asset = UpdateChecker::SelectDuskAsset(MakeDuskRelease(tag, {moved}),
+                                                      UpdateChecker::DefaultSource());
+    REQUIRE(asset);
+    CHECK(asset->url == "https://github.com");
+    CHECK(asset->path ==
+          "/BuildCraft-Team/lichii-dusk/releases/download/duskbloods-v5/Lichii-Duskbloods.zip");
+    CHECK_FALSE(UpdateChecker::SelectDuskAsset(
+        MakeDuskRelease(tag, {"https://github.com/BuildCraft-Team/other/releases/download/" + tag +
+                              "/Lichii-Duskbloods.zip"}),
+        UpdateChecker::DefaultSource()));
+}
+
 TEST_CASE("Duskbloods ignores other zips and lookalike URLs", "[updater]") {
     const std::string url = GENERATE(
         GitHubUrl("duskbloods-v5", "Lichii-Duskbloods-debug.zip"),
