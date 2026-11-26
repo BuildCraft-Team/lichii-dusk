@@ -707,6 +707,9 @@ else()
 endif()
 cmake_dependent_option(ENABLE_NVIDIA_DLSS "Enable NVIDIA DLSS through NVIDIA Streamline"
                        ${NVIDIA_DLSS_DEFAULT} "WIN32 AND ARCHITECTURE_x86_64" OFF)
+set(EGLANTINE_STREAMLINE ${ENABLE_NVIDIA_DLSS})
+configure_file(vulkan_common/streamline_build.h.in
+               "${PROJECT_BINARY_DIR}/src/video_core/vulkan_common/streamline_build.h" @ONLY)
 if (ENABLE_NVIDIA_DLSS)
     if (EGLANTINE_STREAMLINE_SDK)
         set(STREAMLINE_INCLUDE_DIR "${EGLANTINE_STREAMLINE_SDK}/include")
@@ -714,18 +717,21 @@ if (ENABLE_NVIDIA_DLSS)
         AddJsonPackage(NAME streamline DOWNLOAD_ONLY)
         set(STREAMLINE_INCLUDE_DIR "${streamline_SOURCE_DIR}/include")
     endif()
-    target_sources(video_core PRIVATE
+    set(streamline_sources
         renderer_vulkan/vk_streamline_dlss.cpp
-        renderer_vulkan/vk_streamline_dlss.h
         vulkan_common/streamline.cpp
+        vulkan_common/streamline_frame_gen.cpp
+    )
+    target_sources(video_core PRIVATE
+        ${streamline_sources}
+        renderer_vulkan/vk_streamline_dlss.h
         vulkan_common/streamline.h
         vulkan_common/streamline_api.h
-        vulkan_common/streamline_frame_gen.cpp
         vulkan_common/streamline_frame_gen.h
     )
-    target_include_directories(video_core PRIVATE "${STREAMLINE_INCLUDE_DIR}")
+    set_source_files_properties(${streamline_sources}
+        PROPERTIES INCLUDE_DIRECTORIES "${STREAMLINE_INCLUDE_DIR}")
     target_link_libraries(video_core PRIVATE version wintrust crypt32)
-    target_compile_definitions(video_core PUBLIC EGLANTINE_STREAMLINE)
     message(STATUS "NVIDIA DLSS through Streamline: ${STREAMLINE_INCLUDE_DIR}")
 endif()
 

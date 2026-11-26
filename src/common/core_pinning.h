@@ -53,6 +53,21 @@ struct GpuThreadPinning {
 /// interrupts, so the GPU threads get the next two.
 [[nodiscard]] GpuThreadPinning PlanGpuThreadPinning(std::span<const LogicalProcessor> processors);
 
+/// Smart 6-core (i5-12400F / 6..7 P-core) pinning plan: dedicates P1 (avoiding P0 OS interrupts)
+/// to CPUCore_0 (the serial main-thread critical path) so no SMT sibling shares its L2/ROB, while
+/// placing all other busy threads on the remaining P-cores.
+struct SmartThreadPinning {
+    std::size_t performance_cores{};
+    std::vector<u32> core0;                  // P1 (both SMT siblings)
+    std::vector<u32> shared_pool;            // P0, P2..P(N-1)
+    std::vector<u32> gpu_back;               // P2 (for mode 3: 1+1+4)
+    std::vector<u32> pool_4core;             // P0, P3..P(N-1) (for mode 3: 1+1+4)
+    std::vector<std::vector<u32>> other_one; // 1:1 per-core sets for CPUCore_1..5 (mode 2)
+};
+
+[[nodiscard]] SmartThreadPinning PlanSmartThreadPinning(
+    std::span<const LogicalProcessor> processors);
+
 /// The CPUs of a Linux sysfs CPU list such as "0-3,8,10-11", in order. Empty for an empty or
 /// malformed list.
 [[nodiscard]] std::vector<u32> ParseCpuList(std::string_view list);

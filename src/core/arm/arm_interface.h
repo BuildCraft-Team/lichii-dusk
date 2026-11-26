@@ -63,6 +63,9 @@ public:
     virtual HaltReason StepThread(Kernel::KThread* thread) = 0;
 
     // Admits a backend-specific mechanism to lock the thread context.
+    virtual bool NeedsThreadLock() const {
+        return false;
+    }
     virtual void LockThread(Kernel::KThread* thread) {}
     virtual void UnlockThread(Kernel::KThread* thread) {}
 
@@ -85,6 +88,24 @@ public:
     virtual void GetSvcArguments(std::span<uint64_t, 8> args) const = 0;
     virtual void SetSvcArguments(std::span<const uint64_t, 8> args) = 0;
     virtual u32 GetSvcNumber() const = 0;
+
+    /// Optional zero-copy direct pointer to x0..x7 guest register storage for 64-bit fast SVC
+    /// dispatch. Backends that do not override return nullptr and fall back to Get/SetSvcArguments.
+    virtual u64* GetSvcRegistersPtr() noexcept {
+        return nullptr;
+    }
+
+    /// Writes only the return register x0 (safe after core migration on any backend).
+    virtual void SetSvcReturn0(u64 value) {
+        if (u64* const regs = GetSvcRegistersPtr(); regs != nullptr) [[likely]] {
+            regs[0] = value;
+            return;
+        }
+        std::array<uint64_t, 8> args{};
+        GetSvcArguments(args);
+        args[0] = value;
+        SetSvcArguments(args);
+    }
 
     void SetWatchpointArray(const WatchpointArray* watchpoints) {
         m_watchpoints = watchpoints;

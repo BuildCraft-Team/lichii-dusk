@@ -40,7 +40,8 @@ public:
                          vk::Span<VkDescriptorUpdateTemplateEntry> templates,
                          const DescriptorBankInfo& bank_info,
                          vk::Span<VkPushConstantRange> push_constants, std::span<const u32> code,
-                         std::optional<u32> optional_subgroup_size = std::nullopt);
+                         std::optional<u32> optional_subgroup_size = std::nullopt,
+                         bool allow_push_descriptor = false);
     ~ComputePass();
 
 protected:
@@ -50,6 +51,7 @@ protected:
     vk::Pipeline pipeline;
     vk::DescriptorSetLayout descriptor_set_layout;
     DescriptorAllocator descriptor_allocator;
+    bool uses_push_descriptor{false};
 
 private:
     vk::ShaderModule module;

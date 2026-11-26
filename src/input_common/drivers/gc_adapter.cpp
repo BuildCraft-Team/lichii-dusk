@@ -4,6 +4,8 @@
 // SPDX-FileCopyrightText: 2014 Dolphin Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <algorithm>
+#include <chrono>
 #include <fmt/ranges.h>
 #include <libusb.h>
 
@@ -217,11 +219,31 @@ void GCAdapter::UpdateStateAxes(std::size_t port, const AdapterPayload& adapter_
     }
 }
 
+void GCAdapter::OnBeginConfiguration() {
+    {
+        std::scoped_lock lock{scan_wake_mutex};
+        scan_requested = true;
+    }
+    scan_wake_cv.notify_one();
+}
+
 void GCAdapter::AdapterScanThread(std::stop_token stop_token) {
     Common::SetCurrentThreadName("ScanGCAdapter");
     usb_adapter_handle = nullptr;
     pads = {};
-    while (!Setup() && Common::StoppableTimedWait(stop_token, std::chrono::seconds{2})) {
+    // Back off exponentially when no GameCube adapter is attached (2s -> 60s) to avoid
+    // enumerating the host USB bus every 2 s during gameplay; configuration UI wakes immediately.
+    auto interval = std::chrono::seconds{2};
+    constexpr auto max_interval = std::chrono::seconds{60};
+    while (!stop_token.stop_requested() && !Setup()) {
+        std::unique_lock lock{scan_wake_mutex};
+        if (scan_wake_cv.wait_for(lock, stop_token, interval,
+                                  [this] { return scan_requested; })) {
+            scan_requested = false;
+            interval = std::chrono::seconds{2};
+        } else {
+            interval = (std::min)(interval * 2, max_interval);
+        }
     }
 }
 

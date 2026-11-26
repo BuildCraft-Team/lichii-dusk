@@ -24,8 +24,7 @@ public:
     s64 GetTick() const;
 
     void RegisterAbsoluteTask(KTimerTask* task, s64 task_time) {
-        KScopedDisableDispatch dd{m_kernel};
-        KScopedSpinLock lk{this->GetLock()};
+        DEBUG_ASSERT(KScheduler::IsSchedulerLockedByCurrentThread(m_kernel));
 
         if (this->RegisterAbsoluteTaskImpl(task, task_time)) {
             if (task_time <= m_wakeup_time) {

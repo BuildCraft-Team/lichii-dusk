@@ -13,6 +13,7 @@
 #include <vector>
 #include <catch2/catch_test_macros.hpp>
 #include <fmt/format.h>
+#include "video_core/vulkan_common/streamline_build.h"
 #include "common/common_funcs.h"
 #include "common/fs/path_util.h"
 #include "common/hex_util.h"

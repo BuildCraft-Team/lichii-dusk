@@ -6,15 +6,17 @@
 #include <algorithm>
 #include <array>
 #include <cstdlib>
+#include <limits>
 #include <mutex>
 #include <optional>
 #include <string>
 #include <tuple>
 #include <vector>
-#include "common/cpu_features.h"
+#include "common/assert.h"
 #include "common/cpu_features.h"
 #include "common/core_pinning.h"
 #include "common/logging.h"
+#include "common/scope_exit.h"
 #include "common/thread.h"
 #include "common/thread_cpu_clock.h"
 
@@ -22,7 +24,6 @@
 #include "common/windows/timer_resolution.h"
 #endif
 
-#include "common/logging.h"
 #include "common/settings.h"
 #include "core/core_timing.h"
 #include "core/hardware_properties.h"
@@ -64,6 +65,9 @@ struct HostWaitWindow {
 
 thread_local HostWaitWindow t_host_wait;
 thread_local HostWaitMargin t_host_wait_margin;
+thread_local CoreTiming* t_active_timing = nullptr;
+
+constexpr s64 MaxOneShotMarginNs = 150'000;
 
 void LogHostWait(s64 now) {
     HostWaitWindow& w = t_host_wait;
@@ -131,8 +135,22 @@ CoreTiming::~CoreTiming() {
     Reset();
 }
 
+void CoreTiming::SetMulticore(bool is_multicore_) {
+    is_multicore = is_multicore_;
+    RefreshFastClockMode();
+}
+
+void CoreTiming::RefreshFastClockMode() noexcept {
+    const bool fast = is_multicore &&
+                      CpuClockTargetMhz(Settings::values.cpu_clock.GetValue()) ==
+                          CPU_CLOCK_BASE_MHZ &&
+                      !Settings::values.sync_core_speed.GetValue();
+    fast_clock_mode.store(fast, std::memory_order_relaxed);
+}
+
 void CoreTiming::Initialize(std::function<void()>&& on_thread_init_) {
     Reset();
+    RefreshFastClockMode();
     on_thread_init = std::move(on_thread_init_);
     event_fifo_id = 0;
     cpu_ticks = 0;
@@ -147,6 +165,10 @@ void CoreTiming::Initialize(std::function<void()>&& on_thread_init_) {
             Common::SetCurrentThreadName("HostTiming");
             Common::SetCurrentThreadPriority(Common::ThreadPriority::VeryHigh);
             Common::SetCurrentThreadToPerformanceCores();
+            t_active_timing = this;
+            SCOPE_EXIT {
+                t_active_timing = nullptr;
+            };
             on_thread_init();
             has_started = true;
 
@@ -199,19 +221,26 @@ void CoreTiming::WaitForEvent(s64 next_time, std::optional<s64> one_shot_time) {
     // 5+ ms late under its time-critical threads, which starved the sysmix output timer (a looping
     // event, which the adaptive margin below does not spin for). Not where the fast processors are
     // fewer than the busy threads: the spin takes one of them.
+    // When EDEN_NX2_HOSTTIMING_SPIN=0 (or !FitsBusyThreads), also disable one-shot spin completely
+    // so oversubscribed OS sleep jitter cannot feed back into runaway Critical-priority spinning.
+    const bool fits_busy = Common::FitsBusyThreads(Common::FastLogicalProcessors());
     const bool spin = host_spin_env == 1 ||
                       (host_spin_env == -1 &&
-                       Settings::GetCurrentProgramID() == 0x0400D1D02399A000ULL &&
-                       Common::FitsBusyThreads(Common::FastLogicalProcessors()));
-    const s64 margin = t_host_wait_margin.Get(start);
-    const bool precise = spin || (one_shot_time && *one_shot_time - margin <= start);
-    const s64 wake = one_shot_time ? (std::min)(next_time, *one_shot_time - margin) : next_time;
+                       Settings::GetCurrentProgramID() == 0x0400D1D02399A000ULL && fits_busy);
+    const bool allow_one_shot_spin = host_spin_env != 0 && fits_busy;
+    const s64 margin =
+        allow_one_shot_spin ? (std::min)(t_host_wait_margin.Get(start), MaxOneShotMarginNs) : 0;
+    const bool precise =
+        spin || (allow_one_shot_spin && one_shot_time && *one_shot_time - margin <= start);
+    const s64 wake = (allow_one_shot_spin && one_shot_time)
+                         ? (std::min)(next_time, *one_shot_time - margin)
+                         : next_time;
     const bool signalled = precise ? event.SpinFor(std::chrono::nanoseconds{next_time - start})
                                    : event.SleepFor(std::chrono::nanoseconds{wake - start});
     const s64 end = GetGlobalTimeNs().count();
     if (precise) {
         t_host_wait_margin.OnPreciseWait(end - start);
-    } else if (!signalled) {
+    } else if (!signalled && allow_one_shot_spin) {
         t_host_wait_margin.OnOversleep(end - wake);
     }
     if (!host_wait_stats.load(std::memory_order_relaxed)) {
@@ -235,6 +264,9 @@ void CoreTiming::WaitForEvent(s64 next_time, std::optional<s64> one_shot_time) {
 void CoreTiming::ClearPendingEvents() {
     std::scoped_lock lock{advance_lock, basic_lock};
     event_queue.clear();
+    single_event_active = false;
+    tracked_single_type = nullptr;
+    current_wait_target = (std::numeric_limits<s64>::max)();
     event.Set();
 }
 
@@ -244,6 +276,7 @@ std::atomic<s64> g_pause_start_time{};
 } // Anonymous namespace
 
 void CoreTiming::Pause(bool is_paused) {
+    RefreshFastClockMode();
     if (is_paused && !paused) {
         g_pause_start_time = GetGlobalTimeNs().count();
     }
@@ -260,6 +293,7 @@ void CoreTiming::Pause(bool is_paused) {
 }
 
 void CoreTiming::SyncPause(bool is_paused) {
+    RefreshFastClockMode();
     if (is_paused == paused && paused_set == paused) {
         return;
     }
@@ -290,51 +324,162 @@ bool CoreTiming::HasPendingEvents() const {
 
 void CoreTiming::ScheduleEvent(std::chrono::nanoseconds ns_into_future,
                                const std::shared_ptr<EventType>& event_type, bool absolute_time) {
+    bool need_wake = false;
     {
         std::scoped_lock scope{basic_lock};
         const auto next_time{absolute_time ? ns_into_future : GetGlobalTimeNs() + ns_into_future};
+        const s64 next_ns = next_time.count();
 
-        auto h{event_queue.emplace(Event{next_time.count(), event_fifo_id++, event_type, 0})};
+        if (tracked_single_type == event_type.get()) {
+            // Multiple entries for this type may now exist; disable the O(1) single-handle cache.
+            tracked_single_type = nullptr;
+            single_event_active = false;
+        }
+        auto h{event_queue.emplace(Event{next_ns, event_fifo_id++, event_type, 0})};
         (*h).handle = h;
+
+        const s64 slack = host_spin_env == 0 ? 0 : MaxOneShotMarginNs;
+        const s64 wake_at = next_ns > (std::numeric_limits<s64>::min)() + slack ? next_ns - slack : next_ns;
+        if (is_multicore && t_active_timing != this && wake_at < current_wait_target) {
+            current_wait_target = (std::min)(current_wait_target, next_ns);
+            need_wake = true;
+        }
     }
 
-    event.Set();
+    if (need_wake) {
+        event.Set();
+    }
+}
+
+void CoreTiming::RescheduleEvent(std::chrono::nanoseconds ns_into_future,
+                                 const std::shared_ptr<EventType>& event_type, bool absolute_time) {
+    bool need_wake = false;
+    {
+        std::scoped_lock scope{basic_lock};
+        const auto next_time{absolute_time ? ns_into_future : GetGlobalTimeNs() + ns_into_future};
+        const s64 next_ns = next_time.count();
+
+        if (tracked_single_type == event_type.get()) {
+            if (single_event_active) {
+                event_queue.update(single_event_handle,
+                                   Event{next_ns, event_fifo_id++, event_type, 0, single_event_handle});
+            } else {
+                auto h{event_queue.emplace(Event{next_ns, event_fifo_id++, event_type, 0})};
+                (*h).handle = h;
+                single_event_handle = h;
+                single_event_active = true;
+            }
+        } else {
+            std::array<heap_t::handle_type, 16> stack_remove;
+            size_t stack_count = 0;
+            std::vector<heap_t::handle_type> heap_remove;
+            for (auto itr = event_queue.begin(); itr != event_queue.end(); ++itr) {
+                if (itr->type.lock().get() == event_type.get()) {
+                    if (stack_count < stack_remove.size()) {
+                        stack_remove[stack_count++] = itr->handle;
+                    } else {
+                        heap_remove.push_back(itr->handle);
+                    }
+                }
+            }
+            for (size_t i = 0; i < stack_count; ++i) {
+                event_queue.erase(stack_remove[i]);
+            }
+            for (auto& h : heap_remove) {
+                event_queue.erase(h);
+            }
+            auto h{event_queue.emplace(Event{next_ns, event_fifo_id++, event_type, 0})};
+            (*h).handle = h;
+            if (tracked_single_type == nullptr) {
+                tracked_single_type = event_type.get();
+                single_event_handle = h;
+                single_event_active = true;
+            }
+        }
+
+        const s64 slack = host_spin_env == 0 ? 0 : MaxOneShotMarginNs;
+        const s64 wake_at = next_ns > (std::numeric_limits<s64>::min)() + slack ? next_ns - slack : next_ns;
+        if (is_multicore && t_active_timing != this && wake_at < current_wait_target) {
+            current_wait_target = (std::min)(current_wait_target, next_ns);
+            need_wake = true;
+        }
+    }
+
+    if (need_wake) {
+        event.Set();
+    }
 }
 
 void CoreTiming::ScheduleLoopingEvent(std::chrono::nanoseconds start_time,
                                       std::chrono::nanoseconds resched_time,
                                       const std::shared_ptr<EventType>& event_type,
                                       bool absolute_time) {
+    bool need_wake = false;
     {
         std::scoped_lock scope{basic_lock};
         const auto next_time{absolute_time ? start_time : GetGlobalTimeNs() + start_time};
+        const s64 next_ns = next_time.count();
 
+        if (tracked_single_type == event_type.get()) {
+            tracked_single_type = nullptr;
+            single_event_active = false;
+        }
         auto h{event_queue.emplace(
-            Event{next_time.count(), event_fifo_id++, event_type, resched_time.count()})};
+            Event{next_ns, event_fifo_id++, event_type, resched_time.count()})};
         (*h).handle = h;
+
+        if (is_multicore && t_active_timing != this && next_ns < current_wait_target) {
+            current_wait_target = next_ns;
+            need_wake = true;
+        }
     }
 
-    event.Set();
+    if (need_wake) {
+        event.Set();
+    }
 }
 
 void CoreTiming::UnscheduleEvent(const std::shared_ptr<EventType>& event_type,
                                  UnscheduleEventType type) {
+    if (!event_type) {
+        return;
+    }
     {
         std::scoped_lock lk{basic_lock};
 
-        std::vector<heap_t::handle_type> to_remove;
-        for (auto itr = event_queue.begin(); itr != event_queue.end(); itr++) {
-            const Event& e = *itr;
-            if (e.type.lock().get() == event_type.get()) {
-                to_remove.push_back(itr->handle);
+        if (tracked_single_type == event_type.get()) {
+            if (single_event_active) {
+                event_queue.erase(single_event_handle);
+                single_event_active = false;
             }
-        }
+            if (type == UnscheduleEventType::Wait) {
+                tracked_single_type = nullptr;
+            }
+            event_type->sequence_number++;
+        } else {
+            std::array<heap_t::handle_type, 16> stack_remove;
+            size_t stack_count = 0;
+            std::vector<heap_t::handle_type> heap_remove;
+            for (auto itr = event_queue.begin(); itr != event_queue.end(); ++itr) {
+                const Event& e = *itr;
+                if (e.type.lock().get() == event_type.get()) {
+                    if (stack_count < stack_remove.size()) {
+                        stack_remove[stack_count++] = itr->handle;
+                    } else {
+                        heap_remove.push_back(itr->handle);
+                    }
+                }
+            }
 
-        for (auto& h : to_remove) {
-            event_queue.erase(h);
-        }
+            for (size_t i = 0; i < stack_count; ++i) {
+                event_queue.erase(stack_remove[i]);
+            }
+            for (auto& h : heap_remove) {
+                event_queue.erase(h);
+            }
 
-        event_type->sequence_number++;
+            event_type->sequence_number++;
+        }
     }
 
     // Force any in-progress events to finish
@@ -364,7 +509,7 @@ void CoreTiming::ResetTicks() {
     downcount = MAX_SLICE_LENGTH;
 }
 
-u64 CoreTiming::GetClockTicks() const {
+LICHII_COLD_NO_INLINE u64 CoreTiming::GetClockTicksSlow() const noexcept {
     u64 fres = is_multicore ? Common::g_wall_clock.GetCNTPCT() : Common::g_wall_clock.CPUTickToGuestCNTPCT(cpu_ticks);
     if (const u32 target = CpuClockTargetMhz(Settings::values.cpu_clock.GetValue());
         target != CPU_CLOCK_BASE_MHZ) {
@@ -389,6 +534,7 @@ std::optional<s64> CoreTiming::Advance() {
 }
 
 CoreTiming::NextEvents CoreTiming::AdvanceEvents() {
+    RefreshFastClockMode();
     std::scoped_lock lock{advance_lock, basic_lock};
     global_timer = GetGlobalTimeNs().count();
 
@@ -407,6 +553,9 @@ CoreTiming::NextEvents CoreTiming::AdvanceEvents() {
             }
 
             if (evt.reschedule_time == 0) {
+                if (single_event_active && evt.handle == single_event_handle) {
+                    single_event_active = false;
+                }
                 event_queue.pop();
 
                 basic_lock.unlock();
@@ -450,6 +599,9 @@ CoreTiming::NextEvents CoreTiming::AdvanceEvents() {
                                                      next_schedule_time, evt.handle});
             }
         } else {
+            if (single_event_active && evt.handle == single_event_handle) {
+                single_event_active = false;
+            }
             event_queue.pop();
         }
 
@@ -457,9 +609,12 @@ CoreTiming::NextEvents CoreTiming::AdvanceEvents() {
     }
 
     if (event_queue.empty()) {
+        current_wait_target = (std::numeric_limits<s64>::max)();
         return {};
     }
-    NextEvents next{.next = event_queue.top().time, .one_shot = std::nullopt};
+    const s64 top_time = event_queue.top().time;
+    current_wait_target = top_time;
+    NextEvents next{.next = top_time, .one_shot = std::nullopt};
     for (const Event& e : event_queue) {
         if (e.reschedule_time == 0 && (!next.one_shot || e.time < *next.one_shot)) {
             next.one_shot = e.time;

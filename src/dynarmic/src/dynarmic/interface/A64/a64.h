@@ -88,6 +88,10 @@ public:
     /// Modify all general-purpose registers.
     void SetRegisters(const std::array<std::uint64_t, 31>& value);
 
+    /// Direct pointer access to general-purpose registers (x0..x30).
+    std::uint64_t* RegistersData() noexcept;
+    const std::uint64_t* RegistersData() const noexcept;
+
     /// Read floating point and SIMD register.
     Vector GetVector(std::size_t index) const;
     /// Modify floating point and SIMD register.
@@ -97,6 +101,10 @@ public:
     std::array<Vector, 32> GetVectors() const;
     /// Modify all floating point and SIMD registers.
     void SetVectors(const std::array<Vector, 32>& value);
+
+    /// Direct pointer access to floating point and SIMD registers (64 x u64).
+    std::uint64_t* VectorsData() noexcept;
+    const std::uint64_t* VectorsData() const noexcept;
 
     /// View FPCR.
     std::uint32_t GetFpcr() const;
@@ -115,6 +123,15 @@ public:
 
     /// Clears exclusive state for this core.
     void ClearExclusiveState();
+
+    /// Read TPIDR_EL0 cached in JIT state.
+    std::uint64_t GetTpidrEl0() const;
+    /// Modify TPIDR_EL0 cached in JIT state.
+    void SetTpidrEl0(std::uint64_t value);
+    /// Modify TPIDRRO_EL0 cached in JIT state.
+    void SetTpidrroEl0(std::uint64_t value);
+    /// Update pointer to byte set to 1 by inlined fast SVCs (0x10 / 0x1E).
+    void SetEnteredKernelPtr(std::uint8_t* ptr);
 
     /**
      * Returns true if Jit::Run was called but hasn't returned yet.

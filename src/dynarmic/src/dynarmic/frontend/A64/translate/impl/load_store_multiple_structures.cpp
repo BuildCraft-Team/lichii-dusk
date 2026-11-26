@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: 0BSD
  */
 
+#include <array>
 #include <optional>
 
 #include "dynarmic/frontend/A64/translate/impl/impl.h"
@@ -62,45 +63,54 @@ static bool SharedDecodeAndOperation(TranslatorVisitor& v, bool wback, IR::MemOp
         address = v.X(64, Rn);
     }
 
-    IR::U64 offs = v.ir.Imm64(0);
+    u64 byte_offs = 0;
     if (selem == 1) {
-        for (size_t r = 0; r < rpt; r++) {
-            const Vec tt = static_cast<Vec>((VecNumber(Vt) + r) % 32);
-            if (memop == IR::MemOp::LOAD) {
-                const IR::UAnyU128 vec = v.Mem(v.ir.Add(address, offs), ebytes * elements, IR::AccType::VEC);
-                v.V_scalar(datasize, tt, vec);
-            } else {
-                const IR::UAnyU128 vec = v.V_scalar(datasize, tt);
-                v.Mem(v.ir.Add(address, offs), ebytes * elements, IR::AccType::VEC, vec);
+        if (memop == IR::MemOp::LOAD) {
+            std::array<IR::UAnyU128, 4> loaded{};
+            for (size_t r = 0; r < rpt; r++) {
+                const IR::U64 elem_addr = (byte_offs == 0) ? address : IR::U64{v.ir.Add(address, v.ir.Imm64(byte_offs))};
+                loaded[r] = v.Mem(elem_addr, ebytes * elements, IR::AccType::VEC);
+                byte_offs += ebytes * elements;
             }
-            offs = v.ir.Add(offs, v.ir.Imm64(ebytes * elements));
+            for (size_t r = 0; r < rpt; r++) {
+                const Vec tt = static_cast<Vec>((VecNumber(Vt) + r) % 32);
+                v.V_scalar(datasize, tt, loaded[r]);
+            }
+        } else {
+            for (size_t r = 0; r < rpt; r++) {
+                const Vec tt = static_cast<Vec>((VecNumber(Vt) + r) % 32);
+                const IR::U64 elem_addr = (byte_offs == 0) ? address : IR::U64{v.ir.Add(address, v.ir.Imm64(byte_offs))};
+                const IR::UAnyU128 vec = v.V_scalar(datasize, tt);
+                v.Mem(elem_addr, ebytes * elements, IR::AccType::VEC, vec);
+                byte_offs += ebytes * elements;
+            }
         }
     } else {
         for (size_t e = 0; e < elements; e++) {
             for (size_t s = 0; s < selem; s++) {
                 const Vec tt = static_cast<Vec>((VecNumber(Vt) + s) % 32);
+                const IR::U64 elem_addr = (byte_offs == 0) ? address : IR::U64{v.ir.Add(address, v.ir.Imm64(byte_offs))};
                 if (memop == IR::MemOp::LOAD) {
-                    const IR::UAny elem = v.Mem(v.ir.Add(address, offs), ebytes, IR::AccType::VEC);
+                    const IR::UAny elem = v.Mem(elem_addr, ebytes, IR::AccType::VEC);
                     const IR::U128 vec = v.ir.VectorSetElement(esize, v.V(datasize, tt), e, elem);
                     v.V(datasize, tt, vec);
                 } else {
                     const IR::UAny elem = v.ir.VectorGetElement(esize, v.V(datasize, tt), e);
-                    v.Mem(v.ir.Add(address, offs), ebytes, IR::AccType::VEC, elem);
+                    v.Mem(elem_addr, ebytes, IR::AccType::VEC, elem);
                 }
-                offs = v.ir.Add(offs, v.ir.Imm64(ebytes));
+                byte_offs += ebytes;
             }
         }
     }
 
     if (wback) {
-        if (*Rm != Reg::SP) {
-            offs = v.X(64, *Rm);
-        }
+        const IR::U64 wb_offs = (*Rm != Reg::SP) ? IR::U64{v.X(64, *Rm)} : v.ir.Imm64(byte_offs);
+        const IR::U64 wb_addr = v.ir.Add(address, wb_offs);
 
         if (Rn == Reg::SP) {
-            v.SP(64, v.ir.Add(address, offs));
+            v.SP(64, wb_addr);
         } else {
-            v.X(64, Rn, v.ir.Add(address, offs));
+            v.X(64, Rn, wb_addr);
         }
     }
 

@@ -166,14 +166,48 @@ constexpr bool IsExclusiveMemoryWrite(const Opcode op) noexcept {
     }
 }
 
+/// @brief Determines whether or not this instruction performs a native LSE atomic read-modify-write.
+constexpr bool IsAtomicMemoryOp(const Opcode op) noexcept {
+    switch (op) {
+    case Opcode::A64AtomicAdd8:
+    case Opcode::A64AtomicAdd16:
+    case Opcode::A64AtomicAdd32:
+    case Opcode::A64AtomicAdd64:
+    case Opcode::A64AtomicSwap8:
+    case Opcode::A64AtomicSwap16:
+    case Opcode::A64AtomicSwap32:
+    case Opcode::A64AtomicSwap64:
+    case Opcode::A64AtomicClear8:
+    case Opcode::A64AtomicClear16:
+    case Opcode::A64AtomicClear32:
+    case Opcode::A64AtomicClear64:
+    case Opcode::A64AtomicSet8:
+    case Opcode::A64AtomicSet16:
+    case Opcode::A64AtomicSet32:
+    case Opcode::A64AtomicSet64:
+    case Opcode::A64AtomicEor8:
+    case Opcode::A64AtomicEor16:
+    case Opcode::A64AtomicEor32:
+    case Opcode::A64AtomicEor64:
+    case Opcode::A64AtomicCompareAndSwap8:
+    case Opcode::A64AtomicCompareAndSwap16:
+    case Opcode::A64AtomicCompareAndSwap32:
+    case Opcode::A64AtomicCompareAndSwap64:
+        return true;
+
+    default:
+        return false;
+    }
+}
+
 /// @brief Determines whether or not this instruction performs any kind of memory read.
 constexpr bool IsMemoryRead(const Opcode op) noexcept {
-    return IsSharedMemoryRead(op) || IsExclusiveMemoryRead(op);
+    return IsSharedMemoryRead(op) || IsExclusiveMemoryRead(op) || IsAtomicMemoryOp(op);
 }
 
 /// @brief Determines whether or not this instruction performs any kind of memory write.
 constexpr bool IsMemoryWrite(const Opcode op) noexcept {
-    return IsSharedMemoryWrite(op) || IsExclusiveMemoryWrite(op);
+    return IsSharedMemoryWrite(op) || IsExclusiveMemoryWrite(op) || IsAtomicMemoryOp(op);
 }
 
 /// @brief Determines whether or not this instruction performs any kind of memory access.
@@ -571,7 +605,8 @@ constexpr bool AltersExclusiveState(const Opcode op) noexcept {
     return op == Opcode::A32ClearExclusive
         || op == Opcode::A64ClearExclusive
         || IsExclusiveMemoryRead(op)
-        || IsExclusiveMemoryWrite(op);
+        || IsExclusiveMemoryWrite(op)
+        || IsAtomicMemoryOp(op);
 }
 
 /// @brief Determines whether or not this instruction accesses a coprocessor.

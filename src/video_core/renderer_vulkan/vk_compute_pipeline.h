@@ -64,6 +64,37 @@ public:
 
     using BindCommand = std::function<void(vk::CommandBuffer)>;
 
+    /// Trivially-destructible pending compute bind fused with DispatchCompute's barrier + dispatch
+    /// into a single CommandChunk.
+    struct PendingComputeBind {
+        enum class Mode : u8 {
+            None = 0,
+            DescriptorBuffer = 1,
+            PushDescriptor = 2,
+            DescriptorSet = 3,
+        };
+
+        ComputePipeline* pipeline_obj{nullptr};
+        VkPipeline pipeline{VK_NULL_HANDLE};
+        VkPipelineLayout layout{VK_NULL_HANDLE};
+        VkDescriptorUpdateTemplate update_template{VK_NULL_HANDLE};
+        union {
+            VkDeviceSize descriptor_buffer_offset{};
+            const void* descriptor_data;
+        };
+        VkDescriptorBufferBindingInfoEXT desc_buf_binding_info{};
+        std::array<u32, Shader::Backend::SPIRV::NUM_TEXTURE_AND_IMAGE_SCALING_WORDS>
+            rescaling_words{};
+        Mode mode{Mode::None};
+        bool bind_pipeline{false};
+        bool bind_descriptor_buffer{false};
+        bool push_rescaling{false};
+        bool update_push_descriptors{false};
+        bool needs_post_copy_barrier{false};
+        bool active{false};
+    };
+    static_assert(std::is_trivially_destructible_v<PendingComputeBind>);
+
     enum class ConfigureResult {
         Ready,
         Failed,
@@ -79,7 +110,10 @@ public:
                                             TextureCacheRuntime& texture_runtime,
                                             PipelineCache& pipelines,
                                             std::optional<ByteAddressedShadow>& shadow,
-                                            BindCommand* deferred_bind = nullptr);
+                                            BindCommand* deferred_bind = nullptr,
+                                            PendingComputeBind* pending_bind = nullptr);
+
+    void ExecutePendingBind(vk::CommandBuffer cmdbuf, const PendingComputeBind& bind);
 
     /// Whether the bindings fit an Ocarina upscale pass: one written image, no other writes.
     [[nodiscard]] bool CanReplaceOcarinaUpscale() const;
@@ -90,6 +124,10 @@ public:
 
     [[nodiscard]] u64 ShaderHash() const noexcept {
         return shader_hash;
+    }
+
+    [[nodiscard]] const Shader::Info& Info() const noexcept {
+        return info;
     }
 
     /// Whether the driver build has finished (or failed: then IsBound is false), so KeptSpirv() is
@@ -166,6 +204,14 @@ private:
     bool uses_push_descriptor{false};
     bool uses_descriptor_buffer{false};
     DescriptorBufferLayout descriptor_buffer_layout;
+    std::vector<DescriptorUpdateEntry> last_descriptor_payload;
+    std::vector<u8> last_descriptor_bytes;
+    VkDeviceSize last_descriptor_buffer_offset{};
+    u32 last_descriptor_buffer_chunk{};
+    u64 last_descriptor_buffer_generation{};
+    u64 last_handle_destroy_epoch{~u64{0}};
+    u64 last_push_descriptor_epoch{~u64{0}};
+    bool has_last_descriptor_buffer{false};
     DescriptorAllocator descriptor_allocator;
     VkPipelineLayout pipeline_layout{}; ///< Owned by the PipelineLayoutCache
     vk::DescriptorUpdateTemplate descriptor_update_template;

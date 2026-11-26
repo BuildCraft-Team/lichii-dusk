@@ -53,6 +53,7 @@
 #endif // ^^^ POSIX ^^^
 
 #include <algorithm>
+#include <bit>
 #include <cstdio>
 #include <cstdlib>
 #include <mutex>
@@ -131,12 +132,145 @@ static void GetFuncAddress(Common::DynamicLibrary& dll, const char* name, T& pfn
 
 class HostMemory::Impl {
 public:
+    static constexpr size_t CommitGranuleShift = 21; // 2 MiB on-demand commit granules
+
+    struct ActiveBackingRegion {
+        uintptr_t begin;
+        uintptr_t end;
+        Impl* impl;
+    };
+
+    inline static SRWLOCK g_backing_regions_lock = SRWLOCK_INIT;
+    inline static std::vector<ActiveBackingRegion> g_backing_regions;
+    inline static std::once_flag g_backing_veh_once;
+
+    static LONG WINAPI BackingCommitFaultHandler(PEXCEPTION_POINTERS info) {
+        if (info->ExceptionRecord->ExceptionCode != EXCEPTION_ACCESS_VIOLATION) {
+            return EXCEPTION_CONTINUE_SEARCH;
+        }
+        // Only handle data reads (0) and writes (1); never handle DEP execute faults (8).
+        const ULONG_PTR access_type = info->ExceptionRecord->ExceptionInformation[0];
+        if (access_type != 0 && access_type != 1) {
+            return EXCEPTION_CONTINUE_SEARCH;
+        }
+        const uintptr_t fault_addr =
+            static_cast<uintptr_t>(info->ExceptionRecord->ExceptionInformation[1]);
+
+        AcquireSRWLockShared(&g_backing_regions_lock);
+        Impl* matched_impl = nullptr;
+        size_t fault_offset = 0;
+        for (const auto& r : g_backing_regions) {
+            if (fault_addr >= r.begin && fault_addr < r.end) {
+                matched_impl = r.impl;
+                fault_offset = fault_addr - r.begin;
+                break;
+            }
+        }
+        if (matched_impl == nullptr) {
+            ReleaseSRWLockShared(&g_backing_regions_lock);
+            return EXCEPTION_CONTINUE_SEARCH;
+        }
+
+        bool committed_new = false;
+        // Commit at least 64 bytes from fault_offset so wide unaligned accesses spanning a 2 MiB
+        // granule boundary commit both granules atomically.
+        const bool ok = matched_impl->EnsureCommitted(fault_offset, 64, &committed_new);
+        ReleaseSRWLockShared(&g_backing_regions_lock);
+        if (!ok) {
+            return EXCEPTION_CONTINUE_SEARCH;
+        }
+        if (!committed_new) {
+            // Another thread may have concurrently committed the granule; verify it is now
+            // committed RW to prevent any hypothetical infinite fault loop.
+            MEMORY_BASIC_INFORMATION mbi{};
+            if (VirtualQuery(reinterpret_cast<const void*>(fault_addr), &mbi, sizeof(mbi)) !=
+                    sizeof(mbi) ||
+                mbi.State != MEM_COMMIT ||
+                (mbi.Protect & (PAGE_READWRITE | PAGE_EXECUTE_READWRITE)) == 0) {
+                return EXCEPTION_CONTINUE_SEARCH;
+            }
+        }
+        return EXCEPTION_CONTINUE_EXECUTION;
+    }
+
+    static void RegisterBackingRegion(uintptr_t begin, size_t size, Impl* impl) {
+        std::call_once(g_backing_veh_once, [] {
+            // Tail-registered (First=0) so Dynarmic's fastmem VEH always runs first.
+            AddVectoredExceptionHandler(0, BackingCommitFaultHandler);
+        });
+        AcquireSRWLockExclusive(&g_backing_regions_lock);
+        g_backing_regions.push_back({begin, begin + size, impl});
+        ReleaseSRWLockExclusive(&g_backing_regions_lock);
+    }
+
+    static void UnregisterBackingRegion(Impl* impl) {
+        AcquireSRWLockExclusive(&g_backing_regions_lock);
+        std::erase_if(g_backing_regions,
+                      [impl](const ActiveBackingRegion& r) { return r.impl == impl; });
+        ReleaseSRWLockExclusive(&g_backing_regions_lock);
+    }
+
     explicit Impl(size_t backing_size_, size_t virtual_size_)
         : backing_size{backing_size_}
         , virtual_size{virtual_size_}
         , process{GetCurrentProcess()}
         , kernelbase_dll("Kernelbase")
     {}
+
+    bool EnsureCommitted(size_t offset, size_t length, bool* out_committed_new = nullptr) {
+        if (out_committed_new != nullptr) {
+            *out_committed_new = false;
+        }
+        if (!sec_reserve || length == 0 || offset >= backing_size) {
+            return true;
+        }
+        const size_t end = (std::min)(offset + length, backing_size);
+        const size_t first_g = offset >> CommitGranuleShift;
+        const size_t last_g = (end - 1) >> CommitGranuleShift;
+        // Fast lock-free bitmap check: return immediately if every granule is already committed.
+        bool any_uncommitted = false;
+        for (size_t g = first_g; g <= last_g; ++g) {
+            if ((committed_bitmap[g >> 6].load(std::memory_order_acquire) & (u64{1} << (g & 63))) ==
+                0) {
+                any_uncommitted = true;
+                break;
+            }
+        }
+        if (!any_uncommitted) [[likely]] {
+            return true;
+        }
+        // Commit contiguous runs of uncommitted granules in one VirtualAlloc syscall.
+        std::scoped_lock lk{commit_mutex};
+        for (size_t g = first_g; g <= last_g;) {
+            if ((committed_bitmap[g >> 6].load(std::memory_order_relaxed) & (u64{1} << (g & 63))) !=
+                0) {
+                ++g;
+                continue;
+            }
+            size_t run_end = g + 1;
+            while (run_end <= last_g &&
+                   (committed_bitmap[run_end >> 6].load(std::memory_order_relaxed) &
+                    (u64{1} << (run_end & 63))) == 0) {
+                ++run_end;
+            }
+            const size_t run_off = g << CommitGranuleShift;
+            const size_t run_len =
+                (std::min)(run_end << CommitGranuleShift, backing_size) - run_off;
+            if (!VirtualAlloc(backing_base + run_off, run_len, MEM_COMMIT, PAGE_READWRITE)) {
+                LOG_CRITICAL(HW_Memory, "Failed to commit backing [{:#x}, +{:#x}): err {}", run_off,
+                             run_len, GetLastError());
+                return false;
+            }
+            for (size_t k = g; k < run_end; ++k) {
+                committed_bitmap[k >> 6].fetch_or(u64{1} << (k & 63), std::memory_order_release);
+            }
+            if (out_committed_new != nullptr) {
+                *out_committed_new = true;
+            }
+            g = run_end;
+        }
+        return true;
+    }
 
     bool Init() {
         if (allocation_test_control) {
@@ -159,11 +293,38 @@ public:
             return false;
         }
 
-        // Allocate backing file map. SEC_COMMIT charges all of it to the commit limit up front, and
-        // when the free commit is only just above its size the call fails with
-        // ERROR_NO_SYSTEM_RESOURCES without growing a system-managed page file. The emulator then
-        // runs the whole session without fastmem (Ocarina of Time: 20-25% fewer fps). A private
-        // commit of the same size does grow the page file, so make one, release it and try again.
+        // SEC_RESERVE reserves the pagefile-backed section with 0 MiB upfront Windows commit
+        // charge. Granules are committed on demand via VirtualAlloc(..., MEM_COMMIT,
+        // PAGE_READWRITE) in EnsureCommitted(), saving ~6-8 GiB of commit on 12+2 GiB Switch 2
+        // titles. Set EDEN_SEC_RESERVE=0 to revert to upfront SEC_COMMIT.
+        static const bool allow_sec_reserve = [] {
+            const char* value = std::getenv("EDEN_SEC_RESERVE");
+            return value == nullptr || value[0] != '0';
+        }();
+        if (allow_sec_reserve) {
+            backing_handle = pfn_CreateFileMapping2(
+                INVALID_HANDLE_VALUE, nullptr, FILE_MAP_WRITE | FILE_MAP_READ, PAGE_READWRITE,
+                SEC_RESERVE, backing_size, nullptr, nullptr, 0);
+            if (backing_handle) {
+                sec_reserve = true;
+                const size_t num_commit_granules =
+                    Common::DivCeil(backing_size, size_t{1} << CommitGranuleShift);
+                committed_bitmap_words = Common::DivCeil(num_commit_granules, size_t{64});
+                committed_bitmap = std::make_unique<std::atomic<u64>[]>(committed_bitmap_words);
+                for (size_t i = 0; i < committed_bitmap_words; ++i) {
+                    committed_bitmap[i].store(0, std::memory_order_relaxed);
+                }
+            } else {
+                LOG_WARNING(HW_Memory,
+                            "SEC_RESERVE CreateFileMapping2 failed for {} MiB (error {}), falling "
+                            "back to SEC_COMMIT",
+                            backing_size >> 20, GetLastError());
+            }
+        }
+
+        // Fallback / SEC_COMMIT path: SEC_COMMIT charges all of it to the commit limit up front,
+        // and when free commit is tight it can fail without growing a system-managed page file. A
+        // private commit of the same size grows the page file, so probe, release and retry.
         for (int attempt = 1; attempt <= BackingAttempts && !backing_handle; ++attempt) {
             backing_handle = pfn_CreateFileMapping2(INVALID_HANDLE_VALUE, nullptr, FILE_MAP_WRITE | FILE_MAP_READ, PAGE_READWRITE, SEC_COMMIT, backing_size, nullptr, nullptr, 0);
             if (backing_handle) {
@@ -209,6 +370,12 @@ public:
             Release();
             LOG_CRITICAL(HW_Memory, "Failed to reserve {} GiB of virtual memory", virtual_size >> 30);
             return false;
+        }
+        if (sec_reserve) {
+            RegisterBackingRegion(reinterpret_cast<uintptr_t>(backing_base), backing_size, this);
+            registered_backing_veh = true;
+            LOG_INFO(HW_Memory, "Reserved {} MiB of backing memory on demand (SEC_RESERVE)",
+                     backing_size >> 20);
         }
         return true;
     }
@@ -318,6 +485,10 @@ public:
 private:
     /// Release all resources in the object
     void Release() {
+        if (registered_backing_veh) {
+            UnregisterBackingRegion(this);
+            registered_backing_veh = false;
+        }
         if (!placeholders.empty()) {
             for (const auto& placeholder : placeholders) {
                 if (!pfn_UnmapViewOfFile2(process, virtual_base + placeholder.lower(),
@@ -424,9 +595,21 @@ private:
     }
 
     void MapView(size_t virtual_offset, size_t host_offset, size_t length) {
+        if (sec_reserve) {
+            EnsureCommitted(host_offset, length);
+        }
         if (!pfn_MapViewOfFile3(backing_handle, process, virtual_base + virtual_offset, host_offset,
                                 length, MEM_REPLACE_PLACEHOLDER, PAGE_READWRITE, nullptr, 0)) {
             LOG_CRITICAL(HW_Memory, "Failed to map placeholder");
+            return;
+        }
+        if (sec_reserve) {
+            // Mark the newly mapped view's VAD PTEs committed so VirtualProtect succeeds without
+            // ERROR_INVALID_ADDRESS; Windows shares section commit with the backing prototype PTEs.
+            if (!VirtualAlloc(virtual_base + virtual_offset, length, MEM_COMMIT, PAGE_READWRITE)) {
+                LOG_CRITICAL(HW_Memory, "Failed to commit mapped view [{:#x}, +{:#x}): err {}",
+                             virtual_offset, length, GetLastError());
+            }
         }
     }
 
@@ -477,6 +660,12 @@ private:
     std::mutex placeholder_mutex;                                 ///< Mutex for placeholders
     boost::icl::separate_interval_set<size_t> placeholders;       ///< Mapped placeholders
     ::Common::unordered_map<size_t, size_t> placeholder_host_pointers; ///< Placeholder backing offset
+
+    bool sec_reserve{false};
+    bool registered_backing_veh{false};
+    std::mutex commit_mutex;
+    std::unique_ptr<std::atomic<u64>[]> committed_bitmap;
+    size_t committed_bitmap_words{0};
 };
 
 #elif defined(__OPENORBIS__) || defined(__managarm__)
@@ -1189,26 +1378,43 @@ std::pair<size_t, size_t> HostMemory::TrimZeroPages() const {
     const auto backing_begin = reinterpret_cast<uintptr_t>(backing_base);
     const auto view_begin = reinterpret_cast<uintptr_t>(impl ? impl->virtual_base : nullptr);
     const size_t view_size = impl ? impl->virtual_size : 0;
-    std::vector<uintptr_t> backing_pages;
+    constexpr size_t PageShift = 12;
+    static_assert((size_t{1} << PageShift) == PageAlignment);
+    // 1 bit per 4 KiB backing page (384 KiB for 12 GiB backing) for O(1) resident lookup during
+    // the view-page scan instead of millions of binary searches across backing_pages.
+    const size_t total_backing_pages = Common::DivCeil(backing_size, PageAlignment);
+    std::vector<u64> backing_resident(Common::DivCeil(total_backing_pages, size_t{64}), 0);
     std::vector<uintptr_t> view_pages;
+    view_pages.reserve(count / 4);
+    size_t backing_page_count = 0;
     for (size_t i = 1; i <= count; ++i) {
         const uintptr_t page = entries[i] & ~uintptr_t{PageAlignment - 1};
         if (page - backing_begin < backing_size) {
-            backing_pages.push_back(page);
+            const size_t page_idx = (page - backing_begin) >> PageShift;
+            const u64 bit = u64{1} << (page_idx & 63);
+            if ((backing_resident[page_idx >> 6] & bit) == 0) {
+                backing_resident[page_idx >> 6] |= bit;
+                ++backing_page_count;
+            }
         } else if (view_begin != 0 && page - view_begin < view_size) {
             view_pages.push_back(page);
         }
     }
-    std::sort(backing_pages.begin(), backing_pages.end());
     // Pages are only ever read through the backing, which stays mapped and writable: a view page
     // can be unmapped or protected by a guest thread meanwhile. Trimming keeps the contents, so a
     // write that lands after the check costs a soft fault and nothing else.
     std::vector<uintptr_t> trim;
     size_t zero_bytes = 0;
-    for (const uintptr_t page : backing_pages) {
-        if (IsZeroPage(reinterpret_cast<const u8*>(page))) {
-            trim.push_back(page);
-            zero_bytes += PageAlignment;
+    for (size_t word_idx = 0; word_idx < backing_resident.size(); ++word_idx) {
+        u64 bits = backing_resident[word_idx];
+        while (bits != 0) {
+            const size_t bit = static_cast<size_t>(std::countr_zero(bits));
+            bits &= bits - 1;
+            const uintptr_t page = backing_begin + (((word_idx << 6) | bit) << PageShift);
+            if (IsZeroPage(reinterpret_cast<const u8*>(page))) {
+                trim.push_back(page);
+                zero_bytes += PageAlignment;
+            }
         }
     }
     // The views behind each run of resident view pages (2 MiB at most) are looked up under one
@@ -1230,18 +1436,19 @@ std::pair<size_t, size_t> HostMemory::TrimZeroPages() const {
         i = j;
         for (const auto& run : runs) {
             for (size_t offset = 0; offset < run.length; offset += PageAlignment) {
-                if (run.backing_offset + offset >= backing_size) {
+                const size_t backing_offset = run.backing_offset + offset;
+                if (backing_offset >= backing_size) {
                     break;
                 }
                 const uintptr_t page = view_begin + run.virtual_offset + offset;
-                const uintptr_t backing_page = backing_begin + run.backing_offset + offset;
+                const uintptr_t backing_page = backing_begin + backing_offset;
                 if (IsZeroPage(reinterpret_cast<const u8*>(backing_page))) {
                     trim.push_back(page);
                     zero_bytes += PageAlignment;
                 }
                 // Reading it put the backing page in the working set: take it out again.
-                if (!std::binary_search(backing_pages.begin(), backing_pages.end(),
-                                        backing_page)) {
+                const size_t page_idx = backing_offset >> PageShift;
+                if ((backing_resident[page_idx >> 6] & (u64{1} << (page_idx & 63))) == 0) {
                     trim.push_back(backing_page);
                 }
             }
@@ -1269,7 +1476,7 @@ std::pair<size_t, size_t> HostMemory::TrimZeroPages() const {
         unlock(trim[i], trim[j - 1] + PageAlignment);
         i = j;
     }
-    return {(backing_pages.size() + view_pages.size()) * PageAlignment, zero_bytes};
+    return {(backing_page_count + view_pages.size()) * PageAlignment, zero_bytes};
 #else
     return {0, 0};
 #endif
@@ -1323,6 +1530,11 @@ void HostMemory::MarkUsed(size_t physical_offset, size_t length) {
     if (length == 0) {
         return;
     }
+#ifdef _WIN32
+    if (impl != nullptr) {
+        impl->EnsureCommitted(physical_offset, length);
+    }
+#endif
     const size_t last = (physical_offset + length - 1) >> GranuleShift;
     for (size_t index = physical_offset >> GranuleShift; index <= last; ++index) {
         if ((granules[index].load(std::memory_order_relaxed) & GranuleUsed) == 0) {

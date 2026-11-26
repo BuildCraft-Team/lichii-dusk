@@ -205,6 +205,13 @@ public:
     explicit HLERequestContext(Kernel::KernelCore& kernel, Core::Memory::Memory& memory, Kernel::KServerSession* session, Kernel::KThread* thread);
     ~HLERequestContext();
 
+    /// Releases per-request references and descriptors while keeping heap buffers for reuse.
+    void ReleaseRequest();
+
+    /// Rebinds a released/idle context for a new HLE request on the same session.
+    void ResetForRequest(Core::Memory::Memory& memory, Kernel::KServerSession* session,
+                         Kernel::KThread* thread);
+
     HLERequestContext(const HLERequestContext&) = delete;
     HLERequestContext& operator=(const HLERequestContext&) = delete;
 
@@ -392,7 +399,7 @@ public:
     }
 
     [[nodiscard]] Core::Memory::Memory& GetMemory() const {
-        return memory;
+        return *memory;
     }
 
     template <typename T>
@@ -445,7 +452,7 @@ private:
     std::optional<IPC::DomainMessageHeader> domain_message_header;
     std::weak_ptr<SessionRequestManager> manager{};
     Kernel::KernelCore& kernel;
-    Core::Memory::Memory& memory;
+    Core::Memory::Memory* memory;
 
     u64 pid{};
     u32_le command{};

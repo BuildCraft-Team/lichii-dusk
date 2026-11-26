@@ -43,6 +43,9 @@ public:
     /// Yields control from Fiber 'from' to Fiber 'to'
     /// Fiber 'from' must be the currently running fiber.
     static void YieldTo(std::weak_ptr<Fiber> weak_from, Fiber& to);
+    /// Fast path yielding from 'from' to 'to' without shared_ptr/weak_ptr refcount traffic.
+    /// Caller must guarantee both fibers remain alive across the transfer.
+    static void YieldToFast(Fiber& from, Fiber& to) noexcept;
     [[nodiscard]] static std::shared_ptr<Fiber> ThreadToFiber();
     void SetRewindPoint(std::function<void()>&& rewind_func);
     /// Only call from main thread's fiber

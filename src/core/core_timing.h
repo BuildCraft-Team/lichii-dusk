@@ -76,9 +76,7 @@ public:
     void ClearPendingEvents();
 
     /// Sets if emulation is multicore or single core, must be set before Initialize
-    void SetMulticore(bool is_multicore_) {
-        is_multicore = is_multicore_;
-    }
+    void SetMulticore(bool is_multicore_);
 
     /// Pauses/Unpauses the execution of the timer thread.
     void Pause(bool is_paused);
@@ -101,6 +99,11 @@ public:
     void ScheduleEvent(std::chrono::nanoseconds ns_into_future,
                        const std::shared_ptr<EventType>& event_type, bool absolute_time = false);
 
+    /// Atomically replaces any pending single-shot entry for event_type with a new fire time.
+    /// Optimized to O(1) in-place heap update without vector allocation for KHardwareTimer.
+    void RescheduleEvent(std::chrono::nanoseconds ns_into_future,
+                         const std::shared_ptr<EventType>& event_type, bool absolute_time = false);
+
     /// Schedules an event which will automatically re-schedule itself with the given time, until
     /// unscheduled
     void ScheduleLoopingEvent(std::chrono::nanoseconds start_time,
@@ -122,7 +125,31 @@ public:
     }
 
     /// Returns the current CNTPCT tick value.
-    u64 GetClockTicks() const;
+    [[nodiscard]] inline u64 GetClockTicks() const noexcept {
+        if (fast_clock_mode.load(std::memory_order_relaxed)) [[likely]] {
+            return static_cast<u64>(Common::g_wall_clock.GetCNTPCTInline());
+        }
+        return GetClockTicksSlow();
+    }
+
+    /// Returns the current CNTPCT tick value without a leading lfence (for callers immediately
+    /// following a hardware serializing barrier such as LOCK XCHG).
+    [[nodiscard]] inline u64 GetClockTicksUnfenced() const noexcept {
+        if (fast_clock_mode.load(std::memory_order_relaxed)) [[likely]] {
+            return static_cast<u64>(Common::g_wall_clock.GetCNTPCTUnfenced());
+        }
+        return GetClockTicksSlow();
+    }
+
+    /// Cold fallback for single-core, non-base CPU clock, or sync_core_speed timing.
+    [[nodiscard]] u64 GetClockTicksSlow() const noexcept;
+
+    /// Refreshes cached fast_clock_mode flag from current timing/clock settings.
+    void RefreshFastClockMode() noexcept;
+
+    [[nodiscard]] bool IsFastClockMode() const noexcept {
+        return fast_clock_mode.load(std::memory_order_relaxed);
+    }
 
     /// Returns the current GPU tick value.
     u64 GetGPUTicks() const;
@@ -165,6 +192,10 @@ public:
     s64 timer_resolution_ns;
 #endif
     u64 event_fifo_id = 0;
+    s64 current_wait_target{(std::numeric_limits<s64>::max)()};
+    EventType* tracked_single_type{};
+    heap_t::handle_type single_event_handle{};
+    bool single_event_active{false};
     std::atomic<s64> pause_end_time{};
     /// Cycle timing
     u64 cpu_ticks{};
@@ -173,13 +204,14 @@ public:
     Common::Event pause_event{};
     std::function<void()> on_thread_init{};
     std::jthread timer_thread;
-    mutable std::mutex basic_lock;
-    std::mutex advance_lock;
+    mutable Common::NativeMutex basic_lock;
+    Common::NativeMutex advance_lock;
     std::atomic<bool> paused{};
     std::atomic<bool> paused_set{};
     std::atomic<bool> wait_set{};
     std::atomic<bool> has_started{};
     bool is_multicore{};
+    std::atomic<bool> fast_clock_mode{false};
     /// Logs the timer thread's waits once a second (EDEN_NX2_HOSTTIMING_STATS=1, or the debug
     /// server's host_timing).
     std::atomic<bool> host_wait_stats{};

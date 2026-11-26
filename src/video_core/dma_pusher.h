@@ -9,9 +9,11 @@
 #include <atomic>
 #include <condition_variable>
 #include <cstdlib>
+#include <cstring>
 #include <optional>
 #include <span>
 #include <string_view>
+#include <utility>
 #include <vector>
 #include <boost/container/small_vector.hpp>
 #include <deque>
@@ -143,9 +145,144 @@ struct CommandWordsAllocator {
     }
 };
 
+/// Uninitialized POD buffer backed by CommandWordsPool, replacing
+/// std::vector<CommandHeader, CommandWordsAllocator<CommandHeader>> so resize(n) skips
+/// zero-filling words immediately overwritten by memcpy and destruction is O(1).
+class CommandWordsBuffer final {
+public:
+    using value_type = CommandHeader;
+    using size_type = std::size_t;
+    using iterator = CommandHeader*;
+    using const_iterator = const CommandHeader*;
+
+    CommandWordsBuffer() noexcept = default;
+    ~CommandWordsBuffer() noexcept {
+        Release();
+    }
+
+    CommandWordsBuffer(CommandWordsBuffer&& other) noexcept
+        : ptr{std::exchange(other.ptr, nullptr)},
+          count{std::exchange(other.count, 0)},
+          cap{std::exchange(other.cap, 0)} {}
+
+    CommandWordsBuffer& operator=(CommandWordsBuffer&& other) noexcept {
+        if (this != &other) {
+            Release();
+            ptr = std::exchange(other.ptr, nullptr);
+            count = std::exchange(other.count, 0);
+            cap = std::exchange(other.cap, 0);
+        }
+        return *this;
+    }
+
+    CommandWordsBuffer(const CommandWordsBuffer& other) {
+        if (other.count != 0) {
+            resize(other.count);
+            std::memcpy(ptr, other.ptr, other.count * sizeof(CommandHeader));
+        }
+    }
+
+    CommandWordsBuffer& operator=(const CommandWordsBuffer& other) {
+        if (this != &other) {
+            resize(other.count);
+            if (other.count != 0) {
+                std::memcpy(ptr, other.ptr, other.count * sizeof(CommandHeader));
+            }
+        }
+        return *this;
+    }
+
+    void resize(std::size_t n) {
+        if (n > cap) {
+            Grow(n);
+        }
+        count = n;
+    }
+
+    void reserve(std::size_t n) {
+        if (n > cap) {
+            Grow(n);
+        }
+    }
+
+    void push_back(CommandHeader value) {
+        if (count == cap) {
+            Grow(cap == 0 ? 64 : cap * 2);
+        }
+        ptr[count++] = value;
+    }
+
+    void clear() noexcept {
+        count = 0;
+    }
+
+    [[nodiscard]] CommandHeader* data() noexcept {
+        return ptr;
+    }
+    [[nodiscard]] const CommandHeader* data() const noexcept {
+        return ptr;
+    }
+    [[nodiscard]] std::size_t size() const noexcept {
+        return count;
+    }
+    [[nodiscard]] std::size_t capacity() const noexcept {
+        return cap;
+    }
+    [[nodiscard]] bool empty() const noexcept {
+        return count == 0;
+    }
+    [[nodiscard]] CommandHeader& operator[](std::size_t index) noexcept {
+        return ptr[index];
+    }
+    [[nodiscard]] const CommandHeader& operator[](std::size_t index) const noexcept {
+        return ptr[index];
+    }
+    [[nodiscard]] iterator begin() noexcept {
+        return ptr;
+    }
+    [[nodiscard]] iterator end() noexcept {
+        return ptr + count;
+    }
+    [[nodiscard]] const_iterator begin() const noexcept {
+        return ptr;
+    }
+    [[nodiscard]] const_iterator end() const noexcept {
+        return ptr + count;
+    }
+
+private:
+    void Release() noexcept {
+        if (ptr != nullptr) {
+            CommandWordsPool::Deallocate(ptr, cap * sizeof(CommandHeader));
+            ptr = nullptr;
+            count = 0;
+            cap = 0;
+        }
+    }
+
+    void Grow(std::size_t new_cap) {
+        auto* const next =
+            static_cast<CommandHeader*>(CommandWordsPool::Allocate(new_cap * sizeof(CommandHeader)));
+        if (count != 0) {
+            std::memcpy(next, ptr, count * sizeof(CommandHeader));
+        }
+        if (ptr != nullptr) {
+            CommandWordsPool::Deallocate(ptr, cap * sizeof(CommandHeader));
+        }
+        ptr = next;
+        cap = new_cap;
+    }
+
+    CommandHeader* ptr{};
+    std::size_t count{};
+    std::size_t cap{};
+};
+
 struct CommandList final {
     CommandList() = default;
     explicit CommandList(std::size_t size) : command_lists(size) {}
+    CommandList(std::size_t size, boost::container::default_init_t)
+        : command_lists(size, boost::container::default_init) {}
     explicit CommandList(boost::container::small_vector<CommandHeader, 512>&& prefetch_command_list_)
         : prefetch_command_list{std::move(prefetch_command_list_)} {}
 
@@ -155,7 +292,7 @@ struct CommandList final {
     std::vector<u64> submit_hashes;
     /// The entries' words when they were submitted (NX2), each entry's at submitted_offsets[i]:
     /// executed instead of the memory, which the game may already be refilling for a later frame.
-    std::vector<CommandHeader, CommandWordsAllocator<CommandHeader>> submitted_words;
+    CommandWordsBuffer submitted_words;
     std::vector<u32> submitted_offsets;
     /// Entries (ascending) not copied when submitted, because a GPU map still queued covers them:
     /// DmaPusher::Push copies them after the map, and until then they read memory.
@@ -369,13 +506,16 @@ public:
 
     std::array<Engines::EngineInterface*, max_subchannels> subchannels{};
     std::array<Engines::EngineTypes, max_subchannels> subchannel_type;
-    /// The registers of the channel's copy engine (MaxwellDMA::RegisterCount) and its
-    /// inline-to-memory engine (KeplerMemory::Regs::NUM_REGS), as the methods sent left them
-    /// (ShadowEngineMethod): where the back's copies and uploads write.
+    /// The registers of the channel's copy engine (MaxwellDMA::RegisterCount), its
+    /// inline-to-memory engine (KeplerMemory::Regs::NUM_REGS), and its 2D destination surface
+    /// (Fermi2D::DstRegisterCount), as the methods sent left them (ShadowEngineMethod): where the
+    /// back's copies, uploads, and 2D blits write.
     static constexpr size_t DmaRegisterCount = 0x800;
     static constexpr size_t InlineToMemoryRegisterCount = 0x7f;
+    static constexpr size_t Fermi2DDstRegisterCount = 10;
     std::array<u32, DmaRegisterCount> dma_registers{};
     std::array<u32, InlineToMemoryRegisterCount> inline_to_memory_registers{};
+    std::array<u32, Fermi2DDstRegisterCount> fermi2d_dst_registers{};
 
     Engines::Puller puller;
     std::mutex sync_mutex;

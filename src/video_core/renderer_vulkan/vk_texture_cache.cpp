@@ -1602,6 +1602,7 @@ VkImageView TextureCacheRuntime::ResolveColorFeedback(const ImageView& sampled,
         color_feedback_snapshots.push_back(std::move(created));
         snapshot = &color_feedback_snapshots.back();
     }
+    FlushPendingVolumeClearIfActive();
     scheduler.RequestOutsideRenderPassOperationContext();
     snapshot->used_this_frame = true;
     snapshot->unused_frames = 0;
@@ -1847,6 +1848,7 @@ void TextureCacheRuntime::ReinterpretImage(Image& dst, Image& src,
     if (copies.empty())
         return;
 
+    FlushPendingVolumeClearIfActive();
     if (ENABLE_MSAA_RESOLVE_CONSUME) {
         InvalidateResolveShadow(dst.Handle());
     }
@@ -2535,6 +2537,7 @@ void TextureCacheRuntime::BlitImage(Framebuffer* dst_framebuffer, ImageView& dst
                                     const Region2D& dst_region, const Region2D& src_region,
                                     Tegra::Engines::Fermi2D::Filter filter,
                                     Tegra::Engines::Fermi2D::Operation operation) {
+    FlushPendingVolumeClearIfActive();
     const VkImageAspectFlags aspect_mask = ImageAspectMask(src.format);
     const bool is_dst_msaa = dst.Samples() != VK_SAMPLE_COUNT_1_BIT;
     const bool is_src_msaa = src.Samples() != VK_SAMPLE_COUNT_1_BIT;
@@ -2693,6 +2696,7 @@ void TextureCacheRuntime::ConvertImage(Framebuffer* dst, ImageView& dst_view, Im
     if (!dst->RenderPass()) {
         return;
     }
+    FlushPendingVolumeClearIfActive();
 
     switch (dst_view.format) {
     case PixelFormat::R16_UNORM:
@@ -2824,6 +2828,7 @@ void TextureCacheRuntime::CopyImage(Image& dst, Image& src,
     if (copies.empty())
         return;
 
+    FlushPendingVolumeClearIfActive();
     if (ENABLE_MSAA_RESOLVE_CONSUME) {
         InvalidateResolveShadow(dst.Handle());
     }
@@ -2944,6 +2949,7 @@ void TextureCacheRuntime::CopyImageMSAA(Image& dst, Image& src,
     if (copies.empty())
         return;
 
+    FlushPendingVolumeClearIfActive();
     const bool msaa_to_non_msaa = src.info.num_samples > 1 && dst.info.num_samples == 1;
     const u32 num_samples = msaa_to_non_msaa ? src.info.num_samples : dst.info.num_samples;
     if (ENABLE_MSAA_RESOLVE_CONSUME && msaa_to_non_msaa && copies.size() == 1 &&
@@ -3204,9 +3210,13 @@ void TextureCacheRuntime::TickFrame() {
             snapshot.tick = scheduler.CurrentTick();
         }
     }
-    std::erase_if(color_feedback_snapshots, [this](ColorFeedbackSnapshot& snapshot) {
-        return scheduler.IsFree(snapshot.tick) && ++snapshot.unused_frames > 60;
-    });
+    const size_t erased_snapshots =
+        std::erase_if(color_feedback_snapshots, [this](ColorFeedbackSnapshot& snapshot) {
+            return scheduler.IsFree(snapshot.tick) && ++snapshot.unused_frames > 60;
+        });
+    if (erased_snapshots != 0) {
+        BumpDescriptorHandleDestroyEpoch();
+    }
     while (!pending_byte_addressed_shadows.empty() &&
            scheduler.IsFree(pending_byte_addressed_shadows.front().tick)) {
         pending_byte_addressed_shadows.pop_front();
@@ -3347,6 +3357,9 @@ Image::Image(TextureCacheRuntime& runtime_, const ImageInfo& info_, GPUVAddr gpu
 Image::Image(const VideoCommon::NullImageParams& params) : VideoCommon::ImageBase{params} {}
 
 Image::~Image() {
+    if (runtime != nullptr) {
+        runtime->FlushPendingVolumeClearIfActive();
+    }
     if (ENABLE_MSAA_RESOLVE_CONSUME && runtime != nullptr) {
         if (original_image) {
             runtime->EraseResolveShadow(*original_image);
@@ -3411,6 +3424,9 @@ void Image::UploadMemory(VkBuffer buffer, VkDeviceSize offset,
             return;
     }
 
+    if (runtime != nullptr) {
+        runtime->FlushPendingVolumeClearIfActive();
+    }
     // TODO: Move this to another API
     if (ENABLE_MSAA_RESOLVE_CONSUME && runtime != nullptr) {
         runtime->InvalidateResolveShadow(Handle());
@@ -3535,6 +3551,9 @@ void Image::DownloadMemory(std::span<VkBuffer> buffers_span, std::span<size_t> o
             return;
     }
 
+    if (runtime != nullptr) {
+        runtime->FlushPendingVolumeClearIfActive();
+    }
     if (!original_image) {
         LOG_CRITICAL(Render_Vulkan, "Missing image at download: gpu={:#x}, cpu={:#x}, type={}, format={}, flags={:#x}, size={}, dimensions={}x{}",
                      gpu_addr, cpu_addr, static_cast<u32>(info.type), static_cast<u32>(info.format),
@@ -4497,6 +4516,7 @@ bool Image::ScaleUp(bool ignore) {
     if (ignore) {
         return true;
     }
+    runtime->FlushPendingVolumeClearIfActive();
     if (aspect_mask == 0) {
         aspect_mask = ImageAspectMask(info.format);
     }
@@ -4529,6 +4549,7 @@ bool Image::ScaleDown(bool ignore) {
     if (ignore) {
         return true;
     }
+    runtime->FlushPendingVolumeClearIfActive();
     if (aspect_mask == 0) {
         aspect_mask = ImageAspectMask(info.format);
     }
@@ -4780,6 +4801,7 @@ ImageView::ImageView(TextureCacheRuntime& runtime, const VideoCommon::ImageViewI
         ASSERT(false);
         break;
     }
+    ComputeSamplerFlags();
 }
 
 ImageView::ImageView(TextureCacheRuntime& runtime, const VideoCommon::ImageViewInfo& info, ImageId image_id_, Image& image, const SlotVector<Image>& slot_imgs)
@@ -4791,10 +4813,13 @@ ImageView::ImageView(TextureCacheRuntime& runtime, const VideoCommon::ImageViewI
 ImageView::ImageView(TextureCacheRuntime& runtime, const VideoCommon::ImageInfo& info,
                      const VideoCommon::ImageViewInfo& view_info, GPUVAddr gpu_addr_)
     : VideoCommon::ImageViewBase{info, view_info, gpu_addr_},
-      buffer_size{VideoCommon::CalculateGuestSizeInBytes(info)} {}
+      buffer_size{VideoCommon::CalculateGuestSizeInBytes(info)} {
+    ComputeSamplerFlags();
+}
 
 ImageView::ImageView(TextureCacheRuntime& runtime, const VideoCommon::NullImageViewParams& params)
     : VideoCommon::ImageViewBase{params}, device{&runtime.device} {
+    ComputeSamplerFlags();
     if (device->HasNullDescriptor()) {
         return;
     }
@@ -4810,7 +4835,51 @@ ImageView::ImageView(TextureCacheRuntime& runtime, const VideoCommon::NullImageV
     }
 }
 
-ImageView::~ImageView() = default;
+void ImageView::ComputeSamplerFlags() noexcept {
+    u8 flags = SAMPLER_FLAG_DYNAMIC_LOD_BIAS;
+    if (!SupportsAnisotropy()) {
+        flags |= SAMPLER_FLAG_NO_ANISOTROPY;
+    }
+    if (IsPixelFormatInteger(format)) {
+        flags |= SAMPLER_FLAG_INTEGER_FORMAT;
+    }
+    if (!SupportsMinmaxFilter()) {
+        flags |= SAMPLER_FLAG_NO_MINMAX;
+    }
+    if (RequiresBorderColorFormat()) {
+        flags |= SAMPLER_FLAG_REQUIRES_BORDER_FORMAT;
+    }
+    if (IsPixelFormatSRGB(format)) {
+        flags |= SAMPLER_FLAG_SRGB_FORMAT;
+    }
+    if (!HasIdentitySwizzle()) {
+        flags |= SAMPLER_FLAG_NON_IDENTITY_SWIZZLE;
+        packed_swizzle_bits = ((static_cast<u32>(swizzle_mapping.r) & 7u) << 7) |
+                              ((static_cast<u32>(swizzle_mapping.g) & 7u) << 10) |
+                              ((static_cast<u32>(swizzle_mapping.b) & 7u) << 13) |
+                              ((static_cast<u32>(swizzle_mapping.a) & 7u) << 16);
+    } else {
+        packed_swizzle_bits = 0;
+    }
+    sampler_flags = flags;
+}
+
+ImageView::~ImageView() {
+    bool destroyed = storage_views.has_value() || static_cast<bool>(typeless_storage_view) ||
+                     static_cast<bool>(depth_view) || static_cast<bool>(stencil_view) ||
+                     static_cast<bool>(color_view);
+    if (!destroyed) {
+        for (const auto& view : image_views) {
+            if (static_cast<bool>(view)) {
+                destroyed = true;
+                break;
+            }
+        }
+    }
+    if (destroyed) {
+        BumpDescriptorHandleDestroyEpoch();
+    }
+}
 
 VkImageView ImageView::DepthView() {
     if (!image_handle) {
@@ -4974,6 +5043,12 @@ f32 TextureCacheRuntime::OcarinaFsrLodBias() {
     return *ocarina_fsr_lod_bias;
 }
 
+Sampler::~Sampler() {
+    if (!variants.empty()) {
+        BumpDescriptorHandleDestroyEpoch();
+    }
+}
+
 Sampler::Sampler(TextureCacheRuntime& runtime, const Tegra::Texture::TSCEntry& tsc) {
     const auto& device = runtime.device;
     device_ptr = &device;
@@ -5077,35 +5152,51 @@ Sampler::Sampler(TextureCacheRuntime& runtime, const Tegra::Texture::TSCEntry& t
     };
     variants.reserve(1);
     Emplace(VariantKey{}, &runtime.fallback_sampler);
+    default_handle = variants.front().binding.handle;
+    variant_mask = static_cast<u8>(
+        (has_added_anisotropy ? ImageView::SAMPLER_FLAG_NO_ANISOTROPY : 0u) |
+        (has_linear_filtering ? ImageView::SAMPLER_FLAG_INTEGER_FORMAT : 0u) |
+        (has_minmax_reduction ? ImageView::SAMPLER_FLAG_NO_MINMAX : 0u) |
+        (has_custom_border_colors ? ImageView::SAMPLER_FLAG_REQUIRES_BORDER_FORMAT : 0u) |
+        (has_srgb_border_color ? ImageView::SAMPLER_FLAG_SRGB_FORMAT : 0u) |
+        (needs_swizzle_mapping ? ImageView::SAMPLER_FLAG_NON_IDENTITY_SWIZZLE : 0u) |
+        (added_lod_bias != 0.0f ? ImageView::SAMPLER_FLAG_DYNAMIC_LOD_BIAS : 0u));
+    if (variants.front().key != VariantKey{}) {
+        // Custom border budget exhaustion altered variant 0's key; bypass the fast path.
+        variant_mask |= ImageView::SAMPLER_FLAG_DYNAMIC_LOD_BIAS;
+    }
     if (!runtime.fallback_sampler.handle) {
         runtime.fallback_sampler = variants.front().binding;
     }
 }
 
 Sampler::VariantKey Sampler::MakeKey(const ImageView& image_view, bool is_depth) const noexcept {
-    VariantKey key{};
-    key.reduce_anisotropy = has_added_anisotropy && !image_view.SupportsAnisotropy();
-    key.force_nearest = has_linear_filtering && IsPixelFormatInteger(image_view.format);
-    key.drop_reduction = has_minmax_reduction && !image_view.SupportsMinmaxFilter();
-    key.drop_custom_border = has_custom_border_colors && image_view.RequiresBorderColorFormat();
-    key.srgb_border = has_srgb_border_color && IsPixelFormatSRGB(image_view.format);
+    const u32 active = static_cast<u32>(variant_mask & image_view.SamplerFlags());
+    u32 bits = active & (VariantKey::REDUCE_ANISOTROPY_BIT | VariantKey::FORCE_NEAREST_BIT |
+                         VariantKey::DROP_REDUCTION_BIT | VariantKey::DROP_CUSTOM_BORDER_BIT |
+                         VariantKey::SRGB_BORDER_BIT);
     // A compare-enabled TSC read by a plain (non-Dref) sample: Maxwell ignores the comparison,
     // Vulkan leaves it undefined and AMD returns the 0/1 compare result (Ocarina forest fog
     // composite read alpha 0 -> black screen). Use a variant without comparison.
-    key.drop_compare = has_depth_comparison && !is_depth;
+    if (has_depth_comparison && !is_depth) {
+        bits |= VariantKey::DROP_COMPARE_BIT;
+    }
     // The FSR bias is for the game's textures. Images the GPU wrote (render targets: bloom and
     // blur chains, reflections, fog) keep the game's own bias, or they'd read a mip too sharp.
     // So does every image in handheld mode (the console mode can change in-session), and after
     // the upscaler failed this session (the game's pass runs again).
     if (added_lod_bias != 0.0f) {
         const Image* const image = image_view.BackingImage();
-        key.drop_lod_bias = !VideoCommon::KeepOcarinaFsrLodBias(
-            Settings::IsDockedMode(), *ocarina_fsr_failed,
-            image != nullptr && True(image->flags & ImageFlagBits::GpuModified));
+        if (!VideoCommon::KeepOcarinaFsrLodBias(
+                Settings::IsDockedMode(), *ocarina_fsr_failed,
+                image != nullptr && True(image->flags & ImageFlagBits::GpuModified))) {
+            bits |= VariantKey::DROP_LOD_BIAS_BIT;
+        }
     }
-    if (needs_swizzle_mapping && !key.drop_custom_border && !image_view.HasIdentitySwizzle()) {
-        const VkComponentMapping& mapping = image_view.Swizzle();
-        key.swizzle = {mapping.r, mapping.g, mapping.b, mapping.a};
+    VariantKey key{bits};
+    if ((active & ImageView::SAMPLER_FLAG_NON_IDENTITY_SWIZZLE) != 0 && !key.DropCustomBorder()) {
+        static_assert(VariantKey::SWIZZLE_SHIFT == 7);
+        key.bits |= image_view.PackedSwizzleBits();
     }
     return key;
 }
@@ -5119,22 +5210,22 @@ VkSampler Sampler::Find(const VariantKey& key) const noexcept {
 }
 
 VkSampler Sampler::Emplace(VariantKey key, const SamplerBinding* fallback) {
-    bool custom_border = has_custom_border_colors && !key.drop_custom_border;
+    bool custom_border = has_custom_border_colors && !key.DropCustomBorder();
     if (custom_border && !custom_border_color_budget.TryAcquire(*device_ptr, 1)) {
         static bool warned_budget = false;
         if (!warned_budget) {
             warned_budget = true;
         }
         custom_border = false;
-        key.drop_custom_border = true;
-        key.swizzle = {};
+        key.bits |= VariantKey::DROP_CUSTOM_BORDER_BIT;
+        key.ClearSwizzle();
         if (const VkSampler existing = Find(key); existing != VK_NULL_HANDLE) {
             return existing;
         }
     }
 
     std::array<float, 4> color = border_color;
-    if (key.srgb_border) {
+    if (key.SrgbBorder()) {
         color = srgb_border_color;
     }
     const VkSamplerCustomBorderColorCreateInfoEXT border_ci{
@@ -5146,7 +5237,7 @@ VkSampler Sampler::Emplace(VariantKey key, const SamplerBinding* fallback) {
     const VkSamplerBorderColorComponentMappingCreateInfoEXT mapping_ci{
         .sType = VK_STRUCTURE_TYPE_SAMPLER_BORDER_COLOR_COMPONENT_MAPPING_CREATE_INFO_EXT,
         .pNext = &border_ci,
-        .components{key.swizzle[0], key.swizzle[1], key.swizzle[2], key.swizzle[3]},
+        .components{key.Swizzle(0), key.Swizzle(1), key.Swizzle(2), key.Swizzle(3)},
         .srgb = VK_FALSE,
     };
     const void* chain = nullptr;
@@ -5161,25 +5252,25 @@ VkSampler Sampler::Emplace(VariantKey key, const SamplerBinding* fallback) {
         .pNext = chain,
         .reductionMode = reduction_mode,
     };
-    if (has_minmax_reduction && !key.drop_reduction) {
+    if (has_minmax_reduction && !key.DropReduction()) {
         chain = &reduction_ci;
     }
 
     VkSamplerCreateInfo create_info = base_ci;
-    if (key.drop_lod_bias) {
+    if (key.DropLodBias()) {
         create_info.mipLodBias -= added_lod_bias;
     }
-    if (key.drop_compare) {
+    if (key.DropCompare()) {
         create_info.compareEnable = VK_FALSE;
     }
     create_info.pNext = chain;
-    if (key.force_nearest) {
+    if (key.ForceNearest()) {
         create_info.magFilter = VK_FILTER_NEAREST;
         create_info.minFilter = VK_FILTER_NEAREST;
         create_info.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
         create_info.anisotropyEnable = VK_FALSE;
         create_info.maxAnisotropy = 1.0f;
-    } else if (key.reduce_anisotropy) {
+    } else if (key.ReduceAnisotropy()) {
         create_info.anisotropyEnable = static_cast<VkBool32>(default_anisotropy > 1.0f);
         create_info.maxAnisotropy = default_anisotropy;
     }
@@ -5195,7 +5286,7 @@ VkSampler Sampler::Emplace(VariantKey key, const SamplerBinding* fallback) {
                         .mipmap_linear = create_info.mipmapMode == VK_SAMPLER_MIPMAP_MODE_LINEAR,
                         .anisotropy = create_info.anisotropyEnable != VK_FALSE,
                         .compare = create_info.compareEnable != VK_FALSE,
-                        .minmax = has_minmax_reduction && !key.drop_reduction,
+                        .minmax = has_minmax_reduction && !key.DropReduction(),
                         .clamp_to_border =
                             create_info.addressModeU == VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER ||
                             create_info.addressModeV == VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER ||
@@ -5217,7 +5308,7 @@ VkSampler Sampler::Emplace(VariantKey key, const SamplerBinding* fallback) {
         }
         const auto compatible = std::ranges::find_if(variants, [&](const Variant& existing) {
             return existing.binding.compatibility == variant.binding.compatibility &&
-                   (!custom_border || existing.key.swizzle == key.swizzle);
+                   (!custom_border || existing.key.SwizzleBits() == key.SwizzleBits());
         });
         if (compatible != variants.end()) {
             variant.binding.handle = compatible->binding.handle;
@@ -5236,18 +5327,43 @@ VkSampler Sampler::Emplace(VariantKey key, const SamplerBinding* fallback) {
         }
     }
     variants.push_back(std::move(variant));
+    if (variants.size() >= MAX_VARIANTS) {
+        fast_keys.fill(~u32{0});
+        fast_handles.fill(VK_NULL_HANDLE);
+        fast_cursor = 0;
+    }
     return variants.back().binding.handle;
 }
 
-VkSampler Sampler::HandleFor(const ImageView& image_view, bool is_depth) {
+VkSampler Sampler::HandleForSlow(const ImageView& image_view, bool is_depth) {
     VariantKey key = MakeKey(image_view, is_depth);
-    if (variants.size() >= MAX_VARIANTS) {
-        key.srgb_border = false;
-        key.swizzle = {};
+    const bool capped = variants.size() >= MAX_VARIANTS;
+    if (capped) {
+        key.bits &= ~(VariantKey::SRGB_BORDER_BIT | VariantKey::SWIZZLE_MASK);
     }
     VkSampler handle = Find(key);
+    bool cacheable = !capped && (variant_mask & ImageView::SAMPLER_FLAG_DYNAMIC_LOD_BIAS) == 0;
     if (handle == VK_NULL_HANDLE) {
         handle = Emplace(key);
+        if (variants.size() >= MAX_VARIANTS || variants.back().key != key) {
+            cacheable = false;
+        }
+    }
+    if (cacheable) {
+        bool updated = false;
+        for (size_t i = 0; i < FAST_CACHE_SIZE; ++i) {
+            if (fast_keys[i] == key.bits) {
+                fast_handles[i] = handle;
+                updated = true;
+                break;
+            }
+        }
+        if (!updated) {
+            const size_t slot = fast_cursor;
+            fast_keys[slot] = key.bits;
+            fast_handles[slot] = handle;
+            fast_cursor = static_cast<u8>((slot + 1) & (FAST_CACHE_SIZE - 1));
+        }
     }
     if (VideoCommon::RenderTrace::Enabled() && (is_depth || has_depth_comparison)) {
         static thread_local std::set<std::tuple<VkSampler, VkImage, s32, s32, s32, bool, bool>> seen;
@@ -5264,8 +5380,8 @@ VkSampler Sampler::HandleFor(const ImageView& image_view, bool is_depth) {
                       image_view.range.base.layer,
                       image_view.range.extent.layers, is_depth, base_ci.compareEnable,
                       static_cast<u32>(base_ci.compareOp), image_view.SupportsDepthComparison(),
-                      static_cast<u32>(key.force_nearest ? VK_FILTER_NEAREST : base_ci.minFilter),
-                      static_cast<u32>(key.force_nearest ? VK_FILTER_NEAREST : base_ci.magFilter),
+                      static_cast<u32>(key.ForceNearest() ? VK_FILTER_NEAREST : base_ci.minFilter),
+                      static_cast<u32>(key.ForceNearest() ? VK_FILTER_NEAREST : base_ci.magFilter),
                       static_cast<u32>(base_ci.borderColor), static_cast<u32>(base_ci.addressModeU),
                       static_cast<u32>(base_ci.addressModeV), static_cast<u32>(base_ci.addressModeW));
         }
@@ -5489,6 +5605,7 @@ void TextureCacheRuntime::AccelerateImageUpload(
     Image& image, const StagingBufferRef& map,
     std::span<const VideoCommon::SwizzleParameters> swizzles,
     u32 z_start, u32 z_count) {
+    FlushPendingVolumeClearIfActive();
 
     if (IsPixelFormatASTC(image.info.format)) {
         if (bc_encoder_pass && WillUseGpuBcnTranscode(device, image.info)) {
@@ -5515,6 +5632,7 @@ void TextureCacheRuntime::AccelerateImageUpload(
 void TextureCacheRuntime::AccelerateImageUploadLayers(
     Image& image, const StagingBufferRef& map,
     std::span<const VideoCommon::SwizzleParameters> swizzles, std::span<const u32> layers) {
+    FlushPendingVolumeClearIfActive();
     astc_decoder_pass->AssembleLayers(image, map, swizzles, layers);
 }
 
@@ -5737,6 +5855,7 @@ void TextureCacheRuntime::TranscodeAstcToBcn(
 
 void TextureCacheRuntime::TransitionImageLayout(Image& image) {
     if (!image.ExchangeInitialization()) {
+        FlushPendingVolumeClearIfActive();
         VkImageMemoryBarrier barrier{
             .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
             .pNext = nullptr,

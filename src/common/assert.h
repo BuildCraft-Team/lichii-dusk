@@ -17,18 +17,25 @@ void AssertFailSoftImpl();
 [[noreturn]] void AssertFatalImpl();
 
 // Prevents errors on old GCC... smh...
-#ifdef _MSC_VER
+#if defined(_MSC_VER)
 #define LICHII_NO_INLINE __declspec(noinline)
-#else
+#define LICHII_COLD_NO_INLINE __declspec(noinline)
+#elif defined(__GNUC__) || defined(__clang__)
 #define LICHII_NO_INLINE __attribute__((noinline))
+#define LICHII_COLD_NO_INLINE __attribute__((noinline, cold))
+#else
+#define LICHII_NO_INLINE
+#define LICHII_COLD_NO_INLINE
 #endif
 
 #define ASSERT_MSG(_a_, ...)                                                                       \
-    ([&]() LICHII_NO_INLINE {                                                                       \
+    ([&]() {                                                                                       \
         auto&& assert_condition = (_a_);                                                           \
-        if (!(assert_condition)) [[unlikely]] {                                                   \
-            LOG_CRITICAL(Debug, __FILE__ ": assert " __VA_ARGS__);                                \
-            AssertFailSoftImpl();                                                                  \
+        if (!(assert_condition)) [[unlikely]] {                                                    \
+            [&]() LICHII_COLD_NO_INLINE {                                                          \
+                LOG_CRITICAL(Debug, __FILE__ ": assert " __VA_ARGS__);                             \
+                AssertFailSoftImpl();                                                              \
+            }();                                                                                   \
         }                                                                                          \
     }())
 #define ASSERT(_a_) ASSERT_MSG(_a_, "{}", #_a_)

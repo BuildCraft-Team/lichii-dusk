@@ -25,6 +25,12 @@ class BlockOfCode;
 struct A32JitState {
     using ProgramCounterType = u32;
 
+    static constexpr s32 JIT_STATE_BIAS = 0;
+
+    static constexpr s32 JitOff(size_t off) noexcept {
+        return static_cast<s32>(off) - JIT_STATE_BIAS;
+    }
+
     A32JitState() { ResetRSB(); }
 
     static constexpr std::size_t RSB_SIZE = 8;  // MUST be a power of 2.

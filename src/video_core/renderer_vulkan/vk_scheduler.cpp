@@ -98,26 +98,33 @@ void ReportSubmitCounts() {
 }
 }
 
-void Scheduler::CommandChunk::ExecuteAll(vk::CommandBuffer cmdbuf,
-                                         vk::CommandBuffer upload_cmdbuf) {
-    auto command = first;
-    while (command != nullptr) {
-        auto next = command->GetNext();
-        command->Execute(cmdbuf, upload_cmdbuf);
-        command->~Command();
-        command = next;
+bool OptPerTickUsage() noexcept {
+    static const bool enabled = [] {
+        const char* const value = std::getenv("EDEN_NX2_OPT_PER_TICK_USAGE");
+        return value == nullptr || value[0] != '0';
+    }();
+    return enabled;
+}
+
+void Scheduler::CommandChunk::ExecuteAll(vk::CommandBuffer cmdbuf) {
+    size_t offset = 0;
+    const size_t end = command_offset;
+    u8* const base = data.data();
+    while (offset < end) {
+        auto* const header = reinterpret_cast<CommandHeader*>(base + offset);
+        header->exec(cmdbuf, base + offset + header->payload_offset);
+        offset += header->stride;
     }
     submit = false;
     command_offset = 0;
-    first = nullptr;
-    last = nullptr;
 }
 
 Scheduler::Scheduler(const Device& device_, StateTracker& state_tracker_)
     : device{device_}, state_tracker{state_tracker_},
       master_semaphore{std::make_unique<MasterSemaphore>(device)},
       command_pool{std::make_unique<CommandPool>(*master_semaphore, device)},
-      upload_batch{std::make_unique<UploadBatch>()} {
+      upload_batch{std::make_unique<UploadBatch>()},
+      per_tick_usage{OptPerTickUsage()} {
 
     // The submission timestamps also feed the performance overlay's GPU %, so they exist
     // without EDEN_DKB_FRAME_TRACE; nothing is written to them until a sample is asked for.
@@ -191,6 +198,8 @@ Scheduler::Scheduler(const Device& device_, StateTracker& state_tracker_)
                  trace_timestamp_bits, trace_timestamp_period);
     }
 
+    work_ring.resize(64);
+    pending_reordered_copies.reserve(64);
     AcquireNewChunk();
     AllocateWorkerCommandBuffer();
     worker_thread = std::jthread([this](std::stop_token token) { WorkerThread(token); });
@@ -218,7 +227,10 @@ u64 Scheduler::Flush(VkSemaphore signal_semaphore, VkSemaphore wait_semaphore,
     // When flushing, we only send data to the worker thread; no waiting is necessary.
     const u64 signal_value = SubmitExecution(signal_semaphore, wait_semaphore);
     AllocateNewContext();
+    ++submit_serial;
     submitted_serial = record_serial;
+    last_clock_check_serial = record_serial;
+    rp_ended_since_clock_check = false;
     last_flush = std::chrono::steady_clock::now();
     flush_pending = false;
     return signal_value;
@@ -243,8 +255,19 @@ bool Scheduler::DeferFlush() {
         }
         return s64{500};
     }();
-    if (interval_us <= 0 || !VideoCommon::GpuSplit::OnBackThread() ||
-        std::chrono::steady_clock::now() - last_flush >= std::chrono::microseconds{interval_us}) {
+    if (interval_us <= 0 || !VideoCommon::GpuSplit::OnBackThread()) {
+        return false;
+    }
+    // Throttle steady_clock::now() syscalls to once every 16 recorded commands or after a render
+    // pass ends; flush_pending ensures FlushDeferred() still submits whenever the back idles.
+    if (submit_serial != 0 && !rp_ended_since_clock_check &&
+        record_serial - last_clock_check_serial < 16) {
+        flush_pending = true;
+        return true;
+    }
+    last_clock_check_serial = record_serial;
+    rp_ended_since_clock_check = false;
+    if (std::chrono::steady_clock::now() - last_flush >= std::chrono::microseconds{interval_us}) {
         return false;
     }
     flush_pending = true;
@@ -303,7 +326,10 @@ void Scheduler::Finish(VkSemaphore signal_semaphore, VkSemaphore wait_semaphore,
     SubmitExecution(signal_semaphore, wait_semaphore);
     Wait(presubmit_tick);
     AllocateNewContext();
+    ++submit_serial;
     submitted_serial = record_serial;
+    last_clock_check_serial = record_serial;
+    rp_ended_since_clock_check = false;
     last_flush = std::chrono::steady_clock::now();
     flush_pending = false;
     if (profile) {
@@ -316,14 +342,59 @@ void Scheduler::Finish(VkSemaphore signal_semaphore, VkSemaphore wait_semaphore,
 void Scheduler::WaitWorker() {
     DispatchWork();
 
-    // Ensure the queue is drained.
-    {
-        std::unique_lock ql{queue_mutex};
-        event_cv.wait(ql, [this] { return work_queue.empty(); });
+    std::unique_lock ql{queue_mutex};
+    if (work_ring_count != 0 || worker_executing) {
+        ++worker_waiters;
+        event_cv.wait(ql, [this] { return work_ring_count == 0 && !worker_executing; });
+        --worker_waiters;
     }
+}
 
-    // Now wait for execution to finish.
-    std::scoped_lock el{execution_mutex};
+Scheduler::WorkerPauseGuard Scheduler::PauseWorker() {
+    std::unique_lock ql{queue_mutex};
+    ++worker_pause_count;
+    if (worker_executing) {
+        ++worker_pause_waiters;
+        event_cv.wait(ql, [this] { return !worker_executing; });
+        --worker_pause_waiters;
+    }
+    return WorkerPauseGuard{this};
+}
+
+void Scheduler::ResumeWorker() {
+    bool wake = false;
+    {
+        std::scoped_lock ql{queue_mutex};
+        if (worker_pause_count > 0 && --worker_pause_count == 0) {
+            wake = worker_waiting;
+        }
+    }
+    if (wake) {
+        event_cv.notify_all();
+    }
+}
+
+void Scheduler::PushWorkRing(std::unique_ptr<CommandChunk> item) {
+    if (work_ring_count == work_ring.size()) [[unlikely]] {
+        const size_t old_cap = work_ring.size();
+        const size_t new_cap = old_cap == 0 ? 64 : old_cap * 2;
+        std::vector<std::unique_ptr<CommandChunk>> grown(new_cap);
+        for (size_t i = 0; i < work_ring_count; ++i) {
+            grown[i] = std::move(work_ring[(work_ring_head + i) & (old_cap - 1)]);
+        }
+        work_ring = std::move(grown);
+        work_ring_head = 0;
+    }
+    const size_t tail = (work_ring_head + work_ring_count) & (work_ring.size() - 1);
+    work_ring[tail] = std::move(item);
+    ++work_ring_count;
+}
+
+std::unique_ptr<Scheduler::CommandChunk> Scheduler::PopWorkRing() {
+    auto item = std::move(work_ring[work_ring_head]);
+    work_ring_head = (work_ring_head + 1) & (work_ring.size() - 1);
+    --work_ring_count;
+    return item;
 }
 
 Scheduler::FrameMark Scheduler::NextFrameMark() {
@@ -689,14 +760,121 @@ void Scheduler::DispatchWork() {
         bool wake;
         {
             std::scoped_lock ql{queue_mutex};
-            work_queue.push(std::move(chunk));
-            wake = worker_waiting;
+            PushWorkRing(std::move(chunk));
+            wake = worker_waiting && worker_pause_count == 0;
         }
         if (wake) {
-            event_cv.notify_all();
+            event_cv.notify_one();
         }
         AcquireNewChunk();
     }
+}
+
+void Scheduler::AppendReorderedUpload(VkBuffer src, VkBuffer dst,
+                                      std::span<const VkBufferCopy> copies) {
+    if (copies.empty()) {
+        return;
+    }
+    constexpr size_t MaxCoalescedCopies = 256;
+    if (!pending_reordered_copies.empty() &&
+        (pending_reordered_src != src || pending_reordered_dst != dst ||
+         pending_reordered_copies.size() + copies.size() > MaxCoalescedCopies)) {
+        FlushReorderedUploads();
+    }
+    pending_reordered_src = src;
+    pending_reordered_dst = dst;
+    pending_reordered_copies.insert(pending_reordered_copies.end(), copies.begin(), copies.end());
+}
+
+void Scheduler::FlushReorderedUploads() {
+    if (pending_reordered_copies.empty()) {
+        return;
+    }
+    vk::CommandBuffer upload_cmdbuf = EnsureUploadCmdBuf();
+    if (per_tick_usage) {
+        EnsureUploadEntryBarrier();
+    }
+    upload_cmdbuf.CopyBuffer(pending_reordered_src, pending_reordered_dst,
+                             pending_reordered_copies);
+    pending_reordered_copies.clear();
+    pending_reordered_src = VK_NULL_HANDLE;
+    pending_reordered_dst = VK_NULL_HANDLE;
+}
+
+void Scheduler::RecordReorderedUpload(VkBuffer src, VkBuffer dst,
+                                      std::span<const VkBufferCopy> copies,
+                                      std::source_location location) {
+    if (copies.empty()) {
+        return;
+    }
+    if (copies.size() <= 4) [[likely]] {
+        struct SmallReorderedUpload {
+            Scheduler* self;
+            VkBuffer src;
+            VkBuffer dst;
+            u32 count;
+            std::array<VkBufferCopy, 4> regions;
+
+            void operator()(vk::CommandBuffer) const {
+                self->AppendReorderedUpload(src, dst, std::span{regions.data(), count});
+            }
+        };
+        static_assert(std::is_trivially_destructible_v<SmallReorderedUpload>);
+        SmallReorderedUpload cmd{};
+        cmd.self = this;
+        cmd.src = src;
+        cmd.dst = dst;
+        cmd.count = static_cast<u32>(copies.size());
+        std::memcpy(cmd.regions.data(), copies.data(), cmd.count * sizeof(VkBufferCopy));
+        RecordCommand(cmd, location);
+        return;
+    }
+    struct InlineReorderedHeader {
+        Scheduler* self;
+        VkBuffer src;
+        VkBuffer dst;
+        u32 count;
+        u32 copies_rel_offset;
+    };
+    const auto exec_inline = [](vk::CommandBuffer, void* payload) {
+        const auto* hdr = static_cast<const InlineReorderedHeader*>(payload);
+        const auto* base = static_cast<const u8*>(payload);
+        const auto* regions = reinterpret_cast<const VkBufferCopy*>(base + hdr->copies_rel_offset);
+        hdr->self->AppendReorderedUpload(hdr->src, hdr->dst, std::span{regions, hdr->count});
+    };
+    const size_t copies_bytes = copies.size() * sizeof(VkBufferCopy);
+    const size_t copies_rel = Common::AlignUp(sizeof(InlineReorderedHeader), 8);
+    const size_t total_inline = sizeof(CommandHeader) + 16 + copies_rel + copies_bytes;
+    if (total_inline <= CommandChunk::Capacity) [[likely]] {
+        if (VideoCommon::GpuSplit::check_owner) [[unlikely]] {
+            VideoCommon::GpuSplit::CheckOwner("Scheduler::RecordReorderedUpload");
+        }
+        if (uploads_pending) {
+            FlushUploads();
+        }
+        ++record_serial;
+        if (Common::DkbFrameTrace::Enabled()) [[unlikely]] {
+            RecordSiteMarker(location);
+        }
+        const InlineReorderedHeader hdr{
+            .self = this,
+            .src = src,
+            .dst = dst,
+            .count = static_cast<u32>(copies.size()),
+            .copies_rel_offset = static_cast<u32>(copies_rel),
+        };
+        if (!chunk->RecordInline(exec_inline, hdr, copies.data(), copies_bytes)) {
+            DispatchWork();
+            (void)chunk->RecordInline(exec_inline, hdr, copies.data(), copies_bytes);
+        }
+        return;
+    }
+    std::vector<VkBufferCopy> copy_vec(copies.begin(), copies.end());
+    RecordCommand(
+        [this, src, dst, copy_vec = std::move(copy_vec)](vk::CommandBuffer) {
+            AppendReorderedUpload(src, dst, copy_vec);
+        },
+        location);
 }
 
 void Scheduler::RecordUpload(VkBuffer src, VkBuffer dst, std::span<const VkBufferCopy> copies) {
@@ -716,7 +894,57 @@ void Scheduler::RecordUpload(VkBuffer src, VkBuffer dst, std::span<const VkBuffe
 }
 
 void Scheduler::FlushUploads() {
-    // Copy the vectors so the recording thread retains their capacity while the worker uses them.
+    struct InlineUploadHeader {
+        u32 copy_count;
+        u32 group_count;
+        u32 copies_rel_offset;
+        u32 groups_rel_offset;
+    };
+    const auto exec_inline = [](vk::CommandBuffer cmdbuf, void* payload) {
+        const auto* hdr = static_cast<const InlineUploadHeader*>(payload);
+        const auto* base = static_cast<const u8*>(payload);
+        const auto* copies = reinterpret_cast<const VkBufferCopy*>(base + hdr->copies_rel_offset);
+        const auto* groups =
+            reinterpret_cast<const UploadBatch::Group*>(base + hdr->groups_rel_offset);
+        UploadBatch::Record(cmdbuf, std::span{copies, hdr->copy_count},
+                            std::span{groups, hdr->group_count});
+    };
+
+    const size_t copy_count = upload_batch->copies.size();
+    const size_t group_count = upload_batch->groups.size();
+    const size_t copies_bytes = copy_count * sizeof(VkBufferCopy);
+    const size_t groups_bytes = group_count * sizeof(UploadBatch::Group);
+    const size_t copies_rel = Common::AlignUp(sizeof(InlineUploadHeader), 8);
+    const size_t groups_rel = Common::AlignUp(copies_rel + copies_bytes, 8);
+    const size_t total_inline = sizeof(CommandHeader) + 16 + groups_rel + groups_bytes;
+
+    if (total_inline <= CommandChunk::Capacity) [[likely]] {
+        uploads_pending = false;
+        if (VideoCommon::GpuSplit::check_owner) [[unlikely]] {
+            VideoCommon::GpuSplit::CheckOwner("Scheduler::FlushUploads");
+        }
+        ++record_serial;
+        if (Common::DkbFrameTrace::Enabled()) [[unlikely]] {
+            RecordSiteMarker(std::source_location::current());
+        }
+        const InlineUploadHeader hdr{
+            .copy_count = static_cast<u32>(copy_count),
+            .group_count = static_cast<u32>(group_count),
+            .copies_rel_offset = static_cast<u32>(copies_rel),
+            .groups_rel_offset = static_cast<u32>(groups_rel),
+        };
+        if (!chunk->RecordInline(exec_inline, hdr, upload_batch->copies.data(), copies_bytes,
+                                 upload_batch->groups.data(), groups_bytes)) {
+            DispatchWork();
+            (void)chunk->RecordInline(exec_inline, hdr, upload_batch->copies.data(), copies_bytes,
+                                      upload_batch->groups.data(), groups_bytes);
+        }
+        upload_batch->copies.clear();
+        upload_batch->groups.clear();
+        return;
+    }
+
+    // Fallback for oversized upload batches exceeding chunk capacity.
     auto command = [copies = upload_batch->copies, groups = upload_batch->groups](
                        vk::CommandBuffer cmdbuf) { UploadBatch::Record(cmdbuf, copies, groups); };
     upload_batch->copies.clear();
@@ -733,6 +961,7 @@ void Scheduler::BeginRenderPassImpl(const Framebuffer* framebuffer, VkRenderPass
     const VkFramebuffer framebuffer_handle = framebuffer->Handle();
     const VkExtent2D render_area = framebuffer->RenderArea();
     ++render_pass_serial;
+    render_pass_used_xfb = false;
     state.renderpass = renderpass;
     state.framebuffer = framebuffer_handle;
     state.render_area = render_area;
@@ -744,27 +973,24 @@ void Scheduler::BeginRenderPassImpl(const Framebuffer* framebuffer, VkRenderPass
         GPU::Logging::GPULogger::GetInstance().LogRenderPassBegin(render_pass_info);
     }
 
-    std::array<VkClearValue, 9> values{};
-    for (u32 i = 0; i < clear_value_count && i < values.size(); ++i) {
-        values[i] = clear_values[i];
-    }
     const bool after_compute = std::exchange(compute_writes_pending, false);
-    Record([renderpass, framebuffer_handle, render_area, values, clear_value_count,
-            after_compute](vk::CommandBuffer cmdbuf) {
+    const auto begin_rp = [](vk::CommandBuffer cmdbuf, VkRenderPass rp, VkFramebuffer fb,
+                             VkExtent2D area, const VkClearValue* clear_vals, u32 clear_cnt,
+                             bool compute_barrier) {
         const VkRenderPassBeginInfo renderpass_bi{
             .sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
             .pNext = nullptr,
-            .renderPass = renderpass,
-            .framebuffer = framebuffer_handle,
+            .renderPass = rp,
+            .framebuffer = fb,
             .renderArea =
                 {
                     .offset = {.x = 0, .y = 0},
-                    .extent = render_area,
+                    .extent = area,
                 },
-            .clearValueCount = clear_value_count,
-            .pClearValues = clear_value_count != 0 ? values.data() : nullptr,
+            .clearValueCount = clear_cnt,
+            .pClearValues = clear_cnt != 0 ? clear_vals : nullptr,
         };
-        if (after_compute) {
+        if (compute_barrier) {
             // Draws read compute output as indirect arguments, vertices and resources; nothing
             // else orders those reads after the dispatch.
             static constexpr VkMemoryBarrier COMPUTE_TO_GRAPHICS{
@@ -777,10 +1003,41 @@ void Scheduler::BeginRenderPassImpl(const Framebuffer* framebuffer, VkRenderPass
                                    VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT, 0, COMPUTE_TO_GRAPHICS);
         }
         cmdbuf.BeginRenderPass(renderpass_bi, VK_SUBPASS_CONTENTS_INLINE);
-    });
-    num_renderpass_images = framebuffer->NumImages();
-    renderpass_images = framebuffer->Images();
-    renderpass_image_ranges = framebuffer->ImageRanges();
+    };
+    if (clear_value_count == 0) [[likely]] {
+        Record([renderpass, framebuffer_handle, render_area, after_compute,
+                begin_rp](vk::CommandBuffer cmdbuf) {
+            begin_rp(cmdbuf, renderpass, framebuffer_handle, render_area, nullptr, 0,
+                     after_compute);
+        });
+    } else {
+        std::array<VkClearValue, 9> values{};
+        for (u32 i = 0; i < clear_value_count && i < values.size(); ++i) {
+            values[i] = clear_values[i];
+        }
+        Record([renderpass, framebuffer_handle, render_area, values, clear_value_count,
+                after_compute, begin_rp](vk::CommandBuffer cmdbuf) {
+            begin_rp(cmdbuf, renderpass, framebuffer_handle, render_area, values.data(),
+                     clear_value_count, after_compute);
+        });
+    }
+    const auto& ranges = framebuffer->ImageRanges();
+    const u32 num_imgs = framebuffer->NumImages();
+    u8 aspect_mask = 0;
+    for (u32 i = 0; i < num_imgs; ++i) {
+        const VkImageAspectFlags aspect = ranges[i].aspectMask;
+        const bool is_color = (aspect & VK_IMAGE_ASPECT_COLOR_BIT) != 0;
+        const bool is_ds =
+            (aspect & (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT)) != 0;
+        if (is_color) {
+            aspect_mask |= 1u;
+        } else if (is_ds) {
+            aspect_mask |= 2u;
+        } else {
+            aspect_mask |= 3u;
+        }
+    }
+    renderpass_aspect_mask = aspect_mask;
     framebuffer->MarkResolveShadowsUpToDate();
 }
 
@@ -907,6 +1164,7 @@ bool Scheduler::UpdateGraphicsPipeline(GraphicsPipeline* pipeline) {
     if (state.graphics_pipeline == pipeline) {
         if (pipeline && pipeline->UsesExtendedDynamicState() &&
             state.needs_state_enable_refresh) {
+            ++recording_epoch;
             state_tracker.InvalidateStateEnableFlag();
             state.needs_state_enable_refresh = false;
         }
@@ -922,6 +1180,7 @@ bool Scheduler::UpdateGraphicsPipeline(GraphicsPipeline* pipeline) {
     if (!pipeline->UsesExtendedDynamicState()) {
         state.needs_state_enable_refresh = true;
     } else if (state.needs_state_enable_refresh) {
+        ++recording_epoch;
         state_tracker.InvalidateStateEnableFlag();
         state.needs_state_enable_refresh = false;
     }
@@ -929,7 +1188,44 @@ bool Scheduler::UpdateGraphicsPipeline(GraphicsPipeline* pipeline) {
     return true;
 }
 
+bool Scheduler::UpdateComputePipeline(ComputePipeline* pipeline) {
+    // Compute dispatches push compute-stage push constants with incompatible layouts, which
+    // disturbs graphics push constants (rescaling words and down_factor) on the same command buffer.
+    state.rescaling_defined = false;
+    state.rescaling_words_defined = false;
+    if (state.compute_pipeline == pipeline) {
+        return false;
+    }
+    state.compute_pipeline = pipeline;
+    return true;
+}
+
+bool Scheduler::UpdateRescalingWords(const std::array<u32, 6>& words,
+                                     VkShaderStageFlags push_stages) {
+    state.compute_rescaling_words_defined = false;
+    if (state.rescaling_words_defined && state.rescaling_push_stages == push_stages &&
+        state.rescaling_words == words) {
+        return false;
+    }
+    state.rescaling_words_defined = true;
+    state.rescaling_push_stages = push_stages;
+    state.rescaling_words = words;
+    return true;
+}
+
+bool Scheduler::UpdateComputeRescalingWords(const std::array<u32, 6>& words) {
+    state.rescaling_defined = false;
+    state.rescaling_words_defined = false;
+    if (state.compute_rescaling_words_defined && state.compute_rescaling_words == words) {
+        return false;
+    }
+    state.compute_rescaling_words_defined = true;
+    state.compute_rescaling_words = words;
+    return true;
+}
+
 bool Scheduler::UpdateRescaling(bool is_rescaling, bool mesh_layout) {
+    state.compute_rescaling_words_defined = false;
     if (state.rescaling_defined && is_rescaling == state.is_rescaling &&
         mesh_layout == state.mesh_layout) {
         return false;
@@ -957,61 +1253,74 @@ void Scheduler::WorkerThread(std::stop_token stop_token) {
     Common::SetCurrentThreadPriority(Common::ThreadPriority::Critical);
     Common::SetCurrentThreadToPerformanceCores();
 
-    const auto TryPopQueue{[this](auto& work) -> bool {
-        if (work_queue.empty()) {
-            return false;
+    std::array<std::unique_ptr<CommandChunk>, 8> batch;
+    size_t prev_batch_count = 0;
+    std::stop_callback stop_cb(stop_token, [this] {
+        {
+            std::scoped_lock lk{queue_mutex};
+            worker_stop_requested = true;
         }
-
-        work = std::move(work_queue.front());
-        work_queue.pop();
         event_cv.notify_all();
-        return true;
-    }};
+    });
 
     while (!stop_token.stop_requested()) {
-        std::unique_ptr<CommandChunk> work;
+        size_t batch_count = 0;
 
         {
             std::unique_lock lk{queue_mutex};
 
-            // Wait for work.
-            {
+            // Recycle the previously executed batch in the same lock acquisition.
+            for (size_t i = 0; i < prev_batch_count; ++i) {
+                chunk_reserve.emplace_back(std::move(batch[i]));
+            }
+            prev_batch_count = 0;
+
+            if (work_ring_count == 0 || worker_pause_count != 0) {
+                worker_executing = false;
+                if (worker_waiters > 0 || worker_pause_waiters > 0) {
+                    event_cv.notify_all();
+                }
                 const VideoCommon::Nx2Profile::Scope scope{VideoCommon::Nx2Profile::Zone::WorkerIdle};
-                event_cv.wait(lk, stop_token, [&] {
-                    worker_waiting = !TryPopQueue(work);
+                event_cv.wait(lk, [&] {
+                    worker_waiting = (work_ring_count == 0 || worker_pause_count != 0) &&
+                                     !worker_stop_requested;
                     return !worker_waiting;
                 });
+                worker_waiting = false;
             }
-            worker_waiting = false;
 
             // If we've been asked to stop, we're done.
-            if (stop_token.stop_requested()) {
+            if (worker_stop_requested || stop_token.stop_requested()) {
+                worker_executing = false;
+                if (worker_waiters > 0 || worker_pause_waiters > 0) {
+                    event_cv.notify_all();
+                }
                 return;
             }
 
-            // Exchange lock ownership so that we take the execution lock before
-            // the queue lock goes out of scope. This allows us to force execution
-            // to complete in the next step.
-            void(std::exchange(lk, std::unique_lock{execution_mutex}));
+            while (work_ring_count > 0 && batch_count < batch.size()) {
+                batch[batch_count++] = PopWorkRing();
+            }
+            worker_executing = true;
+        }
 
-            // Perform the work, tracking whether the chunk was a submission
-            // before executing.
-            const bool has_submit = work->HasSubmit();
-            work->ExecuteAll(current_cmdbuf, current_upload_cmdbuf);
-
-            // If the chunk was a submission, reallocate the command buffer.
+        for (size_t i = 0; i < batch_count; ++i) {
+            const bool has_submit = batch[i]->HasSubmit();
+            batch[i]->ExecuteAll(current_cmdbuf);
             if (has_submit) {
                 AllocateWorkerCommandBuffer();
             }
         }
-
-        {
-            std::scoped_lock rl{reserve_mutex};
-
-            // Recycle the chunk back to the reserve.
-            chunk_reserve.emplace_back(std::move(work));
+        prev_batch_count = batch_count;
+        if (VideoCommon::Nx2Profile::Enabled()) [[unlikely]] {
+            VideoCommon::Nx2Profile::Report("Vulkan worker");
         }
-        VideoCommon::Nx2Profile::Report("Vulkan worker");
+    }
+    if (prev_batch_count != 0) {
+        std::scoped_lock lk{queue_mutex};
+        for (size_t i = 0; i < prev_batch_count; ++i) {
+            chunk_reserve.emplace_back(std::move(batch[i]));
+        }
     }
 }
 
@@ -1023,16 +1332,45 @@ void Scheduler::AllocateWorkerCommandBuffer() {
         .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
         .pInheritanceInfo = nullptr,
     });
-    current_upload_cmdbuf = vk::CommandBuffer(command_pool->Commit(), device.GetDispatchLoader());
-    current_upload_cmdbuf.Begin({
-        .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
-        .pNext = nullptr,
-        .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
-        .pInheritanceInfo = nullptr,
-    });
+    current_upload_cmdbuf = {};
+    upload_cmdbuf_used = false;
+    upload_entry_barrier_recorded = false;
     if (trace_query_pool && !trace_gpu_failed && (trace_gpu_pending || trace_gpu_sampling)) {
         TraceGpuSubmission();
     }
+}
+
+vk::CommandBuffer Scheduler::EnsureUploadCmdBuf() {
+    if (!upload_cmdbuf_used) {
+        current_upload_cmdbuf =
+            vk::CommandBuffer(command_pool->Commit(), device.GetDispatchLoader());
+        current_upload_cmdbuf.Begin({
+            .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+            .pNext = nullptr,
+            .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
+            .pInheritanceInfo = nullptr,
+        });
+        upload_cmdbuf_used = true;
+    }
+    return current_upload_cmdbuf;
+}
+
+void Scheduler::EnsureUploadEntryBarrier() {
+    if (upload_entry_barrier_recorded) {
+        return;
+    }
+    upload_entry_barrier_recorded = true;
+    static constexpr VkMemoryBarrier ENTRY_BARRIER{
+        .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+        .pNext = nullptr,
+        .srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT,
+        .dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT,
+    };
+    // Single graphics queue submission-order dependency: execution dependency ALL_COMMANDS ->
+    // TRANSFER closes cross-submission WAR; MEMORY_WRITE -> TRANSFER_READ | TRANSFER_WRITE closes
+    // cross-submission WAW/RAW without flushing read-only caches.
+    EnsureUploadCmdBuf().PipelineBarrier(VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                                         VK_PIPELINE_STAGE_TRANSFER_BIT, 0, ENTRY_BARRIER);
 }
 
 void Scheduler::TraceShader(u64 hash, u32 stage) {
@@ -1252,14 +1590,13 @@ void Scheduler::ReportWorkTimes() {
 }
 
 void Scheduler::RecordSiteMarker(std::source_location location) {
-    auto marker = [this, file = location.file_name(),
-                   line = static_cast<u32>(location.line())](vk::CommandBuffer cmdbuf,
-                                                             vk::CommandBuffer) {
-        TraceSite(cmdbuf, file, line);
+    const auto make_marker = [this, file = location.file_name(),
+                              line = static_cast<u32>(location.line())] {
+        return [this, file, line](vk::CommandBuffer cmdbuf) { TraceSite(cmdbuf, file, line); };
     };
-    if (!chunk->Record(marker)) {
+    if (!chunk->Record(make_marker())) {
         DispatchWork();
-        (void)chunk->Record(marker);
+        (void)chunk->Record(make_marker());
     }
 }
 
@@ -1490,22 +1827,23 @@ void Scheduler::TraceGpuSubmission() {
     if (!trace_gpu_sampling || trace_gpu_count == TraceMaxSubmissions) {
         return;
     }
-    current_upload_cmdbuf.ResetQueryPool(*trace_query_pool, trace_gpu_count * 2, 2);
+    vk::CommandBuffer upload_cmdbuf = EnsureUploadCmdBuf();
+    upload_cmdbuf.ResetQueryPool(*trace_query_pool, trace_gpu_count * 2, 2);
     if (trace_gpu_count == 0 && trace_work_pool) {
         // Draws are timed inside render passes, where queries cannot be reset.
-        current_upload_cmdbuf.ResetQueryPool(*trace_work_pool, 0, TraceMaxWork * 2);
+        upload_cmdbuf.ResetQueryPool(*trace_work_pool, 0, TraceMaxWork * 2);
     }
     if (trace_gpu_count == 0 && trace_site_pool) {
-        current_upload_cmdbuf.ResetQueryPool(*trace_site_pool, 0, TraceMaxSites + 1);
+        upload_cmdbuf.ResetQueryPool(*trace_site_pool, 0, TraceMaxSites + 1);
         trace_site_count = 0;
     }
     if (trace_gpu_count == 0 && trace_pass_pool) {
-        current_upload_cmdbuf.ResetQueryPool(*trace_pass_pool, 0, TraceMaxPasses);
+        upload_cmdbuf.ResetQueryPool(*trace_pass_pool, 0, TraceMaxPasses);
         trace_pass_count = 0;
         trace_pass = {};
     }
-    current_upload_cmdbuf.WriteTimestamp(VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, *trace_query_pool,
-                                        trace_gpu_count * 2);
+    upload_cmdbuf.WriteTimestamp(VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, *trace_query_pool,
+                                 trace_gpu_count * 2);
     trace_gpu_recording = true;
 }
 
@@ -1526,16 +1864,22 @@ u64 Scheduler::SubmitExecution(VkSemaphore signal_semaphore, VkSemaphore wait_se
     }
 
     const u64 signal_value = master_semaphore->NextTick();
-    RecordWithUploadBuffer([signal_semaphore, wait_semaphore, signal_value,
-                            this](vk::CommandBuffer cmdbuf, vk::CommandBuffer upload_cmdbuf) {
-        static constexpr VkMemoryBarrier WRITE_BARRIER{
-            .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
-            .pNext = nullptr,
-            .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
-            .dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT,
-        };
-        upload_cmdbuf.PipelineBarrier(VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, WRITE_BARRIER);
-        upload_cmdbuf.End();
+    Record([signal_semaphore, wait_semaphore, signal_value, this](vk::CommandBuffer cmdbuf) {
+        FlushReorderedUploads();
+        vk::CommandBuffer upload_cmdbuf{};
+        if (upload_cmdbuf_used) {
+            static constexpr VkMemoryBarrier WRITE_BARRIER{
+                .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+                .pNext = nullptr,
+                .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+                .dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT,
+            };
+            current_upload_cmdbuf.PipelineBarrier(
+                VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0,
+                WRITE_BARRIER);
+            current_upload_cmdbuf.End();
+            upload_cmdbuf = current_upload_cmdbuf;
+        }
         if (trace_gpu_recording) {
             cmdbuf.WriteTimestamp(VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, *trace_query_pool,
                                  trace_gpu_count * 2 + 1);
@@ -1561,9 +1905,13 @@ u64 Scheduler::SubmitExecution(VkSemaphore signal_semaphore, VkSemaphore wait_se
             on_submit();
         }
 
-        const auto lock_start = std::chrono::steady_clock::now();
+        const bool trace_lock = VideoCommon::StutterTrace::Enabled();
+        const auto lock_start = trace_lock ? std::chrono::steady_clock::now()
+                                           : std::chrono::steady_clock::time_point{};
         std::scoped_lock lock{submit_mutex};
-        NoteSubmitLockWait(std::chrono::steady_clock::now() - lock_start);
+        if (trace_lock) [[unlikely]] {
+            NoteSubmitLockWait(std::chrono::steady_clock::now() - lock_start);
+        }
         switch (const VkResult result = master_semaphore->SubmitQueue(
                     cmdbuf, upload_cmdbuf, signal_semaphore, wait_semaphore, signal_value)) {
         case VK_SUCCESS:
@@ -1613,6 +1961,9 @@ void Scheduler::AllocateNewContext() {
 void Scheduler::InvalidateState() {
     ++recording_epoch;
     state.graphics_pipeline = nullptr;
+    state.compute_pipeline = nullptr;
+    state.rescaling_words_defined = false;
+    state.compute_rescaling_words_defined = false;
     state.rescaling_defined = false;
     state.descriptor_buffer_bound = false;
     state_tracker.InvalidateCommandBufferState();
@@ -1625,102 +1976,149 @@ void Scheduler::EndPendingOperations() {
     EndRenderPass();
 }
 
-void Scheduler::EndRenderPass()
-    {
-        RealizeDeferredClear();
-        if (!state.renderpass) {
-            return;
-        }
-        ++recording_epoch;
-        fragment_barrier.Reset();
-        render_pass_has_stores = false;
-        ++render_pass_serial;
+void Scheduler::EndRenderPass() {
+    RealizeDeferredClear();
+    if (!state.renderpass) {
+        return;
+    }
+    fragment_barrier.Reset();
+    render_pass_has_stores = false;
+    ++render_pass_serial;
 
-        query_cache->CounterClose(VideoCommon::QueryType::StreamingByteCount);
+    query_cache->CounterClose(VideoCommon::QueryType::StreamingByteCount);
 
-        // Log render pass end
-        if (GPU::Logging::IsActive() &&
-            Settings::values.gpu_log_vulkan_calls.GetValue()) {
-            GPU::Logging::GPULogger::GetInstance().LogRenderPassEnd();
-        }
+    // Log render pass end
+    if (GPU::Logging::IsActive() && Settings::values.gpu_log_vulkan_calls.GetValue()) {
+        GPU::Logging::GPULogger::GetInstance().LogRenderPassEnd();
+    }
 
-        query_cache->CounterEnable(VideoCommon::QueryType::ZPassPixelCount64, false);
+    query_cache->CounterEnableFast(VideoCommon::QueryType::ZPassPixelCount64, false);
+    if (query_cache->HasConditionalRendering()) [[unlikely]] {
         query_cache->NotifySegment(false);
+    }
 
-        Record([this, render_area = state.render_area, num_images = num_renderpass_images,
-                       images = renderpass_images,
-                       ranges = renderpass_image_ranges,
-                       has_transform_feedback = device.IsExtTransformFeedbackSupported()](
-                          vk::CommandBuffer cmdbuf) {
-            std::array<VkImageMemoryBarrier, 9> barriers;
-            for (size_t i = 0; i < num_images; ++i) {
-                const VkImageSubresourceRange& range = ranges[i];
-                const bool is_color = (range.aspectMask & VK_IMAGE_ASPECT_COLOR_BIT) != 0;
-                const bool is_depth_stencil = (range.aspectMask
-                                              & (VK_IMAGE_ASPECT_DEPTH_BIT
-                                                 | VK_IMAGE_ASPECT_STENCIL_BIT)) !=0;
+    const bool has_xfb_used =
+        std::exchange(render_pass_used_xfb, false) && device.IsExtTransformFeedbackSupported();
+    VkPipelineStageFlags wfi_flags = 0;
+    if (std::exchange(deferred_wfi, false)) {
+        const VkPipelineStageFlags flags = std::exchange(deferred_wfi_flags, 0);
+        static const bool opt_wfi_dedup = [] {
+            const char* value = std::getenv("EDEN_NX2_OPT_WFI_DEDUP");
+            return value == nullptr || value[0] != '0';
+        }();
+        if (!opt_wfi_dedup || GpuWorkSinceWfi()) {
+            wfi_flags = flags;
+        }
+    }
+    const u8 aspect_mask = renderpass_aspect_mask;
+    const bool trace_pass_enabled = static_cast<bool>(trace_pass_pool);
+    struct EndRenderPassCmd {
+        Scheduler* self;
+        VkExtent2D area;
+        VkPipelineStageFlags wfi_flags;
+        u8 aspect_mask;
+        bool has_xfb;
+        bool trace_pass;
 
-                VkAccessFlags src_access = 0;
-
-                if (is_color)
-                    src_access |= VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
-                else if (is_depth_stencil)
-                    src_access |= VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
-                else
-                    src_access |= VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT
-                                  | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
-
-                barriers[i] = VkImageMemoryBarrier{
-                        .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
-                        .pNext = nullptr,
-                        .srcAccessMask = src_access,
-                        .dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT
-                                         | VK_ACCESS_COLOR_ATTACHMENT_READ_BIT
-                                         | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT
-                                         | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT
-                                         | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
-                        .oldLayout = VK_IMAGE_LAYOUT_GENERAL,
-                        .newLayout = VK_IMAGE_LAYOUT_GENERAL,
-                        .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-                        .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-                        .image = images[i],
-                        .subresourceRange = range,
-                };
+        void operator()(vk::CommandBuffer cmdbuf) const {
+            if (trace_pass) [[unlikely]] {
+                self->TracePassEnd(cmdbuf, area);
             }
-            TracePassEnd(cmdbuf, render_area);
             cmdbuf.EndRenderPass();
-            cmdbuf.PipelineBarrier(VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT |
-                                   VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, vk::PIPELINE_STAGE_GRAPHICS_COMPUTE,
-                                   0, nullptr, nullptr, vk::Span(barriers.data(), num_images));
-            if (has_transform_feedback) {
+            if (wfi_flags != 0) {
+                // WFI_BARRIER already covers all memory writes (including GENERAL-layout color and
+                // depth/stencil attachment writes), so per-image GENERAL->GENERAL barriers are
+                // completely redundant here.
+                static constexpr VkMemoryBarrier WFI_BARRIER{
+                    .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+                    .pNext = nullptr,
+                    .srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT,
+                    .dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT,
+                };
+                cmdbuf.PipelineBarrier(VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT |
+                                           VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT |
+                                           VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT |
+                                           wfi_flags,
+                                       VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, WFI_BARRIER);
+            } else if (aspect_mask != 0) {
+                // All renderpass attachments stay in VK_IMAGE_LAYOUT_GENERAL across passes, so a
+                // single global VkMemoryBarrier replaces 1..9 per-image GENERAL->GENERAL barriers.
+                VkPipelineStageFlags src_stages = 0;
+                VkAccessFlags src_access = 0;
+                if ((aspect_mask & 1u) != 0) {
+                    src_stages |= VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+                    src_access |= VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+                }
+                if ((aspect_mask & 2u) != 0) {
+                    src_stages |= VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT |
+                                  VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
+                    src_access |= VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+                }
+                const VkMemoryBarrier barrier{
+                    .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+                    .pNext = nullptr,
+                    .srcAccessMask = src_access,
+                    .dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT |
+                                     VK_ACCESS_COLOR_ATTACHMENT_READ_BIT |
+                                     VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT |
+                                     VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT |
+                                     VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+                };
+                cmdbuf.PipelineBarrier(src_stages, vk::PIPELINE_STAGE_GRAPHICS_COMPUTE, 0, barrier);
+            }
+            if (has_xfb) [[unlikely]] {
                 static constexpr VkMemoryBarrier XFB_OUTPUT_BARRIER{
                     .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
                     .pNext = nullptr,
                     .srcAccessMask = VK_ACCESS_TRANSFORM_FEEDBACK_WRITE_BIT_EXT,
-                    .dstAccessMask = VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT,
+                    .dstAccessMask =
+                        VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT,
                 };
-                cmdbuf.PipelineBarrier(VK_PIPELINE_STAGE_TRANSFORM_FEEDBACK_BIT_EXT,
-                                       VK_PIPELINE_STAGE_VERTEX_INPUT_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
-                                       0, XFB_OUTPUT_BARRIER);
+                cmdbuf.PipelineBarrier(
+                    VK_PIPELINE_STAGE_TRANSFORM_FEEDBACK_BIT_EXT,
+                    VK_PIPELINE_STAGE_VERTEX_INPUT_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT, 0,
+                    XFB_OUTPUT_BARRIER);
             }
-        });
+        }
+    };
+    static_assert(std::is_trivially_destructible_v<EndRenderPassCmd>);
+    Record(EndRenderPassCmd{
+        .self = this,
+        .area = state.render_area,
+        .wfi_flags = wfi_flags,
+        .aspect_mask = aspect_mask,
+        .has_xfb = has_xfb_used,
+        .trace_pass = trace_pass_enabled,
+    });
 
-        state.renderpass = VkRenderPass{};
-        num_renderpass_images = 0;
+    state.renderpass = VkRenderPass{};
+    renderpass_aspect_mask = 0;
+    rp_ended_since_clock_check = true;
+
+    if (wfi_flags != 0) {
+        NoteWfiRecorded();
     }
-
+}
 
 void Scheduler::AcquireNewChunk() {
-    std::scoped_lock rl{reserve_mutex};
-
-    if (chunk_reserve.empty()) {
-        // If we don't have anything reserved, we need to make a new chunk.
-        chunk = std::make_unique<CommandChunk>();
-    } else {
-        // Otherwise, we can just take from the reserve.
-        chunk = std::move(chunk_reserve.back());
-        chunk_reserve.pop_back();
+    if (back_reserve_count > 0) [[likely]] {
+        chunk = std::move(back_reserve[--back_reserve_count]);
+        return;
     }
+    {
+        std::scoped_lock ql{queue_mutex};
+        if (!chunk_reserve.empty()) {
+            chunk = std::move(chunk_reserve.back());
+            chunk_reserve.pop_back();
+            while (!chunk_reserve.empty() && back_reserve_count < back_reserve.size()) {
+                back_reserve[back_reserve_count++] = std::move(chunk_reserve.back());
+                chunk_reserve.pop_back();
+            }
+            return;
+        }
+    }
+    // Reserve was empty; allocate a new chunk outside the lock.
+    chunk = std::make_unique<CommandChunk>();
 }
 
 } // namespace Vulkan

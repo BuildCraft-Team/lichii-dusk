@@ -70,6 +70,12 @@ public:
 
     virtual void Free(size_t query_id) = 0;
 
+    /// Frees a freshly written query while preserving any pending GPU-side value sync by value
+    /// (prevents use-after-free when CounterReport frees immediate/synced Payload queries).
+    virtual void FreeWithSync(size_t query_id) {
+        Free(query_id);
+    }
+
     /// Free for each id, as one batch.
     virtual void FreeMany(std::span<const size_t> query_ids) {
         for (const size_t query_id : query_ids) {

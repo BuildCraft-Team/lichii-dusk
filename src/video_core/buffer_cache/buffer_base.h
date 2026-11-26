@@ -41,8 +41,7 @@ public:
     static constexpr u64 BASE_PAGE_SIZE = 1ULL << BASE_PAGE_BITS;
 
     explicit BufferBase(VAddr cpu_addr_, u64 size_bytes_)
-        : cpu_addr_cached{static_cast<DAddr>(cpu_addr_)}, cpu_addr{cpu_addr_},
-          size_bytes{size_bytes_} {}
+        : cpu_addr_cached{static_cast<DAddr>(cpu_addr_)}, size_bytes{size_bytes_} {}
 
     explicit BufferBase(NullBufferParams) {}
 
@@ -78,7 +77,7 @@ public:
 
     /// Returns true when vaddr -> vaddr+size is fully contained in the buffer
     [[nodiscard]] bool IsInBounds(VAddr addr, u64 size) const noexcept {
-        return addr >= cpu_addr && addr + size <= cpu_addr + SizeBytes();
+        return addr >= cpu_addr_cached && addr + size <= cpu_addr_cached + SizeBytes();
     }
 
     /// Returns true if the buffer has been marked as picked
@@ -97,7 +96,7 @@ public:
 
     /// Returns the base CPU address of the buffer
     [[nodiscard]] VAddr CpuAddr() const noexcept {
-        return cpu_addr;
+        return cpu_addr_cached;
     }
 
     DAddr cpu_addr_cached = 0;
@@ -105,7 +104,7 @@ public:
     /// Returns the offset relative to the given CPU address
     /// @pre IsInBounds returns true
     [[nodiscard]] u32 Offset(VAddr other_cpu_addr) const noexcept {
-        return static_cast<u32>(other_cpu_addr - cpu_addr);
+        return static_cast<u32>(other_cpu_addr - cpu_addr_cached);
     }
 
     size_t getLRUID() const noexcept {
@@ -116,7 +115,7 @@ public:
         lru_id = lru_id_;
     }
 
-    size_t SizeBytes() const {
+    size_t SizeBytes() const noexcept {
         return size_bytes;
     }
 
@@ -128,12 +127,35 @@ public:
         write_tick = write_tick_;
     }
 
+    [[nodiscard]] u64 LastLruTick() const noexcept {
+        return last_lru_tick;
+    }
+
+    void SetLastLruTick(u64 tick) noexcept {
+        last_lru_tick = tick;
+    }
+
+    [[nodiscard]] u64 FullCleanEpoch() const noexcept {
+        return full_clean_epoch;
+    }
+
+    [[nodiscard]] u32 FullCleanGeneration() const noexcept {
+        return full_clean_generation;
+    }
+
+    void SetFullClean(u64 epoch, u32 generation) noexcept {
+        full_clean_epoch = epoch;
+        full_clean_generation = generation;
+    }
+
 private:
-    VAddr cpu_addr = 0;
+    size_t size_bytes = 0;
+    u64 last_lru_tick = ~u64{0};
+    u64 full_clean_epoch = 0;
+    u32 full_clean_generation = 0;
     BufferFlagBits flags{};
     int stream_score = 0;
     size_t lru_id = SIZE_MAX;
-    size_t size_bytes = 0;
     u64 write_tick = 0;
 };
 

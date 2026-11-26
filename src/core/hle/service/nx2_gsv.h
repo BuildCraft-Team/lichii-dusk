@@ -4342,6 +4342,10 @@ public:
     }
 
     ~INx2GraphicsSystemSession() override {
+        if (m_syncpt_shared) {
+            std::scoped_lock lk{m_syncpt_shared->mutex};
+            m_syncpt_shared->alive = false;
+        }
         if (m_syncpt_memory != nullptr) {
             system.Host1x().GetSyncpointManager().SetGuestMirror({});
         }
@@ -4495,6 +4499,11 @@ private:
         LOG_WARNING(Service, "(STUBBED) nx2:gsv TIPC 204, version={} max_syncpoints={:#x}",
                     version_requested, max_syncpoints);
 
+        if (m_syncpt_events[0] == nullptr) {
+            m_syncpt_events[0] = m_context.CreateEvent("nx2:gsv:SyncptRequest");
+            m_syncpt_events[1] = m_context.CreateEvent("nx2:gsv:SyncptNotify");
+        }
+
         auto rw = ctx.GetObjectFromHandle<Kernel::KTransferMemory>(ctx.GetCopyHandle(0));
         auto ro = ctx.GetObjectFromHandle<Kernel::KTransferMemory>(ctx.GetCopyHandle(1));
         if (rw.IsNotNull() && ro.IsNotNull() && ro->GetSize() >= 0x2000) {
@@ -4516,13 +4525,96 @@ private:
             // the client's TryWaitNativeSync reads this page, and a client woken by an answered
             // wait (nx2:syncpt 201) before the next poll read the old value. Yoshi and the
             // Mysterious Book's movie player then aborted on purpose (2162-0001) a few minutes in.
-            system.Host1x().GetSyncpointManager().SetGuestMirror(
-                [memory = m_syncpt_memory, values = m_syncpt_ro + SyncptValuesOffset,
-                 count = std::min(m_syncpt_count, HostSyncpoints)](u32 id, u32 value) {
-                    if (id < count) {
-                        memory->Write64(values + u64{id} * 8, value);
+            // Also ack any armed wait bit for this syncpt immediately (event-driven) so waits
+            // wake in microseconds without requiring a 2000 Hz CoreTiming poll timer.
+            if (m_syncpt_shared) {
+                std::scoped_lock lk{m_syncpt_shared->mutex};
+                m_syncpt_shared->alive = false;
+            }
+            auto shared = std::make_shared<SyncptSharedState>();
+            shared->memory = m_syncpt_memory;
+            shared->rw_addr = m_syncpt_rw;
+            shared->ro_addr = m_syncpt_ro;
+            shared->count = std::min(m_syncpt_count, HostSyncpoints);
+            shared->words = (m_syncpt_count + 63) / 64;
+            shared->notify_event = m_syncpt_events[1];
+            shared->kernel = &system.Kernel();
+            // m_syncpt_ro is 0x2000 bytes (two 4 KiB pages that may be non-contiguous in host RAM):
+            // resolve page 0 (values) and page 1 (RO summary + RO ack bits) separately.
+            u8* const rw_page = memory.GetPointer(m_syncpt_rw);
+            u8* const ro_values_page = memory.GetPointer(m_syncpt_ro);
+            u8* const ro_ack_page = memory.GetPointer(m_syncpt_ro + 0x1000);
+            if (rw_page != nullptr && (reinterpret_cast<uintptr_t>(rw_page) & 7) == 0) {
+                shared->rw_summary = reinterpret_cast<u64*>(rw_page + SyncptRwSummaryOffset);
+                shared->rw_bits = reinterpret_cast<u64*>(rw_page + SyncptRwBitsOffset);
+            }
+            if (ro_values_page != nullptr &&
+                (reinterpret_cast<uintptr_t>(ro_values_page) & 7) == 0) {
+                shared->ro_values = reinterpret_cast<u64*>(ro_values_page + SyncptValuesOffset);
+            }
+            if (ro_ack_page != nullptr && (reinterpret_cast<uintptr_t>(ro_ack_page) & 7) == 0) {
+                shared->ro_summary =
+                    reinterpret_cast<u64*>(ro_ack_page + (SyncptRoSummaryOffset - 0x1000));
+                shared->ro_bits =
+                    reinterpret_cast<u64*>(ro_ack_page + (SyncptRoBitsOffset - 0x1000));
+            }
+            m_syncpt_shared = shared;
+            system.Host1x().GetSyncpointManager().SetGuestMirror([shared](u32 id, u32 value) {
+                if (id >= shared->count) {
+                    return;
+                }
+                const u32 w = id / 64;
+                const u64 bit = u64{1} << (id % 64);
+                if (shared->ro_values != nullptr) {
+                    // seq_cst store before loading rw_bits (Dekker pairing with guest client
+                    // arming rw_bits then re-reading ro_values).
+                    std::atomic_ref<u64>(shared->ro_values[id])
+                        .store(value, std::memory_order_seq_cst);
+                } else {
+                    std::scoped_lock lk{shared->mutex};
+                    if (!shared->alive) {
+                        return;
                     }
-                });
+                    shared->memory->Write64(shared->ro_addr + SyncptValuesOffset + u64{id} * 8,
+                                            value);
+                }
+                if (shared->rw_bits != nullptr && shared->ro_bits != nullptr) {
+                    const u64 rw_word =
+                        std::atomic_ref<u64>(shared->rw_bits[w]).load(std::memory_order_acquire);
+                    const u64 ro_word =
+                        std::atomic_ref<u64>(shared->ro_bits[w]).load(std::memory_order_relaxed);
+                    if (((rw_word ^ ro_word) & bit) != 0) {
+                        std::scoped_lock lk{shared->mutex};
+                        if (!shared->alive) {
+                            return;
+                        }
+                        const u64 cur_rw = std::atomic_ref<u64>(shared->rw_bits[w])
+                                               .load(std::memory_order_acquire);
+                        const u64 cur_ro = std::atomic_ref<u64>(shared->ro_bits[w])
+                                               .load(std::memory_order_relaxed);
+                        if (((cur_rw ^ cur_ro) & bit) != 0) {
+                            const u64 new_ro = (cur_ro & ~bit) | (cur_rw & bit);
+                            std::atomic_ref<u64>(shared->ro_bits[w])
+                                .store(new_ro, std::memory_order_release);
+                            if (shared->rw_summary != nullptr && shared->ro_summary != nullptr) {
+                                const u64 rw_sum = std::atomic_ref<u64>(*shared->rw_summary)
+                                                       .load(std::memory_order_acquire);
+                                const u64 ro_sum = std::atomic_ref<u64>(*shared->ro_summary)
+                                                       .load(std::memory_order_relaxed);
+                                const u64 sum_bit = u64{1} << w;
+                                std::atomic_ref<u64>(*shared->ro_summary)
+                                    .store((ro_sum & ~sum_bit) | (rw_sum & sum_bit),
+                                           std::memory_order_release);
+                            }
+                            if (shared->notify_event != nullptr) {
+                                shared->notify_event->Signal(*shared->kernel);
+                            }
+                            return;
+                        }
+                    }
+                }
+                shared->dirty[w].fetch_or(bit, std::memory_order_release);
+            });
             if (!m_syncpt_poll) {
                 m_syncpt_poll = Core::Timing::CreateEvent(
                     "nx2:gsv:SyncptPoll",
@@ -4537,10 +4629,6 @@ private:
             LOG_ERROR(Service, "nx2:gsv TIPC 204: missing syncpt transfer memory");
         }
 
-        if (m_syncpt_events[0] == nullptr) {
-            m_syncpt_events[0] = m_context.CreateEvent("nx2:gsv:SyncptRequest");
-            m_syncpt_events[1] = m_context.CreateEvent("nx2:gsv:SyncptNotify");
-        }
         IPC::ResponseBuilder rb{ctx, 2, 2, 0};
         rb.Push(ResultSuccess);
         rb.PushCopyObjects(ctx, *m_syncpt_events[0]); // signalled by the client
@@ -4569,35 +4657,68 @@ private:
         return changed;
     }
 
-    // Answers every armed wait: the value page is current, so the client rechecks its threshold
-    // and rearms if it still has to wait. Acknowledging without a value change costs the client a
-    // wakeup per poll, which keeps waits whose syncpoint we never see from hanging.
+    // Fallback sweep for waits armed on unseen syncpoints or raced against a mirror store.
+    // Normal increments are acknowledged immediately in SetGuestMirror above.
     void PollSyncpts() {
-        if (m_syncpt_memory == nullptr) {
+        auto shared = m_syncpt_shared;
+        if (!shared) {
             return;
         }
-        const u32 words = (m_syncpt_count + 63) / 64;
+        std::scoped_lock lk{shared->mutex};
+        if (!shared->alive || shared->memory == nullptr) {
+            return;
+        }
+        const u32 words = shared->words;
         std::array<u64, 0x40> armed{};
-        for (u32 w = 0; w < words; ++w) {
-            armed[w] = m_syncpt_memory->Read64(m_syncpt_rw + SyncptRwBitsOffset + w * 8);
+        if (shared->rw_bits != nullptr) {
+            for (u32 w = 0; w < words; ++w) {
+                armed[w] = std::atomic_ref<u64>(shared->rw_bits[w]).load(std::memory_order_acquire);
+            }
+        } else {
+            for (u32 w = 0; w < words; ++w) {
+                armed[w] = shared->memory->Read64(shared->rw_addr + SyncptRwBitsOffset + w * 8);
+            }
         }
-        std::array<u64, 0x40> changed_ids{};
-        UpdateSyncptValues(&changed_ids);
+        std::array<u64, 4> changed_ids{};
+        const u32 dirty_words = (shared->count + 63) / 64;
+        for (u32 w = 0; w < dirty_words; ++w) {
+            changed_ids[w] = shared->dirty[w].exchange(0, std::memory_order_acq_rel);
+        }
         bool acked = false;
-        for (u32 w = 0; w < words; ++w) {
-            const u64 ro_address = m_syncpt_ro + SyncptRoBitsOffset + w * 8;
-            if (m_syncpt_memory->Read64(ro_address) != armed[w]) {
-                m_syncpt_memory->Write64(ro_address, armed[w]);
-                acked = true;
+        if (shared->ro_bits != nullptr) {
+            for (u32 w = 0; w < words; ++w) {
+                if (std::atomic_ref<u64>(shared->ro_bits[w]).load(std::memory_order_relaxed) !=
+                    armed[w]) {
+                    std::atomic_ref<u64>(shared->ro_bits[w])
+                        .store(armed[w], std::memory_order_release);
+                    acked = true;
+                }
+                if (w < changed_ids.size() && (armed[w] & changed_ids[w]) != 0) {
+                    acked = true;
+                }
             }
-            if (w < changed_ids.size() && (armed[w] & changed_ids[w]) != 0) {
-                acked = true;
+        } else {
+            for (u32 w = 0; w < words; ++w) {
+                const u64 ro_address = shared->ro_addr + SyncptRoBitsOffset + w * 8;
+                if (shared->memory->Read64(ro_address) != armed[w]) {
+                    shared->memory->Write64(ro_address, armed[w]);
+                    acked = true;
+                }
+                if (w < changed_ids.size() && (armed[w] & changed_ids[w]) != 0) {
+                    acked = true;
+                }
             }
         }
-        m_syncpt_memory->Write64(m_syncpt_ro + SyncptRoSummaryOffset,
-                                 m_syncpt_memory->Read64(m_syncpt_rw + SyncptRwSummaryOffset));
-        if (acked) {
-            m_syncpt_events[1]->Signal(system.Kernel());
+        if (shared->rw_summary != nullptr && shared->ro_summary != nullptr) {
+            const u64 rw_sum =
+                std::atomic_ref<u64>(*shared->rw_summary).load(std::memory_order_acquire);
+            std::atomic_ref<u64>(*shared->ro_summary).store(rw_sum, std::memory_order_release);
+        } else {
+            shared->memory->Write64(shared->ro_addr + SyncptRoSummaryOffset,
+                                    shared->memory->Read64(shared->rw_addr + SyncptRwSummaryOffset));
+        }
+        if (acked && shared->notify_event != nullptr) {
+            shared->notify_event->Signal(*shared->kernel);
         }
     }
 
@@ -5061,7 +5182,26 @@ private:
         ReturnRawSession(system, ctx, std::move(nvsrv));
     }
 
-    static constexpr std::chrono::nanoseconds SyncptPollInterval{std::chrono::microseconds{500}};
+    struct SyncptSharedState {
+        Common::NativeMutex mutex;
+        bool alive{true};
+        Core::Memory::Memory* memory{};
+        u64 rw_addr{};
+        u64 ro_addr{};
+        u64* ro_values{};
+        u64* ro_summary{};
+        u64* ro_bits{};
+        u64* rw_summary{};
+        u64* rw_bits{};
+        u32 count{};
+        u32 words{};
+        Kernel::KEvent* notify_event{};
+        Kernel::KernelCore* kernel{};
+        std::array<std::atomic<u64>, 4> dirty{};
+    };
+
+    // Fallback sweep interval only; normal syncpt waits wake immediately via SetGuestMirror.
+    static constexpr std::chrono::nanoseconds SyncptPollInterval{std::chrono::milliseconds{16}};
 
     std::shared_ptr<Nx2NativeObjects> m_objects{std::make_shared<Nx2NativeObjects>()};
     KernelHelpers::ServiceContext m_context;
@@ -5071,6 +5211,7 @@ private:
     u64 m_syncpt_ro{};
     u32 m_syncpt_count{};
     std::array<u32, HostSyncpoints> m_syncpt_polled_values{};
+    std::shared_ptr<SyncptSharedState> m_syncpt_shared;
     std::shared_ptr<Core::Timing::EventType> m_syncpt_poll;
 };
 

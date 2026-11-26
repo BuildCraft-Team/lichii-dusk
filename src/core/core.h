@@ -319,16 +319,24 @@ public:
     [[nodiscard]] const Kernel::KProcess* ApplicationProcess() const;
 
     /// Provides a reference to the core timing instance.
-    [[nodiscard]] Timing::CoreTiming& CoreTiming();
+    [[nodiscard]] Timing::CoreTiming& CoreTiming() {
+        return *m_core_timing_ptr;
+    }
 
     /// Provides a constant reference to the core timing instance.
-    [[nodiscard]] const Timing::CoreTiming& CoreTiming() const;
+    [[nodiscard]] const Timing::CoreTiming& CoreTiming() const {
+        return *m_core_timing_ptr;
+    }
 
     /// Provides a reference to the kernel instance.
-    [[nodiscard]] Kernel::KernelCore& Kernel();
+    [[nodiscard]] Kernel::KernelCore& Kernel() {
+        return *m_kernel_ptr;
+    }
 
     /// Provides a constant reference to the kernel instance.
-    [[nodiscard]] const Kernel::KernelCore& Kernel() const;
+    [[nodiscard]] const Kernel::KernelCore& Kernel() const {
+        return *m_kernel_ptr;
+    }
 
     /// Gets a mutable reference to the HID interface.
     [[nodiscard]] HID::HIDCore& HIDCore();
@@ -487,6 +495,10 @@ public:
 
     struct Impl;
     std::unique_ptr<Impl> impl;
+
+private:
+    Kernel::KernelCore* m_kernel_ptr{};
+    Timing::CoreTiming* m_core_timing_ptr{};
 };
 
 } // namespace Core

@@ -3,10 +3,14 @@
 
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <algorithm>
+#include <limits>
 #include <mutex>
 #include <set>
 #include <cstdlib>
+#include "common/alignment.h"
 #include "common/assert.h"
+#include "common/div_ceil.h"
 #include "common/logging.h"
 #include "video_core/engines/fermi_2d.h"
 #include "video_core/engines/sw_blitter/blitter.h"
@@ -33,6 +37,62 @@ Fermi2D::Fermi2D(MemoryManager& memory_manager_) : memory_manager{memory_manager
 }
 
 Fermi2D::~Fermi2D() = default;
+
+u64 Fermi2D::DestinationFootprintBytes(const Surface& dst) {
+    const auto pixel_format =
+        VideoCore::Surface::TryPixelFormatFromRenderTargetFormat(dst.format);
+    if (!pixel_format) {
+        return 0;
+    }
+    const u64 bpp = BytesPerBlock(*pixel_format);
+    const u64 width = dst.width;
+    const u64 height = dst.height;
+    const u64 depth = dst.depth == 0 ? 1ULL : u64{dst.depth};
+    if (bpp == 0 || width == 0 || height == 0 || dst.layer >= depth) {
+        return 0;
+    }
+    constexpr u64 MaxU64 = (std::numeric_limits<u64>::max)();
+    if (dst.linear == MemoryLayout::Pitch) {
+        if (width > MaxU64 / bpp) {
+            return 0;
+        }
+        const u64 row_stride = (std::max)(u64{dst.pitch}, width * bpp);
+        if (row_stride == 0 || row_stride > MaxU64 / height) {
+            return 0;
+        }
+        const u64 slice_bytes = row_stride * height;
+        if (slice_bytes > MaxU64 / depth) {
+            return 0;
+        }
+        return slice_bytes * depth;
+    }
+    if (dst.block_height > 5 || dst.block_depth > 5) {
+        return 0;
+    }
+    constexpr u64 GobSizeX = 64;
+    constexpr u64 GobSizeY = 8;
+    constexpr u64 GobSize = GobSizeX * GobSizeY;
+    if (width > MaxU64 / bpp) {
+        return 0;
+    }
+    const u64 gobs_x = Common::DivCeil(width * bpp, GobSizeX);
+    const u64 block_y = 1ULL << dst.block_height;
+    const u64 block_z = 1ULL << dst.block_depth;
+    const u64 gobs_y = Common::AlignUp(Common::DivCeil(height, GobSizeY), block_y);
+    const u64 gobs_z = Common::AlignUp(depth, block_z);
+    if (gobs_x == 0 || gobs_y == 0 || gobs_z == 0 || gobs_x > MaxU64 / gobs_y) {
+        return 0;
+    }
+    const u64 xy = gobs_x * gobs_y;
+    if (xy > MaxU64 / gobs_z) {
+        return 0;
+    }
+    const u64 xyz = xy * gobs_z;
+    if (xyz > MaxU64 / GobSize) {
+        return 0;
+    }
+    return xyz * GobSize;
+}
 
 void Fermi2D::BindRasterizer(VideoCore::RasterizerInterface* rasterizer_) {
     rasterizer = rasterizer_;

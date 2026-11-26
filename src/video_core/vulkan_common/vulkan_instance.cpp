@@ -11,6 +11,7 @@
 #include <span>
 #include <vector>
 
+#include "video_core/vulkan_common/streamline_build.h"
 #include "common/common_types.h"
 #include "common/dynamic_library.h"
 #include "common/logging.h"

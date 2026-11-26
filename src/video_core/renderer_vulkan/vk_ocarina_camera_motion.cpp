@@ -8,6 +8,7 @@
 #include <cstdlib>
 #include <optional>
 
+#include "video_core/vulkan_common/streamline_build.h"
 #include "common/logging.h"
 #include "common/settings.h"
 #include "video_core/fsr.h"

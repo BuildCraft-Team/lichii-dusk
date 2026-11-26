@@ -85,6 +85,55 @@ bool TranslatorVisitor::AtomicMemOp(Imm<2> size, bool A, bool R, Reg Rs, Imm<4> 
     }
 
     const IR::U64 address = AtomicAddress(*this, Rn);
+
+    if (options.native_lse_atomics && (opv <= 0b0011 || opv == 0b1000)) {
+        const IR::UAny s = X(bytes * 8, Rs);
+        IR::UAny old = [&]() -> IR::UAny {
+            switch (opv) {
+            case 0b0000:  // LDADD / STADD
+                switch (bytes) {
+                case 1: return ir.AtomicAdd8(address, s);
+                case 2: return ir.AtomicAdd16(address, s);
+                case 4: return ir.AtomicAdd32(address, s);
+                default: return ir.AtomicAdd64(address, s);
+                }
+            case 0b0001:  // LDCLR / STCLR
+                switch (bytes) {
+                case 1: return ir.AtomicClear8(address, s);
+                case 2: return ir.AtomicClear16(address, s);
+                case 4: return ir.AtomicClear32(address, s);
+                default: return ir.AtomicClear64(address, s);
+                }
+            case 0b0010:  // LDEOR / STEOR
+                switch (bytes) {
+                case 1: return ir.AtomicEor8(address, s);
+                case 2: return ir.AtomicEor16(address, s);
+                case 4: return ir.AtomicEor32(address, s);
+                default: return ir.AtomicEor64(address, s);
+                }
+            case 0b0011:  // LDSET / STSET
+                switch (bytes) {
+                case 1: return ir.AtomicSet8(address, s);
+                case 2: return ir.AtomicSet16(address, s);
+                case 4: return ir.AtomicSet32(address, s);
+                default: return ir.AtomicSet64(address, s);
+                }
+            default:  // 0b1000: SWP
+                switch (bytes) {
+                case 1: return ir.AtomicSwap8(address, s);
+                case 2: return ir.AtomicSwap16(address, s);
+                case 4: return ir.AtomicSwap32(address, s);
+                default: return ir.AtomicSwap64(address, s);
+                }
+            }
+        }();
+        if (Rt != Reg::ZR) {
+            const size_t regsize = bytes == 8 ? 64 : 32;
+            X(regsize, Rt, ZeroExtend(old, regsize));
+        }
+        return true;
+    }
+
     const IR::AccType acctype = AtomicAccType(A, R);
     const IR::U64 old = AtomicLoadZext(*this, address, bytes, acctype);
     const IR::U64 s = AtomicZeroExtendReg(*this, Rs, bytes);
@@ -137,6 +186,25 @@ bool TranslatorVisitor::LDAPR_sz(Imm<2> size, Reg Rn, Reg Rt) {
 bool TranslatorVisitor::CompareAndSwap(Imm<2> size, bool L, Reg Rs, bool o0, Reg Rn, Reg Rt) {
     const size_t bytes = size_t{1} << size.ZeroExtend<size_t>();
     const IR::U64 address = AtomicAddress(*this, Rn);
+
+    if (options.native_lse_atomics) {
+        const IR::UAny expected = X(bytes * 8, Rs);
+        const IR::UAny desired = X(bytes * 8, Rt);
+        IR::UAny old = [&]() -> IR::UAny {
+            switch (bytes) {
+            case 1: return ir.AtomicCompareAndSwap8(address, expected, desired);
+            case 2: return ir.AtomicCompareAndSwap16(address, expected, desired);
+            case 4: return ir.AtomicCompareAndSwap32(address, expected, desired);
+            default: return ir.AtomicCompareAndSwap64(address, expected, desired);
+            }
+        }();
+        if (Rs != Reg::ZR) {
+            const size_t regsize = bytes == 8 ? 64 : 32;
+            X(regsize, Rs, ZeroExtend(old, regsize));
+        }
+        return true;
+    }
+
     const IR::AccType acctype = AtomicAccType(L, o0);
 
     const IR::U64 old = AtomicLoadZext(*this, address, bytes, acctype);

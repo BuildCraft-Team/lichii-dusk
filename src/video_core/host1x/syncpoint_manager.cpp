@@ -68,7 +68,9 @@ void SyncpointManager::DeregisterAction(std::list<RegisteredAction>& action_stor
         if (running_in == nullptr || running_in->thread == std::this_thread::get_id()) {
             return;
         }
+        action_done_waiters.fetch_add(1, std::memory_order_relaxed);
         action_done_cv.wait(lk);
+        action_done_waiters.fetch_sub(1, std::memory_order_relaxed);
     }
 }
 
@@ -85,8 +87,8 @@ void SyncpointManager::IncrementGuest(u32 syncpoint_id) {
         LOG_ERROR(HW_GPU, "Ignoring increment of invalid syncpoint {:#x}", syncpoint_id);
         return;
     }
-    Increment(syncpoints_guest[syncpoint_id], wait_guest_cv, guest_action_storage[syncpoint_id],
-              syncpoint_id);
+    Increment(syncpoints_guest[syncpoint_id], wait_guest_cv, wait_guest_waiters,
+              guest_action_storage[syncpoint_id], syncpoint_id);
 }
 
 void SyncpointManager::SetGuestMirror(GuestMirror mirror) {
@@ -98,18 +100,37 @@ void SyncpointManager::IncrementHost(u32 syncpoint_id) {
     if (syncpoint_id >= NUM_MAX_SYNCPOINTS) {
         return;
     }
-    Increment(syncpoints_host[syncpoint_id], wait_host_cv, host_action_storage[syncpoint_id]);
+    Increment(syncpoints_host[syncpoint_id], wait_host_cv, wait_host_waiters,
+              host_action_storage[syncpoint_id]);
 }
 
 void SyncpointManager::WaitGuest(u32 syncpoint_id, u32 expected_value) {
-    Wait(syncpoints_guest[syncpoint_id], wait_guest_cv, expected_value);
+    Wait(syncpoints_guest[syncpoint_id], wait_guest_cv, wait_guest_waiters, expected_value);
+}
+
+bool SyncpointManager::WaitGuestUntil(u32 syncpoint_id, u32 expected_value,
+                                      std::chrono::steady_clock::time_point deadline) {
+    const auto reached = [&] { return IsReadyGuest(syncpoint_id, expected_value); };
+    if (reached()) {
+        return true;
+    }
+
+    std::unique_lock lk(guard);
+    if (reached()) {
+        return true;
+    }
+    wait_guest_waiters.fetch_add(1, std::memory_order_relaxed);
+    const bool ready = wait_guest_cv.wait_until(lk, deadline, reached);
+    wait_guest_waiters.fetch_sub(1, std::memory_order_relaxed);
+    return ready;
 }
 
 void SyncpointManager::WaitHost(u32 syncpoint_id, u32 expected_value) {
-    Wait(syncpoints_host[syncpoint_id], wait_host_cv, expected_value);
+    Wait(syncpoints_host[syncpoint_id], wait_host_cv, wait_host_waiters, expected_value);
 }
 
 void SyncpointManager::Increment(std::atomic<u32>& syncpoint, std::condition_variable& wait_cv,
+                                 std::atomic<u32>& wait_waiters,
                                  std::list<RegisteredAction>& action_storage,
                                  std::optional<u32> mirrored_id) {
     std::unique_lock lk(guard);
@@ -119,7 +140,9 @@ void SyncpointManager::Increment(std::atomic<u32>& syncpoint, std::condition_var
         guest_mirror(*mirrored_id, syncpoint.load(std::memory_order_relaxed) + 1);
     }
     const u32 new_value{syncpoint.fetch_add(1, std::memory_order_acq_rel) + 1};
-    wait_cv.notify_all();
+    if (wait_waiters.load(std::memory_order_relaxed) != 0) [[unlikely]] {
+        wait_cv.notify_all();
+    }
     auto end = action_storage.begin();
     while (end != action_storage.end() && end->expected_value <= new_value) {
         ++end;
@@ -143,20 +166,27 @@ void SyncpointManager::Increment(std::atomic<u32>& syncpoint, std::condition_var
         action = nullptr;
         lk.lock();
         due.running = 0;
-        action_done_cv.notify_all();
+        if (action_done_waiters.load(std::memory_order_relaxed) != 0) [[unlikely]] {
+            action_done_cv.notify_all();
+        }
     }
     std::erase(due_actions, &due);
 }
 
 void SyncpointManager::Wait(std::atomic<u32>& syncpoint, std::condition_variable& wait_cv,
-                            u32 expected_value) {
+                            std::atomic<u32>& wait_waiters, u32 expected_value) {
     const auto pred = [&]() { return syncpoint.load(std::memory_order_acquire) >= expected_value; };
     if (pred()) {
         return;
     }
 
     std::unique_lock lk(guard);
+    if (pred()) {
+        return;
+    }
+    wait_waiters.fetch_add(1, std::memory_order_relaxed);
     wait_cv.wait(lk, pred);
+    wait_waiters.fetch_sub(1, std::memory_order_relaxed);
 }
 
 } // namespace Host1x

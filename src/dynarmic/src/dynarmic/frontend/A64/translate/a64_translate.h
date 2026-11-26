@@ -38,6 +38,25 @@ struct TranslationOptions {
     /// If this is false, we treat the instruction as a NOP.
     /// If this is true, we emit an ExceptionRaised instruction.
     bool hook_hint_instructions = true;
+
+    /// Emit native hardware LSE atomic IR opcodes (LDADD/SWP/CAS/LDCLR/LDSET/LDEOR)
+    /// without terminating the basic block (x64 64-bit fastmem + Unsafe_IgnoreGlobalMonitor).
+    bool native_lse_atomics = false;
+
+    /// Inline SVC 0x10 (GetCurrentProcessorNumber) and 0x1E (GetSystemTick) without breaking blocks.
+    bool inline_fast_svcs = false;
+    u32 core_index = 0;
+    /// Enable SVC; RET co-emission when the corresponding fast SVC thunk is installed.
+    bool fast_svc_0b = false;
+    bool fast_svc_1a = false;
+    bool fast_svc_1b = false;
+    bool fast_svc_1d = false;
+
+    /// Enable same-4KiB-page direct-target lookahead for dead-NZCV at conditional branch exits.
+    bool dead_nzcv_lookahead = false;
+
+    /// If false, ISB is translated as a NOP without terminating the basic block.
+    bool hook_isb = false;
 };
 
 /**

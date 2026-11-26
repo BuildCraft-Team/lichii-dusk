@@ -26,6 +26,7 @@
 #include "core/hle/kernel/k_timer_task.h"
 #include "core/hle/kernel/k_typed_address.h"
 #include "core/hle/kernel/k_worker_task.h"
+#include "core/hle/kernel/kernel.h"
 #include "core/hle/kernel/slab_helpers.h"
 #include "core/hle/kernel/svc_common.h"
 #include "core/hle/kernel/svc_types.h"
@@ -123,13 +124,22 @@ enum class StepState : u32 {
     StepPerformed, ///< Thread has stepped, waiting to be scheduled again
 };
 
-void SetCurrentThread(KernelCore& kernel, KThread* thread);
-KThread* GetCurrentThreadPointer(KernelCore& kernel);
-KThread& GetCurrentThread(KernelCore& kernel);
-KProcess* GetCurrentProcessPointer(KernelCore& kernel);
-KProcess& GetCurrentProcess(KernelCore& kernel);
-s32 GetCurrentCoreId(KernelCore& kernel);
-Core::Memory::Memory& GetCurrentMemory(KernelCore& kernel);
+inline void SetCurrentThread(KernelCore& kernel, KThread* thread) {
+    kernel.SetCurrentEmuThread(thread);
+}
+
+inline KThread* GetCurrentThreadPointer(KernelCore& kernel) {
+    return kernel.GetCurrentEmuThread();
+}
+
+inline KThread& GetCurrentThread(KernelCore& kernel) {
+    return *GetCurrentThreadPointer(kernel);
+}
+
+inline KProcess* GetCurrentProcessPointer(KernelCore& kernel);
+inline KProcess& GetCurrentProcess(KernelCore& kernel);
+inline s32 GetCurrentCoreId(KernelCore& kernel);
+inline Core::Memory::Memory& GetCurrentMemory(KernelCore& kernel);
 
 class KThread final : public KAutoObjectWithSlabHeapAndContainer<KThread, KWorkerTask>,
                       public Common::IntrusiveListBaseNode<KThread>,
@@ -254,16 +264,47 @@ public:
     /// Sets the value of the TPIDR_EL0 Read/Write system register for this thread.
     void SetTpidrEl0(u64 value) {
         m_thread_context.tpidr = value;
+        BumpContextEpoch();
     }
 
     void CloneFpuStatus(KernelCore& kernel);
 
     Svc::ThreadContext& GetContext() {
+        BumpContextEpoch();
         return m_thread_context;
     }
 
     const Svc::ThreadContext& GetContext() const {
         return m_thread_context;
+    }
+
+    u64 GetContextEpoch() const noexcept {
+        return m_context_epoch.load(std::memory_order_relaxed);
+    }
+
+    u64 BumpContextEpoch() noexcept {
+        const u64 next = m_context_epoch.load(std::memory_order_relaxed) + 1;
+        m_context_epoch.store(next, std::memory_order_relaxed);
+        return next;
+    }
+
+    Handle GetCachedSelfHandle() const noexcept {
+        return m_cached_self_handle.load(std::memory_order_acquire);
+    }
+
+    void SetCachedSelfHandle(Handle handle) noexcept {
+        m_cached_self_handle.store(handle, std::memory_order_release);
+    }
+
+    void ClearCachedSelfHandleIf(Handle handle) noexcept {
+        Handle expected = handle;
+        m_cached_self_handle.compare_exchange_strong(expected, Svc::InvalidHandle,
+                                                     std::memory_order_seq_cst,
+                                                     std::memory_order_relaxed);
+    }
+
+    void ClearCachedSelfHandle() noexcept {
+        m_cached_self_handle.store(Svc::InvalidHandle, std::memory_order_seq_cst);
     }
 
     std::shared_ptr<Common::Fiber>& GetHostContext();
@@ -277,6 +318,7 @@ public:
     }
 
     void SetState(KernelCore& kernel, ThreadState state);
+    void SetStateLocked(KernelCore& kernel, ThreadState state);
 
     StepState GetStepState() const {
         return m_step_state;
@@ -299,16 +341,24 @@ public:
     }
 
     void SetEnteredKernel() {
-        m_entered_kernel.store(true, std::memory_order_release);
+        if (!m_entered_kernel.load(std::memory_order_relaxed)) [[unlikely]] {
+            m_entered_kernel.store(true, std::memory_order_release);
+        }
+    }
+
+    [[nodiscard]] u8* EnteredKernelBytePtr() noexcept {
+        static_assert(sizeof(m_entered_kernel) == 1);
+        return reinterpret_cast<u8*>(&m_entered_kernel);
     }
 
     void AddCpuTime(s32 core_id, s64 amount) {
-        m_cpu_time += amount;
+        m_cpu_time.store(m_cpu_time.load(std::memory_order_relaxed) + amount,
+                         std::memory_order_relaxed);
         // TODO(bunnei): Debug kernels track per-core tick counts. Should we?
     }
 
     s64 GetCpuTime() const {
-        return m_cpu_time;
+        return m_cpu_time.load(std::memory_order_relaxed);
     }
 
     /// EDEN_NX2_GUEST_THREAD_STATS: this thread's counters, made on first use.
@@ -334,6 +384,10 @@ public:
 
     KProcess* GetOwnerProcess() const {
         return m_parent;
+    }
+
+    Core::Memory::Memory* GetOwnerMemory() const {
+        return m_memory;
     }
 
     bool IsUserThread() const {
@@ -526,12 +580,14 @@ public:
     }
 
     void DisableDispatch(KernelCore& kernel) {
-        ASSERT(GetCurrentThread(kernel).GetDisableDispatchCount() >= 0);
+        DEBUG_ASSERT(this == GetCurrentThreadPointer(kernel));
+        DEBUG_ASSERT(this->GetDisableDispatchCount() >= 0);
         this->GetStackParameters().disable_count++;
     }
 
     void EnableDispatch(KernelCore& kernel) {
-        ASSERT(GetCurrentThread(kernel).GetDisableDispatchCount() > 0);
+        DEBUG_ASSERT(this == GetCurrentThreadPointer(kernel));
+        DEBUG_ASSERT(this->GetDisableDispatchCount() > 0);
         this->GetStackParameters().disable_count--;
     }
 
@@ -635,14 +691,14 @@ public:
     // into things.
 
     void SetUserAddressKey(KProcessAddress key, u32 val) {
-        ASSERT(m_waiting_lock_info == nullptr);
+        DEBUG_ASSERT(m_waiting_lock_info == nullptr);
         m_address_key = key;
         m_address_key_value = val;
         m_is_kernel_address_key = false;
     }
 
     void SetKernelAddressKey(KProcessAddress key) {
-        ASSERT(m_waiting_lock_info == nullptr);
+        DEBUG_ASSERT(m_waiting_lock_info == nullptr);
         m_address_key = key;
         m_is_kernel_address_key = true;
     }
@@ -653,7 +709,9 @@ public:
 
     void BeginWait(KernelCore& kernel, KThreadQueue* queue);
     void NotifyAvailable(KernelCore& kernel, KSynchronizationObject* signaled_object, Result wait_result);
+    void NotifyAvailableLocked(KernelCore& kernel, KSynchronizationObject* signaled_object, Result wait_result);
     void EndWait(KernelCore& kernel, Result wait_result);
+    void EndWaitLocked(KernelCore& kernel, Result wait_result);
     void CancelWait(KernelCore& kernel, Result wait_result, bool cancel_timer_task);
 
     s32 GetNumKernelWaiters() const {
@@ -674,6 +732,8 @@ public:
 
     void RequestDummyThreadWait(KernelCore& kernel);
     void DummyThreadBeginWait(KernelCore& kernel);
+    bool DummyThreadMarkRunnableLocked(KernelCore& kernel) noexcept;
+    void DummyThreadNotifyWake() noexcept;
     void DummyThreadEndWait(KernelCore& kernel);
 
     uintptr_t GetArgument() const {
@@ -803,25 +863,37 @@ private:
         ConditionVariableThreadTreeTraits::TreeType<LockWithPriorityInheritanceComparator>;
 
 public:
+    struct LockInfoBase {
+        KThread* m_owner{};
+        KProcessAddress m_address_key{};
+        KThread* m_single_waiter{};
+        bool m_is_kernel_address_key{};
+        bool m_is_inline{};
+
+        KThread* GetOwner() const {
+            return m_owner;
+        }
+        KProcessAddress GetAddressKey() const {
+            return m_address_key;
+        }
+        bool GetIsKernelAddressKey() const {
+            return m_is_kernel_address_key;
+        }
+        bool IsInline() const {
+            return m_is_inline;
+        }
+    };
+
     class LockWithPriorityInheritanceInfo
         : public KSlabAllocated<LockWithPriorityInheritanceInfo>,
-          public Common::IntrusiveListBaseNode<LockWithPriorityInheritanceInfo> {
+          public Common::IntrusiveListBaseNode<LockWithPriorityInheritanceInfo>,
+          public LockInfoBase {
     public:
         explicit LockWithPriorityInheritanceInfo(KernelCore&) {}
 
         static LockWithPriorityInheritanceInfo* Create(KernelCore& kernel,
                                                        KProcessAddress address_key,
-                                                       bool is_kernel_address_key) {
-            // Create a new lock info.
-            auto* new_lock = LockWithPriorityInheritanceInfo::Allocate(kernel);
-            ASSERT(new_lock != nullptr);
-
-            // Set the new lock's address key.
-            new_lock->m_address_key = address_key;
-            new_lock->m_is_kernel_address_key = is_kernel_address_key;
-
-            return new_lock;
-        }
+                                                       bool is_kernel_address_key);
 
         void SetOwner(KThread* new_owner) {
             // Set new owner.
@@ -858,37 +930,48 @@ public:
             return m_tree;
         }
 
-        KProcessAddress GetAddressKey() const {
-            return m_address_key;
-        }
-        bool GetIsKernelAddressKey() const {
-            return m_is_kernel_address_key;
-        }
-        KThread* GetOwner() const {
-            return m_owner;
-        }
         u32 GetWaiterCount() const {
             return m_waiter_count;
         }
 
     private:
         LockWithPriorityInheritanceThreadTree m_tree{};
-        KProcessAddress m_address_key{};
-        KThread* m_owner{};
         u32 m_waiter_count{};
-        bool m_is_kernel_address_key{};
     };
 
-    void SetWaitingLockInfo(LockWithPriorityInheritanceInfo* lock) {
+    void SetWaitingLockInfo(LockInfoBase* lock) {
         m_waiting_lock_info = lock;
     }
 
-    LockWithPriorityInheritanceInfo* GetWaitingLockInfo() {
+    LockInfoBase* GetWaitingLockInfo() {
         return m_waiting_lock_info;
     }
 
     void AddHeldLock(KernelCore& kernel, LockWithPriorityInheritanceInfo* lock_info);
-    LockWithPriorityInheritanceInfo* FindHeldLock(KernelCore& kernel, KProcessAddress address_key, bool is_kernel_address_key);
+    LockWithPriorityInheritanceInfo* FindHeldLock(KernelCore& kernel, KProcessAddress address_key,
+                                                  bool is_kernel_address_key) {
+        if (m_held_lock_info_list.empty()) [[likely]] {
+            return nullptr;
+        }
+        return FindHeldLockSlow(kernel, address_key, is_kernel_address_key);
+    }
+    LockWithPriorityInheritanceInfo* FindHeldLockSlow(KernelCore& kernel,
+                                                      KProcessAddress address_key,
+                                                      bool is_kernel_address_key);
+    bool HasHeldLockForKey(KProcessAddress address_key, bool is_kernel_address_key) const {
+        if (m_inline_lock.m_single_waiter != nullptr &&
+            m_inline_lock.m_address_key == address_key &&
+            m_inline_lock.m_is_kernel_address_key == is_kernel_address_key) {
+            return true;
+        }
+        for (const auto& lock : m_held_lock_info_list) {
+            if (lock.GetAddressKey() == address_key &&
+                lock.GetIsKernelAddressKey() == is_kernel_address_key) {
+                return true;
+            }
+        }
+        return false;
+    }
 
 private:
     using LockWithPriorityInheritanceInfoList =
@@ -902,6 +985,8 @@ private:
     std::atomic<s64> m_cpu_time{};
     KProcessAddress m_address_key{};
     KProcess* m_parent{};
+    Core::Memory::Memory* m_memory{};
+    u64* m_tls_cpu_time_host_ptr{};
     KVirtualAddress m_kernel_stack_top{};
     u32* m_light_ipc_data{};
     KProcessAddress m_tls_address{};
@@ -914,8 +999,11 @@ private:
     std::atomic<Nx2ThreadStats::Counters*> m_nx2_stats{};
     std::array<QueueEntry, Core::Hardware::NUM_CPU_CORES> m_per_core_priority_queue_entry{};
     KThreadQueue* m_wait_queue{};
+    LockInfoBase m_inline_lock{};
     LockWithPriorityInheritanceInfoList m_held_lock_info_list{};
-    LockWithPriorityInheritanceInfo* m_waiting_lock_info{};
+    LockInfoBase* m_waiting_lock_info{};
+    std::atomic<Handle> m_cached_self_handle{Svc::InvalidHandle};
+    std::atomic<u64> m_context_epoch{1};
     WaiterList m_pinned_waiter_list{};
     u32 m_address_key_value{};
     u32 m_suspend_request_flags{};
@@ -941,16 +1029,35 @@ private:
     s8 m_priority_inheritance_count{};
     bool m_resource_limit_release_hint{};
     bool m_is_kernel_address_key{};
+    bool IsContextLocked() const noexcept {
+        return m_context_locked.load(std::memory_order_relaxed);
+    }
+
+    bool TryLockContext() noexcept {
+        return !m_context_locked.load(std::memory_order_relaxed) &&
+               !m_context_locked.exchange(true, std::memory_order_acquire);
+    }
+
+    void UnlockContext() noexcept {
+        m_context_locked.store(false, std::memory_order_release);
+    }
+
     StackParameters m_stack_parameters{};
-    std::mutex m_context_guard{};
+    // Isolate m_context_locked onto its own cache line without alignas(64) so alignof(KThread)
+    // stays unchanged for KSlabHeap<KThread>.
+    std::array<u8, 64> m_context_lock_pad_before{};
+    std::atomic<bool> m_context_locked{false};
+    std::array<u8, 64 - sizeof(std::atomic<bool>)> m_context_lock_pad_after{};
 
     // For emulation
     std::shared_ptr<Common::Fiber> m_host_context{};
     ThreadType m_thread_type{};
     StepState m_step_state{};
-    bool m_dummy_thread_runnable{true};
-    std::mutex m_dummy_thread_mutex{};
-    std::condition_variable m_dummy_thread_cv{};
+    static constexpr u32 DummyWaiting = 0;
+    static constexpr u32 DummyRunnable = 1;
+    static constexpr u32 DummySleeping = 2;
+    std::atomic<u32> m_dummy_thread_state{DummyRunnable};
+    std::atomic<u32> m_dummy_thread_wakers{0};
 
     // For debugging
     std::vector<KSynchronizationObject*> m_wait_objects_for_debugging{};
@@ -965,7 +1072,7 @@ public:
 
     void SetConditionVariable(ConditionVariableThreadTree* tree, KProcessAddress address,
                               u64 cv_key, u32 value) {
-        ASSERT(m_waiting_lock_info == nullptr);
+        DEBUG_ASSERT(m_waiting_lock_info == nullptr);
         m_condvar_tree = tree;
         m_condvar_key = cv_key;
         m_address_key = address;
@@ -982,7 +1089,7 @@ public:
     }
 
     void SetAddressArbiter(ConditionVariableThreadTree* tree, u64 address) {
-        ASSERT(m_waiting_lock_info == nullptr);
+        DEBUG_ASSERT(m_waiting_lock_info == nullptr);
         m_condvar_tree = tree;
         m_condvar_key = address;
     }
@@ -999,6 +1106,22 @@ public:
         return m_condvar_tree;
     }
 };
+
+inline KProcess* GetCurrentProcessPointer(KernelCore& kernel) {
+    return GetCurrentThread(kernel).GetOwnerProcess();
+}
+
+inline KProcess& GetCurrentProcess(KernelCore& kernel) {
+    return *GetCurrentProcessPointer(kernel);
+}
+
+inline s32 GetCurrentCoreId(KernelCore& kernel) {
+    return GetCurrentThread(kernel).GetCurrentCore();
+}
+
+inline Core::Memory::Memory& GetCurrentMemory(KernelCore& kernel) {
+    return *GetCurrentThread(kernel).GetOwnerMemory();
+}
 
 class KScopedDisableDispatch {
 public:

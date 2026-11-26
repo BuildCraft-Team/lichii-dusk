@@ -306,6 +306,14 @@ public:
         s32 src_y1;
     };
 
+    static constexpr u32 DstStartMethod = 0x80;
+    static constexpr u32 DstRegisterCount = sizeof(Surface) / sizeof(u32);
+    static constexpr u32 BlitMethod = 0x237;
+
+    /// Conservative byte footprint written into `dst` starting at `dst.Address()`. Returns 0 if
+    /// the destination format or dimensions cannot be decoded safely.
+    [[nodiscard]] static u64 DestinationFootprintBytes(const Surface& dst);
+
 private:
     VideoCore::RasterizerInterface* rasterizer = nullptr;
     std::unique_ptr<Blitter::SoftwareBlitEngine> sw_blitter;
@@ -360,5 +368,8 @@ ASSERT_REG_POSITION(big_endian_control, 0x870);
 ASSERT_REG_POSITION(pixels_from_memory, 0x880);
 
 #undef ASSERT_REG_POSITION
+
+static_assert(Fermi2D::DstStartMethod == FERMI2D_REG_INDEX(dst));
+static_assert(Fermi2D::BlitMethod == FERMI2D_REG_INDEX(pixels_from_memory.src_y0) + 1);
 
 } // namespace Tegra::Engines

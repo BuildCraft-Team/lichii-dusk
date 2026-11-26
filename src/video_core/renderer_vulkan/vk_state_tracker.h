@@ -32,7 +32,13 @@ enum : u8 {
     VertexBinding31 = VertexBinding0 + 31,
 
     Viewports,
+    Viewport0,
+    Viewport15 = Viewport0 + 15,
+    ViewportAll,
     Scissors,
+    Scissor0,
+    Scissor15 = Scissor0 + 15,
+    ScissorAll,
     DepthBias,
     BlendConstants,
     DepthBounds,
@@ -84,15 +90,26 @@ public:
 
     void InvalidateCommandBufferState() {
         (*flags) |= invalidation_flags;
+        *pipeline_dirty_shadow |= VideoCommon::PipeDirty::All;
         current_topology = INVALID_TOPOLOGY;
         stencil_reset = true;
     }
 
     void InvalidateInputState() {
         (*flags)[Dirty::VertexInput] = true;
+        (*flags)[VideoCommon::Dirty::VertexBuffers] = true;
         (*flags)[Dirty::PrimitiveRestartEnable] = true;
+        *pipeline_dirty_shadow |=
+            VideoCommon::PipeDirty::VertexInput | VideoCommon::PipeDirty::DynState;
         for (std::size_t index = VideoCommon::Dirty::VertexBuffer0;
              index <= VideoCommon::Dirty::VertexBuffer31; ++index) {
+            (*flags)[index] = true;
+        }
+        for (std::size_t index = Dirty::VertexAttribute0; index <= Dirty::VertexAttribute31;
+             ++index) {
+            (*flags)[index] = true;
+        }
+        for (std::size_t index = Dirty::VertexBinding0; index <= Dirty::VertexBinding31; ++index) {
             (*flags)[index] = true;
         }
         current_topology = INVALID_TOPOLOGY;
@@ -100,14 +117,18 @@ public:
 
     void InvalidateViewports() {
         (*flags)[Dirty::Viewports] = true;
+        (*flags)[Dirty::ViewportAll] = true;
     }
 
     void InvalidateScissors() {
         (*flags)[Dirty::Scissors] = true;
+        (*flags)[Dirty::ScissorAll] = true;
     }
 
     void InvalidateStateEnableFlag() {
         (*flags)[Dirty::StateEnable] = true;
+        *pipeline_dirty_shadow |=
+            VideoCommon::PipeDirty::Core | VideoCommon::PipeDirty::DynState;
     }
 
     bool TouchViewports() {
@@ -132,7 +153,7 @@ public:
     }
 
     bool TouchDepthBounds() {
-        return Exchange(Dirty::DepthBounds, false);
+        return ExchangePipeDirty(Dirty::DepthBounds, VideoCommon::PipeDirty::Core);
     }
 
     bool TouchStencilProperties() {
@@ -195,98 +216,106 @@ public:
     }
 
     bool TouchCullMode() {
-        return Exchange(Dirty::CullMode, false);
+        return ExchangePipeDirty(Dirty::CullMode, VideoCommon::PipeDirty::DynState);
     }
 
     bool TouchStateEnable() {
-        return Exchange(Dirty::StateEnable, false);
+        return ExchangePipeDirty(Dirty::StateEnable,
+                                 VideoCommon::PipeDirty::Core | VideoCommon::PipeDirty::DynState);
     }
 
     bool TouchDepthBoundsTestEnable() {
-        return Exchange(Dirty::DepthBoundsEnable, false);
+        return ExchangePipeDirty(Dirty::DepthBoundsEnable, VideoCommon::PipeDirty::DynState);
     }
 
     bool TouchDepthTestEnable() {
-        return Exchange(Dirty::DepthTestEnable, false);
+        return ExchangePipeDirty(Dirty::DepthTestEnable, VideoCommon::PipeDirty::DynState);
     }
 
     bool TouchDepthWriteEnable() {
-        return Exchange(Dirty::DepthWriteEnable, false);
+        return ExchangePipeDirty(Dirty::DepthWriteEnable, VideoCommon::PipeDirty::DynState);
     }
 
     bool TouchPrimitiveRestartEnable() {
-        return Exchange(Dirty::PrimitiveRestartEnable, false);
+        return ExchangePipeDirty(Dirty::PrimitiveRestartEnable, VideoCommon::PipeDirty::DynState);
     }
 
     bool TouchRasterizerDiscardEnable() {
-        return Exchange(Dirty::RasterizerDiscardEnable, false);
+        return ExchangePipeDirty(Dirty::RasterizerDiscardEnable, VideoCommon::PipeDirty::DynState);
     }
 
-    bool TouchConservativeRasterizationMode()
-    {
-        return Exchange(Dirty::ConservativeRasterizationMode, false);
+    bool TouchConservativeRasterizationMode() {
+        return ExchangePipeDirty(Dirty::ConservativeRasterizationMode,
+                                 VideoCommon::PipeDirty::Core);
     }
 
-    bool TouchLineStippleEnable() { return Exchange(Dirty::LineStippleEnable, false); }
+    bool TouchLineStippleEnable() {
+        return ExchangePipeDirty(Dirty::LineStippleEnable, VideoCommon::PipeDirty::DynState);
+    }
 
-    bool TouchLineStipple() { return Exchange(Dirty::LineStippleParams, false); }
+    bool TouchLineStipple() {
+        return ExchangePipeDirty(Dirty::LineStippleParams, VideoCommon::PipeDirty::Core);
+    }
 
-    bool TouchDepthBiasEnable() { return Exchange(Dirty::DepthBiasEnable, false); }
+    bool TouchDepthBiasEnable() {
+        return ExchangePipeDirty(Dirty::DepthBiasEnable, VideoCommon::PipeDirty::DynState);
+    }
 
     bool TouchLogicOpEnable() {
-        return Exchange(Dirty::LogicOpEnable, false);
+        return ExchangePipeDirty(Dirty::LogicOpEnable, VideoCommon::PipeDirty::DynState);
     }
 
     bool TouchDepthClampEnable() {
-        return Exchange(Dirty::DepthClampEnable, false);
+        return ExchangePipeDirty(Dirty::DepthClampEnable, VideoCommon::PipeDirty::DynState);
     }
 
     bool TouchAlphaToCoverageEnable() {
-        return Exchange(Dirty::AlphaToCoverageEnable, false);
+        return ExchangePipeDirty(Dirty::AlphaToCoverageEnable, VideoCommon::PipeDirty::Core);
     }
 
     bool TouchAlphaToOneEnable() {
-        return Exchange(Dirty::AlphaToOneEnable, false);
+        return ExchangePipeDirty(Dirty::AlphaToOneEnable, VideoCommon::PipeDirty::Core);
     }
 
     bool TouchDepthCompareOp() {
-        return Exchange(Dirty::DepthCompareOp, false);
+        return ExchangePipeDirty(Dirty::DepthCompareOp, VideoCommon::PipeDirty::DynState);
     }
 
     bool TouchFrontFace() {
-        return Exchange(Dirty::FrontFace, false);
+        return ExchangePipeDirty(Dirty::FrontFace,
+                                 VideoCommon::PipeDirty::Core | VideoCommon::PipeDirty::DynState);
     }
 
     bool TouchStencilOp() {
-        return Exchange(Dirty::StencilOp, false);
+        return ExchangePipeDirty(Dirty::StencilOp, VideoCommon::PipeDirty::DynState);
     }
 
     bool TouchBlending() {
-        return Exchange(Dirty::Blending, false);
+        return ExchangePipeDirty(Dirty::Blending, VideoCommon::PipeDirty::Blend);
     }
 
     bool TouchBlendEnable() {
-        return Exchange(Dirty::BlendEnable, false);
+        return ExchangePipeDirty(Dirty::BlendEnable, VideoCommon::PipeDirty::Blend);
     }
 
     bool TouchBlendEquations() {
-        return Exchange(Dirty::BlendEquations, false);
+        return ExchangePipeDirty(Dirty::BlendEquations, VideoCommon::PipeDirty::Blend);
     }
 
     bool TouchColorMask() {
-        return Exchange(Dirty::ColorMask, false);
+        return ExchangePipeDirty(Dirty::ColorMask, VideoCommon::PipeDirty::Blend);
     }
 
     bool TouchStencilTestEnable() {
-        return Exchange(Dirty::StencilTestEnable, false);
+        return ExchangePipeDirty(Dirty::StencilTestEnable, VideoCommon::PipeDirty::DynState);
     }
 
     bool TouchLogicOp() {
-        return Exchange(Dirty::LogicOp, false);
+        return ExchangePipeDirty(Dirty::LogicOp, VideoCommon::PipeDirty::DynState);
     }
 
     bool TouchLineRasterizationMode() {
-        return Exchange(Dirty::LineRasterizationMode, false);
+        return ExchangePipeDirty(Dirty::LineRasterizationMode, VideoCommon::PipeDirty::Core);
     }
 
     bool ChangePrimitiveTopology(Maxwell::PrimitiveTopology new_topology) {
@@ -302,6 +331,7 @@ public:
     /// Stops using the bound channel's flags, for when it goes away.
     void ClearChannel() {
         flags = &default_flags;
+        pipeline_dirty_shadow = &default_pipeline_dirty_shadow;
     }
 
     void InvalidateState();
@@ -311,7 +341,18 @@ private:
 
     bool Exchange(std::size_t id, bool new_value) const noexcept {
         const bool is_dirty = (*flags)[id];
-        (*flags)[id] = new_value;
+        if (is_dirty != new_value) {
+            (*flags)[id] = new_value;
+        }
+        return is_dirty;
+    }
+
+    bool ExchangePipeDirty(std::size_t id, u8 pipe_bits) const noexcept {
+        const bool is_dirty = (*flags)[id];
+        if (is_dirty) {
+            *pipeline_dirty_shadow |= pipe_bits;
+            (*flags)[id] = false;
+        }
         return is_dirty;
     }
 
@@ -322,7 +363,9 @@ private:
     };
 
     Tegra::Engines::Maxwell3D::DirtyState::Flags* flags;
+    u8* pipeline_dirty_shadow;
     Tegra::Engines::Maxwell3D::DirtyState::Flags default_flags;
+    u8 default_pipeline_dirty_shadow{VideoCommon::PipeDirty::All};
     Tegra::Engines::Maxwell3D::DirtyState::Flags invalidation_flags;
     Maxwell::PrimitiveTopology current_topology = INVALID_TOPOLOGY;
     bool two_sided_stencil = false;

@@ -5,7 +5,10 @@
 
 #pragma once
 
+#include <array>
+#include <atomic>
 #include <limits>
+#include <utility>
 
 #include <boost/container/small_vector.hpp>
 
@@ -23,14 +26,27 @@
 #include "video_core/vulkan_common/vulkan_memory_allocator.h"
 #include "video_core/vulkan_common/vulkan_wrapper.h"
 
+namespace VideoCommon {
+template <typename Traits>
+class QueryCacheBase;
+}
+
 namespace Vulkan {
 
 class Device;
 class DescriptorPool;
 class Scheduler;
 struct HostVertexBinding;
+struct QueryCacheParams;
 
 class BufferCacheRuntime;
+
+struct PendingIndexBind {
+    VkBuffer buffer{VK_NULL_HANDLE};
+    u32 offset{0};
+    VkIndexType type{VK_INDEX_TYPE_UINT16};
+    bool active{false};
+};
 
 class Buffer : public VideoCommon::BufferBase {
 public:
@@ -41,12 +57,12 @@ public:
     [[nodiscard]] VkBufferView View(u32 offset, u32 size, VideoCore::Surface::PixelFormat format);
 
     [[nodiscard]] VkBuffer Handle() const noexcept {
-        return *buffer;
+        return raw_handle;
     }
 
     /// True for the buffer cache's null buffer slot, which unmapped bindings share.
     [[nodiscard]] bool IsNull() const noexcept {
-        return is_null || !buffer;
+        return is_null || raw_handle == VK_NULL_HANDLE;
     }
 
     [[nodiscard]] VkDeviceAddress DeviceAddress() const noexcept {
@@ -62,13 +78,45 @@ public:
     }
 
     [[nodiscard]] bool IsRegionUsed(u64 offset, u64 size) const noexcept {
-        return tracker.IsUsed(offset, size);
+        if (!per_tick_usage) {
+            return tracker.IsUsed(offset, size);
+        }
+        if (size == 0 || usage_tick != master_semaphore->CurrentTick()) {
+            return false;
+        }
+        return IsRegionUsedCurrentTick(offset, size);
     }
 
-    void MarkUsage(u64 offset, u64 size) noexcept;
+#if defined(__clang__) || defined(__GNUC__)
+    [[gnu::always_inline]] inline
+#elif defined(_MSC_VER)
+    __forceinline
+#else
+    inline
+#endif
+    void MarkUsage(u64 offset, u64 size, u64 current_tick) noexcept {
+        const u64 end = size > (~u64{0} - offset) ? ~u64{0} : offset + size;
+        if (usage_tick == current_tick &&
+            (size == 0 || (offset >= last_mark_begin && end <= last_mark_end))) [[likely]] {
+            return;
+        }
+        MarkUsageSlow(offset, size, current_tick);
+    }
+
+    void MarkUsage(u64 offset, u64 size) noexcept {
+        MarkUsage(offset, size, master_semaphore->CurrentTick());
+    }
 
     void ResetUsageTracking() noexcept {
-        tracker.Reset();
+        usage_tick = 0;
+        last_mark_begin = 0;
+        last_mark_end = 0;
+        num_large_ranges = 0;
+        num_small_ranges = 0;
+        if (!per_tick_usage || tracker_dirty) {
+            tracker.Reset();
+            tracker_dirty = false;
+        }
     }
 
     [[nodiscard]] u64 LastUsageTick() const noexcept {
@@ -80,10 +128,14 @@ public:
     }
 
     operator VkBuffer() const noexcept {
-        return *buffer;
+        return raw_handle;
     }
 
 private:
+    static constexpr u32 MAX_LARGE_RANGES = 8;
+    static constexpr u32 MAX_SMALL_RANGES = 64;
+    static constexpr u64 LARGE_RANGE_THRESHOLD = 256ULL * 1024ULL;
+
     struct BufferView {
         u32 offset;
         u32 size;
@@ -91,15 +143,32 @@ private:
         vk::BufferView handle;
     };
 
+    [[nodiscard]] bool IsRegionUsedCurrentTick(u64 offset, u64 size) const noexcept;
+    void MarkUsageSlow(u64 offset, u64 size, u64 current_tick) noexcept;
+
+    // Hot per-draw fields packed into cache line 0 (64 bytes):
+    VkBuffer raw_handle{VK_NULL_HANDLE};
+    VkDeviceAddress device_address{};
+    u64 usage_tick{};
+    u64 last_mark_begin{};
+    u64 last_mark_end{};
+    u64 last_usage_tick{};
+    const MasterSemaphore* master_semaphore{};
+    u32 num_large_ranges{};
+    bool is_null{};
+    bool per_tick_usage{};
+    bool tracker_dirty{};
+    bool sparse_compatible{};
+
+    // Cold fields below:
+    u32 num_small_ranges{};
     const Device* device{};
     Scheduler* scheduler{};
     vk::Buffer buffer;
     std::vector<BufferView> views;
     VideoCommon::UsageTracker tracker;
-    VkDeviceAddress device_address{};
-    u64 last_usage_tick{};
-    bool is_null{};
-    bool sparse_compatible{};
+    std::array<std::pair<u64, u64>, MAX_LARGE_RANGES> large_ranges{};
+    std::array<std::pair<u64, u64>, MAX_SMALL_RANGES> small_ranges{};
 };
 
 class QuadArrayIndexBuffer;
@@ -125,6 +194,10 @@ public:
 
     bool IsVertexRepacked(u32 binding) const {
         return (vertex_repack_mask & (1U << binding)) != 0;
+    }
+
+    [[nodiscard]] u32 VertexRepackMask() const noexcept {
+        return vertex_repack_mask;
     }
 
     bool AnyVertexRepacked() const {
@@ -171,12 +244,18 @@ public:
     /// Bytes each cached buffer allocates past its size.
     u64 GetBufferAllocationTail() const;
 
-    u32 GetUniformBufferAlignment() const;
+    [[nodiscard]] u32 GetUniformBufferAlignment() const noexcept {
+        return uniform_buffer_alignment;
+    }
 
-    u32 GetStorageBufferAlignment() const;
+    [[nodiscard]] u32 GetStorageBufferAlignment() const noexcept {
+        return storage_buffer_alignment;
+    }
 
     /// Largest range a storage buffer binding may have
-    u64 GetMaxStorageBufferRange() const;
+    [[nodiscard]] u64 GetMaxStorageBufferRange() const noexcept {
+        return max_storage_buffer_range;
+    }
 
     [[nodiscard]] StagingBufferRef UploadStagingBuffer(size_t size);
 
@@ -192,9 +271,27 @@ public:
                     std::span<const VideoCommon::BufferCopy> copies, bool barrier,
                     bool can_reorder_upload = false);
 
+    void CopyBuffer(Buffer& dst_buffer, VkBuffer src_buffer,
+                    std::span<const VideoCommon::BufferCopy> copies, bool barrier,
+                    bool can_reorder_upload = false);
+
     void PostCopyBarrier();
 
     void ClearBuffer(VkBuffer dest_buffer, u32 offset, size_t size, u32 value);
+
+    void SetPendingIndexBindTarget(PendingIndexBind* target) noexcept {
+        pending_index_bind_target = target;
+    }
+
+    void SetCacheFilterEpoch(std::atomic<u64>* epoch) noexcept {
+        cache_filter_epoch = epoch;
+    }
+
+    void SetQueryCache(VideoCommon::QueryCacheBase<QueryCacheParams>* query_cache_) noexcept {
+        query_cache = query_cache_;
+    }
+
+    void OnBufferCreated(DAddr device_addr, u64 size);
 
     void BindIndexBuffer(PrimitiveTopology topology, IndexFormat index_format, u32 num_indices,
                          u32 base_vertex, VkBuffer buffer, u32 offset, u32 size);
@@ -210,6 +307,9 @@ public:
     void BindVertexBuffer(u32 index, VkBuffer buffer, u32 offset, u32 size, u32 stride);
 
     void BindVertexBuffers(VideoCommon::HostBindings<Buffer>& bindings);
+
+    void BindVertexBuffersDirect(u32 min_index, u32 count, Buffer* const* buffers,
+                                 const u32* offsets, const u32* sizes, const u32* strides);
 
     void BindTransformFeedbackBuffer(u32 index, VkBuffer buffer, u32 offset, u32 size);
 
@@ -249,6 +349,11 @@ public:
                       Tegra::Nx2ListIndirect::OwedReader reader) {
         return nx2_list_slots.HasOwed() &&
                nx2_list_slots.Patch(device_addr, size, buffer, offset, read, reader);
+    }
+
+    /// Whether any owed list words exist (Nx2ListIndirect).
+    [[nodiscard]] bool Nx2HasOwed() const noexcept {
+        return nx2_list_slots.HasOwed();
     }
 
     /// Whether [device_addr, +size) holds owed list words (Nx2ListIndirect).
@@ -332,10 +437,24 @@ public:
         multi_range_buffers.DropOwner(scheduler, buffer.Handle());
     }
 
+#if defined(__clang__) || defined(__GNUC__)
+    [[gnu::always_inline]] inline
+#elif defined(_MSC_VER)
+    __forceinline
+#else
+    inline
+#endif
     void BindUniformBuffer(const Buffer& buffer, u32 offset, u32 size) {
         BindBuffer(buffer, offset, size);
     }
 
+#if defined(__clang__) || defined(__GNUC__)
+    [[gnu::always_inline]] inline
+#elif defined(_MSC_VER)
+    __forceinline
+#else
+    inline
+#endif
     void BindStorageBuffer(const Buffer& buffer, u32 offset, u32 size,
                            [[maybe_unused]] bool is_written) {
         BindBuffer(buffer, offset, size);
@@ -361,15 +480,27 @@ public:
     }
 
 private:
+#if defined(__clang__) || defined(__GNUC__)
+    [[gnu::noinline, gnu::cold]]
+#elif defined(_MSC_VER)
+    __declspec(noinline)
+#endif
+    void BindBufferSlow(const Buffer& buffer, u32 offset, u32 size);
+
+#if defined(__clang__) || defined(__GNUC__)
+    [[gnu::always_inline]] inline
+#elif defined(_MSC_VER)
+    __forceinline
+#else
+    inline
+#endif
     void BindBuffer(const Buffer& buffer, u32 offset, u32 size) {
         const VkBuffer handle = buffer.Handle();
-        if (handle == VK_NULL_HANDLE) {
-            guest_descriptor_queue.AddBuffer(handle, 0, 0, VK_WHOLE_SIZE);
-        } else {
-            // A descriptor range of 0 is invalid; an unmapped binding covers the null buffer.
-            const VkDeviceSize range = buffer.IsNull() && size == 0 ? NullBufferSize() : size;
-            guest_descriptor_queue.AddBuffer(handle, buffer.DeviceAddress(), offset, range);
+        if (handle != VK_NULL_HANDLE && (size != 0 || !buffer.IsNull())) [[likely]] {
+            guest_descriptor_queue.AddBuffer(handle, buffer.DeviceAddress(), offset, size);
+            return;
         }
+        BindBufferSlow(buffer, offset, size);
     }
 
     VkFormat TexelBufferFormat(VideoCore::Surface::PixelFormat format) const;
@@ -377,6 +508,7 @@ private:
     void ReserveNullBuffer();
     vk::Buffer CreateNullBuffer();
     VkDeviceSize NullBufferSize() const;
+    void EmitDirtyVertexBuffers(u32 first_binding, u32 dirty_count, bool eds);
 
     const Device& device;
     MemoryAllocator& memory_allocator;
@@ -384,6 +516,10 @@ private:
     const MasterSemaphore& master_semaphore; ///< The scheduler's, for CurrentTick
     StagingBufferPool& staging_pool;
     GuestDescriptorQueue& guest_descriptor_queue;
+
+    const u32 uniform_buffer_alignment;
+    const u32 storage_buffer_alignment;
+    const u64 max_storage_buffer_range;
 
     std::shared_ptr<QuadArrayIndexBuffer> quad_array_index_buffer;
     std::shared_ptr<QuadStripIndexBuffer> quad_strip_index_buffer;
@@ -404,6 +540,7 @@ private:
 
     bool limit_dynamic_storage_buffers = false;
     u32 max_dynamic_storage_buffers = (std::numeric_limits<u32>::max)();
+    bool per_tick_usage{};
 
     /// The index buffer BindIndexBuffer recorded last, at scheduler recording epoch bound_index_epoch.
     VkBuffer bound_index_buffer = VK_NULL_HANDLE;
@@ -411,6 +548,25 @@ private:
     VkIndexType bound_index_type = VK_INDEX_TYPE_UINT32;
     u64 bound_index_epoch = 0;
     bool bound_index_valid = false;
+
+    /// Last recorded vertex buffer bindings per slot at bound_vertex_epoch.
+    struct BoundVertexSlot {
+        VkBuffer buffer = VK_NULL_HANDLE;
+        VkDeviceSize offset = 0;
+        VkDeviceSize size = 0;
+        VkDeviceSize stride = 0;
+
+        bool operator==(const BoundVertexSlot&) const noexcept = default;
+    };
+    static_assert(VideoCommon::NUM_VERTEX_BUFFERS <= 32);
+    std::array<BoundVertexSlot, VideoCommon::NUM_VERTEX_BUFFERS> bound_vertex_slots{};
+    u32 bound_vertex_valid_mask = 0;
+    u64 bound_vertex_epoch = 0;
+
+    PendingIndexBind* pending_index_bind_target{nullptr};
+    std::atomic<u64>* cache_filter_epoch{nullptr};
+    VideoCommon::QueryCacheBase<QueryCacheParams>* query_cache{nullptr};
+    bool in_on_buffer_created{false};
 
     Nx2ListSlots nx2_list_slots{memory_allocator, scheduler};
 };

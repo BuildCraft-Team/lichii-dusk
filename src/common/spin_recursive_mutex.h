@@ -6,13 +6,51 @@
 #include <atomic>
 #include <chrono>
 #include <cstdint>
-#include <thread>
+
+#include "common/assert.h"
+
+#if defined(_MSC_VER)
+#include <intrin.h>
+#endif
 
 #if defined(_M_X64) || defined(_M_IX86) || defined(__x86_64__) || defined(__i386__)
 #include <immintrin.h>
 #endif
 
 namespace Common {
+
+inline void SpinPause() noexcept {
+#if defined(_M_X64) || defined(_M_IX86) || defined(__x86_64__) || defined(__i386__)
+    _mm_pause();
+#elif defined(__aarch64__)
+    asm volatile("yield");
+#endif
+}
+
+/// Acquires two mutexes in canonical order (first, then second) and releases in reverse order,
+/// avoiding std::lock livelock retries and try_lock loops when a global lock order holds.
+template <typename M1, typename M2>
+class OrderedDualLock {
+public:
+    explicit OrderedDualLock(M1& first, M2& second) noexcept : m_first{first}, m_second{second} {
+        m_first.lock();
+        m_second.lock();
+    }
+
+    ~OrderedDualLock() noexcept {
+        m_second.unlock();
+        m_first.unlock();
+    }
+
+    OrderedDualLock(const OrderedDualLock&) = delete;
+    OrderedDualLock& operator=(const OrderedDualLock&) = delete;
+    OrderedDualLock(OrderedDualLock&&) = delete;
+    OrderedDualLock& operator=(OrderedDualLock&&) = delete;
+
+private:
+    M1& m_first;
+    M2& m_second;
+};
 
 /// EDEN_NX2_GPU_PROFILE: contended SpinRecursiveMutex acquisitions, their wait and how many slept.
 struct SpinMutexContention {
@@ -33,17 +71,17 @@ inline SharedSpinMutexContention g_spin_contention{};
 /// thousands of times a second by the GPU thread, the fencing thread and CPU write traps, and
 /// held for microseconds: std::recursive_mutex put a waiting thread to sleep at once, and its
 /// wake-up took longer than the critical section (title 1's GPU thread spent ~8% asleep there).
-class SpinRecursiveMutex {
+class alignas(64) SpinRecursiveMutex {
 public:
     void lock() {
-        const std::thread::id self = std::this_thread::get_id();
+        const std::uint32_t self = FastThreadId();
         if (owner.load(std::memory_order_relaxed) == self) {
             ++depth;
             return;
         }
         std::uint32_t expected = 0;
         if (!state.compare_exchange_strong(expected, 1, std::memory_order_acquire,
-                                           std::memory_order_relaxed)) {
+                                           std::memory_order_relaxed)) [[unlikely]] {
             LockContended();
         }
         owner.store(self, std::memory_order_relaxed);
@@ -51,7 +89,7 @@ public:
     }
 
     bool try_lock() {
-        const std::thread::id self = std::this_thread::get_id();
+        const std::uint32_t self = FastThreadId();
         if (owner.load(std::memory_order_relaxed) == self) {
             ++depth;
             return true;
@@ -70,25 +108,37 @@ public:
         if (--depth != 0) {
             return;
         }
-        owner.store(std::thread::id{}, std::memory_order_relaxed);
-        if (state.exchange(0, std::memory_order_release) == 2) {
+        owner.store(0, std::memory_order_relaxed);
+        if (state.exchange(0, std::memory_order_release) == 2) [[unlikely]] {
             state.notify_one();
         }
     }
 
 private:
-    // About 10 microseconds of spinning before sleeping.
-    static constexpr int SpinCount = 1024;
+    // ~4.5 microseconds on Alder Lake (140-cycle _mm_pause) before sleeping.
+    static constexpr int SpinCount = 128;
 
-    static void Pause() {
-#if defined(_M_X64) || defined(_M_IX86) || defined(__x86_64__) || defined(__i386__)
-        _mm_pause();
-#elif defined(__aarch64__)
-        asm volatile("yield");
+    [[nodiscard]] static inline std::uint32_t FastThreadId() noexcept {
+#if defined(_WIN32) && defined(__x86_64__) && !defined(_MSC_VER)
+        // Win64 TEB->ClientId.UniqueThread at gs:[0x48]: single 1-cycle mov, always non-zero.
+        std::uint32_t tid;
+        asm("movl %%gs:0x48, %0" : "=r"(tid));
+        return tid;
+#elif defined(_WIN32) && defined(_M_X64) && defined(_MSC_VER)
+        return static_cast<std::uint32_t>(__readgsdword(0x48));
+#else
+        static std::atomic<std::uint32_t> next_id{1};
+        static thread_local const std::uint32_t tid =
+            next_id.fetch_add(1, std::memory_order_relaxed);
+        return tid;
 #endif
     }
 
-    void LockContended() {
+    static void Pause() noexcept {
+        SpinPause();
+    }
+
+    LICHII_COLD_NO_INLINE void LockContended() {
         if (g_count_spin_contention) {
             const auto start = std::chrono::steady_clock::now();
             const bool slept = Acquire();
@@ -128,8 +178,8 @@ private:
     }
 
     std::atomic<std::uint32_t> state{0}; ///< 0 free, 1 held, 2 held with sleepers
-    std::atomic<std::thread::id> owner{};
-    std::uint32_t depth{}; ///< Recursion depth, touched only by the owner
+    std::atomic<std::uint32_t> owner{0}; ///< Non-zero owning thread ID, or 0 when unowned
+    std::uint32_t depth{};               ///< Recursion depth, touched only by the owner
 };
 
 } // namespace Common

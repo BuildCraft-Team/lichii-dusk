@@ -27,7 +27,9 @@ using Regs = Maxwell3D::Regs;
 Maxwell3D::DirtyState::Flags MakeInvalidationFlags() {
     static constexpr int INVALIDATION_FLAGS[]{
         Viewports,
+        ViewportAll,
         Scissors,
+        ScissorAll,
         DepthBias,
         BlendConstants,
         DepthBounds,
@@ -63,6 +65,7 @@ Maxwell3D::DirtyState::Flags MakeInvalidationFlags() {
         ConservativeRasterizationMode,
         LineStippleEnable,
         LineStippleParams,
+        PipelineKeyCore,
     };
     Maxwell3D::DirtyState::Flags flags{};
     for (const int flag : INVALIDATION_FLAGS) {
@@ -83,6 +86,19 @@ Maxwell3D::DirtyState::Flags MakeInvalidationFlags() {
 void SetupDirtyViewports(Maxwell3D::DirtyState::Tables& tables) {
     FillBlock(tables[0], OFF(viewport_transform), NUM(viewport_transform), Viewports);
     FillBlock(tables[0], OFF(viewports), NUM(viewports), Viewports);
+    static constexpr size_t swizzle_offset = 6;
+    for (size_t i = 0; i < Regs::NumViewports; ++i) {
+        const u8 vp_flag = static_cast<u8>(Viewport0 + i);
+        const size_t vt_off = OFF(viewport_transform) + i * NUM(viewport_transform[0]);
+        const size_t vt_num = NUM(viewport_transform[0]);
+        for (size_t w = 0; w < vt_num; ++w) {
+            if (w != swizzle_offset) {
+                tables[1][vt_off + w] = vp_flag;
+            }
+        }
+        const size_t vp_off = OFF(viewports) + i * NUM(viewports[0]);
+        FillBlock(tables[1], vp_off, NUM(viewports[0]), vp_flag);
+    }
     FillBlock(tables[1], OFF(surface_clip), NUM(surface_clip), Viewports);
     tables[0][OFF(viewport_scale_offset_enabled)] = Viewports;
     tables[1][OFF(window_origin)] = Viewports;
@@ -90,6 +106,15 @@ void SetupDirtyViewports(Maxwell3D::DirtyState::Tables& tables) {
 
 void SetupDirtyScissors(Maxwell3D::DirtyState::Tables& tables) {
     FillBlock(tables[0], OFF(scissor_test), NUM(scissor_test), Scissors);
+    for (size_t i = 0; i < Regs::NumViewports; ++i) {
+        const size_t sc_off = OFF(scissor_test) + i * NUM(scissor_test[0]);
+        FillBlock(tables[1], sc_off, NUM(scissor_test[0]), static_cast<u8>(Scissor0 + i));
+    }
+    // viewport_scale_offset_enabled has table[0] = Viewports; table[1] is free for Scissors.
+    // surface_clip and window_origin already occupy both tables (RenderTargets/Viewports and
+    // FrontFace/Viewports), so UpdateViewportsState detects changes to them via ViewportScissorEnv
+    // and marks Dirty::Scissors + Dirty::ScissorAll only when they actually change.
+    tables[1][OFF(viewport_scale_offset_enabled)] = Scissors;
 }
 
 void SetupDirtyDepthBias(Maxwell3D::DirtyState::Tables& tables) {
@@ -190,6 +215,8 @@ void SetupDirtyBlending(Maxwell3D::DirtyState::Tables& tables) {
     FillBlock(tables[1], OFF(blend.enable), NUM(blend.enable), BlendEnable);
     FillBlock(tables[0], OFF(blend_per_target), NUM(blend_per_target), Blending);
     FillBlock(tables[1], OFF(blend_per_target), NUM(blend_per_target), BlendEquations);
+    FillBlock(tables[0], OFF(iterated_blend), NUM(iterated_blend), Blending);
+    FillBlock(tables[1], OFF(iterated_blend), NUM(iterated_blend), BlendEquations);
 }
 
 void SetupDirtySpecialOps(Maxwell3D::DirtyState::Tables& tables) {
@@ -231,6 +258,25 @@ void SetupRasterModes(Maxwell3D::DirtyState::Tables &tables) {
     table[OFF(conservative_raster_enable)] = ConservativeRasterizationMode;
     table[OFF(line_anti_alias_enable)] = LineRasterizationMode;
 }
+
+void SetupDirtyPipelineKeyCore(Maxwell3D::DirtyState::Tables& tables) {
+    auto& table = tables[0];
+    table[OFF(transform_feedback_enabled)] = PipelineKeyCore;
+    table[OFF(depth_mode)] = PipelineKeyCore;
+    table[OFF(polygon_mode_front)] = PipelineKeyCore;
+    table[OFF(tessellation.params)] = PipelineKeyCore;
+    table[OFF(patch_vertices)] = PipelineKeyCore;
+    table[OFF(anti_alias_samples_mode)] = PipelineKeyCore;
+    table[OFF(alpha_test_enabled)] = PipelineKeyCore;
+    table[OFF(alpha_test_func)] = PipelineKeyCore;
+    table[OFF(alpha_test_ref)] = PipelineKeyCore;
+    table[OFF(mandated_early_z)] = PipelineKeyCore;
+    table[OFF(provoking_vertex)] = PipelineKeyCore;
+    table[OFF(point_size)] = PipelineKeyCore;
+    FillBlock(table, OFF(transform_feedback.controls), NUM(transform_feedback.controls),
+              PipelineKeyCore);
+    FillBlock(table, OFF(stream_out_layout), NUM(stream_out_layout), PipelineKeyCore);
+}
 } // Anonymous namespace
 
 void StateTracker::SetupTables(Tegra::Control::ChannelState& channel_state) {
@@ -254,19 +300,32 @@ void StateTracker::SetupTables(Tegra::Control::ChannelState& channel_state) {
     SetupDirtyVertexBindings(tables);
     SetupDirtySpecialOps(tables);
     SetupRasterModes(tables);
+    SetupDirtyPipelineKeyCore(tables);
 }
 
 void StateTracker::ChangeChannel(Tegra::Control::ChannelState& channel_state) {
-    flags = &channel_state.payload->maxwell_3d.dirty.flags;
+    auto& dirty = channel_state.payload->maxwell_3d.dirty;
+    flags = &dirty.flags;
+    [this](auto& d) {
+        if constexpr (requires { d.pipeline_dirty_shadow; }) {
+            pipeline_dirty_shadow = &d.pipeline_dirty_shadow;
+        } else {
+            pipeline_dirty_shadow = &default_pipeline_dirty_shadow;
+        }
+    }(dirty);
+    *pipeline_dirty_shadow = VideoCommon::PipeDirty::All;
 }
 
 void StateTracker::InvalidateState() {
     flags->set();
+    *pipeline_dirty_shadow = VideoCommon::PipeDirty::All;
     current_topology = INVALID_TOPOLOGY;
     stencil_reset = true;
 }
 
 StateTracker::StateTracker()
-    : flags{&default_flags}, default_flags{}, invalidation_flags{MakeInvalidationFlags()} {}
+    : flags{&default_flags}, pipeline_dirty_shadow{&default_pipeline_dirty_shadow}, default_flags{},
+      default_pipeline_dirty_shadow{VideoCommon::PipeDirty::All},
+      invalidation_flags{MakeInvalidationFlags()} {}
 
 } // namespace Vulkan

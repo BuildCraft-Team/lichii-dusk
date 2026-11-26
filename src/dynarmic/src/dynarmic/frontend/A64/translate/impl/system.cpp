@@ -81,7 +81,16 @@ bool TranslatorVisitor::CLREX(Imm<4> /*CRm*/) {
     return true;
 }
 
-bool TranslatorVisitor::DSB(Imm<4> /*CRm*/) {
+bool TranslatorVisitor::DSB(Imm<4> CRm) {
+#ifdef ARCHITECTURE_x86_64
+    // DSB *LD (access == 1) and DSB *ST (access == 2) order what x86-64 TSO already orders for WB RAM.
+    const u32 access = CRm.ZeroExtend() & 3U;
+    if (access == 1U || access == 2U) {
+        return true;
+    }
+#else
+    (void)CRm;
+#endif
     ir.DataSynchronizationBarrier();
     return true;
 }
@@ -102,6 +111,9 @@ bool TranslatorVisitor::DMB(Imm<4> CRm) {
 }
 
 bool TranslatorVisitor::ISB(Imm<4> /*CRm*/) {
+    if (!options.hook_isb) {
+        return true;
+    }
     ir.InstructionSynchronizationBarrier();
     ir.SetPC(ir.Imm64(ir.current_location->PC() + 4));
     ir.SetTerm(IR::Term::ReturnToDispatch{});

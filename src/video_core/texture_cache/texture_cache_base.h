@@ -20,6 +20,7 @@
 // TODO: find out which don't require stable iters
 #include <unordered_map>
 #include "video_core/page_filter.h"
+#include "video_core/buffer_cache/read_trap_tracker.h"
 #include "common/container/unordered_map.h"
 #include "common/container/unordered_set.h"
 #include <vector>
@@ -305,6 +306,14 @@ public:
     /// Device pages this cache ever registered objects on (InnerInvalidation skips the rest).
     VideoCommon::PageFilter page_filter;
 
+    void SetPageFilterEpoch(std::atomic<u64>* epoch) noexcept {
+        page_filter.SetOnMarkEpoch(epoch);
+    }
+
+    [[nodiscard]] bool HasCachedPages(DAddr addr, u64 size) const noexcept {
+        return page_filter.Any(addr, size);
+    }
+
     explicit TextureCache(Runtime&, Tegra::MaxwellDeviceMemoryManager&);
 
     /// Notify the cache that a new frame has been queued
@@ -354,6 +363,25 @@ public:
     /// Handle feedback loops during draws.
     void CheckFeedbackLoop(std::span<const ImageViewInOut> views);
 
+    [[nodiscard]] bool LastFeedbackLoopResult() const noexcept {
+        return last_feedback_loop_result;
+    }
+
+    void NoteDeltaDrawDepthWrite() noexcept {
+        if (maxwell3d &&
+            (maxwell3d->regs.depth_write_enabled != 0 || maxwell3d->regs.stencil_enable != 0)) {
+            feedback_depth_dirty = true;
+        }
+    }
+
+    [[nodiscard]] bool HasA2B10G10R10ColorTarget() const noexcept {
+        return has_a2b10g10r10_color_rt;
+    }
+
+    [[nodiscard]] u64 RenderTargetsSerial() const noexcept {
+        return render_targets_serial;
+    }
+
     [[nodiscard]] bool SamplesRenderTarget(std::span<const ImageViewInOut> views);
 
     /// Whether sampling the views now needs PrepareImageView: an image with an upload pending or
@@ -388,6 +416,16 @@ public:
 
     /// Return a reference to the given sampler id
     [[nodiscard]] Sampler& GetSampler(SamplerId id) noexcept;
+
+    [[nodiscard]] const Sampler& GetSamplerUnchecked(SamplerId id) const noexcept {
+        DEBUG_ASSERT(slot_samplers.contains(id));
+        return slot_samplers[id];
+    }
+
+    [[nodiscard]] Sampler& GetSamplerUnchecked(SamplerId id) noexcept {
+        DEBUG_ASSERT(slot_samplers.contains(id));
+        return slot_samplers[id];
+    }
 
     /// Refresh the state for graphics/compute image view and sampler descriptors
     void SynchronizeDescriptors(bool compute);
@@ -514,6 +552,11 @@ public:
 
     /// Whether CommitAsyncFlushes would commit anything (downloads or their buffers).
     [[nodiscard]] bool HasAsyncFlushWork() const noexcept;
+
+    /// Lock-free hint for FenceManager::CommitCacheFlushes.
+    [[nodiscard]] bool MayHaveAsyncFlushWork() const noexcept {
+        return has_async_flush_work.load(std::memory_order_acquire);
+    }
 
     /// Return true when the caller should wait for async downloads
     [[nodiscard]] bool ShouldWaitAsyncFlushes() const noexcept;
@@ -801,16 +844,28 @@ private:
     u32 rt_active_mask = 0;
     std::array<ImageId, 8> rt_image_id{};
     ImageId rt_depth_image_id{};
+    u64 rt_image_bloom = 0;
+    bool has_a2b10g10r10_color_rt = false;
+    bool render_targets_prepared = false;
+    size_t prepared_rt_channel_id = UNSET_CHANNEL;
+    std::atomic<bool> has_async_flush_work{false};
     u64 texture_bindings_serial = 0;
     Churn churn;
     u64 last_feedback_loop_serial = 0;
     u64 last_feedback_texture_serial = 0;
     bool last_feedback_loop_result = false;
     bool feedback_depth_dirty = true;
+    u64 last_samples_rt_serial = ~u64{0};
+    u64 last_samples_rt_texture_serial = ~u64{0};
+    size_t last_samples_rt_views_count = 0;
+    u32 last_samples_rt_first_view = Common::SlotId::INVALID_INDEX;
+    bool last_samples_rt_result = false;
     FramebufferId last_framebuffer_id{};
     u64 last_framebuffer_serial = 0;
 
     ::Common::unordered_map<RenderTargets, FramebufferId> framebuffers;
+    ::Common::unordered_map<ImageViewId, boost::container::small_vector<RenderTargets, 4>>
+        view_to_framebuffers;
     ::Common::unordered_map<u64, std::vector<ImageMapId>, Common::IdentityHash<u64>> page_table;
     ::Common::unordered_map<ImageId, boost::container::small_vector<ImageViewId, 16>> sparse_views;
 
@@ -951,6 +1006,27 @@ private:
                         std::span<const u8> data, const KeepRanges& keep = {});
     /// Clears every device range [gpu_addr, gpu_addr + size) maps to in memory.
     void ClearStaleGpu(Tegra::MemoryManager& memory, GPUVAddr gpu_addr, size_t size);
+    void ArmReadTraps(DAddr device_addr, u64 size) {
+        if (size == 0 || device_addr >= ~(1ULL << 40)) {
+            return;
+        }
+        const DAddr begin = Common::AlignDown(device_addr, Core::DEVICE_PAGESIZE);
+        const DAddr end = Common::AlignUp(device_addr + size, Core::DEVICE_PAGESIZE);
+        read_trapped_ranges.Arm(begin, end - begin, [this](DAddr part, u64 part_size) {
+            device_memory.ArmReadTraps(part, part_size);
+        });
+    }
+
+    void ForgetReadTraps(DAddr device_addr, u64 size) {
+        if (size == 0 || device_addr >= ~(1ULL << 40)) {
+            return;
+        }
+        const DAddr begin = Common::AlignDown(device_addr, Core::DEVICE_PAGESIZE);
+        const DAddr end = Common::AlignUp(device_addr + size, Core::DEVICE_PAGESIZE);
+        read_trapped_ranges.Subtract(begin, end - begin);
+    }
+
+    ReadTrapTracker read_trapped_ranges;
     StalePages stale_pages;
     u64 tc_stale_skips{};        ///< Uploads skipped (last 600 frames)
     u64 tc_stale_skip_bytes{};

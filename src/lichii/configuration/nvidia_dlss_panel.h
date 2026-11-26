@@ -6,6 +6,8 @@
 
 #pragma once
 
+#include "video_core/vulkan_common/streamline_build.h"
+
 #ifdef EGLANTINE_STREAMLINE
 
 #include <QWidget>

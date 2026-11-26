@@ -33,10 +33,30 @@ namespace Dynarmic::Backend::X64 {
 using namespace Xbyak::util;
 
 #define ICODE(NAME) [&](auto... args) { if (esize == 32) code.NAME##d(args...); else code.NAME##q(args...); }
+#define AVX_VEC_OP(NAME) [](BlockOfCode& c, Xbyak::Xmm dst, Xbyak::Xmm a, Xbyak::Xmm b) { c.NAME(dst, a, b); }
 
-template<typename Function>
-static void EmitVectorOperation(BlockOfCode& code, EmitContext& ctx, IR::Inst* inst, Function fn) {
+template<typename Function, typename AvxFunction = std::nullptr_t>
+static void EmitVectorOperation(BlockOfCode& code, EmitContext& ctx, IR::Inst* inst, Function fn, AvxFunction avx_fn = nullptr) {
     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
+    PreserveLiveFlags preserve_flags{code, !args[0].IsImmediate() && !args[1].IsImmediate()};
+
+    if constexpr (!std::is_same_v<AvxFunction, std::nullptr_t>) {
+        if (code.HasHostFeature(HostFeature::AVX) && !ctx.reg_alloc.IsLastUse(args[0])) {
+            if (ctx.reg_alloc.IsLastUse(args[1])) {
+                auto const result = ctx.reg_alloc.UseScratchXmm(code, args[1]);
+                auto const xmm_a = ctx.reg_alloc.UseXmm(code, args[0]);
+                avx_fn(code, result, xmm_a, result);
+                ctx.reg_alloc.DefineValue(code, inst, result);
+                return;
+            }
+            auto const xmm_a = ctx.reg_alloc.UseXmm(code, args[0]);
+            auto const xmm_b = ctx.reg_alloc.UseXmm(code, args[1]);
+            auto const result = ctx.reg_alloc.ScratchXmm(code);
+            avx_fn(code, result, xmm_a, xmm_b);
+            ctx.reg_alloc.DefineValue(code, inst, result);
+            return;
+        }
+    }
 
     auto const xmm_a = ctx.reg_alloc.UseScratchXmm(code, args[0]);
     auto const xmm_b = ctx.reg_alloc.UseXmm(code, args[1]);
@@ -217,11 +237,25 @@ void EmitX64::EmitVectorGetElement32(EmitContext& ctx, IR::Inst* inst) {
     ASSERT(args[1].IsImmediate());
     const u8 index = args[1].GetImmediateU8();
 
-    // TODO: DefineValue directly on Argument for index == 0
+    if (index == 0 || code.IsFoldedVecGet(inst)) {
+        PreserveLiveFlags preserve_flags{code, !args[0].IsImmediate()};
+        ctx.reg_alloc.DefineValue(code, inst, args[0]);
+        if (index == 0 && !args[0].IsImmediate()) {
+            if (code.IsUpper96Zero(args[0].GetInst())) {
+                code.MarkUpper96Zero(inst);
+            } else if (code.IsUpper64Zero(args[0].GetInst())) {
+                code.MarkUpper64Zero(inst);
+            }
+        }
+        return;
+    }
 
     const Xbyak::Reg32 dest = ctx.reg_alloc.ScratchGpr(code).cvt32();
 
-    if (code.HasHostFeature(HostFeature::SSE41)) {
+    if (code.HasHostFeature(HostFeature::AVX)) {
+        auto const source = ctx.reg_alloc.UseXmm(code, args[0]);
+        code.vpextrd(dest, source, index);
+    } else if (code.HasHostFeature(HostFeature::SSE41)) {
         auto const source = ctx.reg_alloc.UseXmm(code, args[0]);
         code.pextrd(dest, source, index);
     } else {
@@ -238,18 +272,25 @@ void EmitX64::EmitVectorGetElement64(EmitContext& ctx, IR::Inst* inst) {
     ASSERT(args[1].IsImmediate());
     const u8 index = args[1].GetImmediateU8();
 
-    if (index == 0) {
-        // TODO: DefineValue directly on Argument for index == 0
-        const Xbyak::Reg64 dest = ctx.reg_alloc.ScratchGpr(code).cvt64();
-        auto const source = ctx.reg_alloc.UseXmm(code, args[0]);
-        code.movq(dest, source);
-        ctx.reg_alloc.DefineValue(code, inst, dest);
+    if (index == 0 || code.IsFoldedVecGet(inst)) {
+        PreserveLiveFlags preserve_flags{code, !args[0].IsImmediate()};
+        ctx.reg_alloc.DefineValue(code, inst, args[0]);
+        if (index == 0 && !args[0].IsImmediate()) {
+            if (code.IsUpper96Zero(args[0].GetInst())) {
+                code.MarkUpper96Zero(inst);
+            } else if (code.IsUpper64Zero(args[0].GetInst())) {
+                code.MarkUpper64Zero(inst);
+            }
+        }
         return;
     }
 
     const Xbyak::Reg64 dest = ctx.reg_alloc.ScratchGpr(code).cvt64();
 
-    if (code.HasHostFeature(HostFeature::SSE41)) {
+    if (code.HasHostFeature(HostFeature::AVX)) {
+        auto const source = ctx.reg_alloc.UseXmm(code, args[0]);
+        code.vpextrq(dest, source, 1);
+    } else if (code.HasHostFeature(HostFeature::SSE41)) {
         auto const source = ctx.reg_alloc.UseXmm(code, args[0]);
         code.pextrq(dest, source, 1);
     } else {
@@ -310,6 +351,37 @@ void EmitX64::EmitVectorSetElement32(EmitContext& ctx, IR::Inst* inst) {
     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
     ASSERT(args[1].IsImmediate());
     const u8 index = args[1].GetImmediateU8();
+
+    if (code.HasHostFeature(HostFeature::AVX)) {
+        if (!args[2].IsImmediate() && code.IsFoldedVecGet(args[2].GetInst())) {
+            const u8 src_idx = args[2].GetInst()->GetArg(1).GetU8();
+            const bool dst_inplace = ctx.reg_alloc.IsLastUse(args[0]);
+            const Xbyak::Xmm src2 = ctx.reg_alloc.UseXmm(code, args[2]);
+            const Xbyak::Xmm src_vec = dst_inplace ? ctx.reg_alloc.UseScratchXmm(code, args[0]) : ctx.reg_alloc.UseXmm(code, args[0]);
+            const Xbyak::Xmm dst = dst_inplace ? src_vec : ctx.reg_alloc.ScratchXmm(code);
+            code.vinsertps(dst, src_vec, src2, u8((src_idx << 6) | (index << 4)));
+            ctx.reg_alloc.DefineValue(code, inst, dst);
+            return;
+        }
+        if (args[2].IsInXmm(ctx.reg_alloc)) {
+            const bool dst_inplace = ctx.reg_alloc.IsLastUse(args[0]);
+            const Xbyak::Xmm src_elem = ctx.reg_alloc.UseXmm(code, args[2]);
+            const Xbyak::Xmm src_vec = dst_inplace ? ctx.reg_alloc.UseScratchXmm(code, args[0]) : ctx.reg_alloc.UseXmm(code, args[0]);
+            const Xbyak::Xmm dst = dst_inplace ? src_vec : ctx.reg_alloc.ScratchXmm(code);
+            code.vinsertps(dst, src_vec, src_elem, u8(index << 4));
+            ctx.reg_alloc.DefineValue(code, inst, dst);
+            return;
+        }
+        if (!ctx.reg_alloc.IsLastUse(args[0])) {
+            const Xbyak::Xmm src_vec = ctx.reg_alloc.UseXmm(code, args[0]);
+            const Xbyak::Reg32 source_elem = ctx.reg_alloc.UseGpr(code, args[2]).cvt32();
+            const Xbyak::Xmm dst = ctx.reg_alloc.ScratchXmm(code);
+            code.vpinsrd(dst, src_vec, source_elem, index);
+            ctx.reg_alloc.DefineValue(code, inst, dst);
+            return;
+        }
+    }
+
     auto const source_vector = ctx.reg_alloc.UseScratchXmm(code, args[0]);
 
     if (code.HasHostFeature(HostFeature::SSE41)) {
@@ -333,6 +405,45 @@ void EmitX64::EmitVectorSetElement64(EmitContext& ctx, IR::Inst* inst) {
     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
     ASSERT(args[1].IsImmediate());
     const u8 index = args[1].GetImmediateU8();
+
+    if (code.HasHostFeature(HostFeature::AVX)) {
+        if (!args[2].IsImmediate() && code.IsFoldedVecGet(args[2].GetInst())) {
+            const u8 src_idx = args[2].GetInst()->GetArg(1).GetU8();
+            const bool dst_inplace = ctx.reg_alloc.IsLastUse(args[0]);
+            const Xbyak::Xmm src2 = ctx.reg_alloc.UseXmm(code, args[2]);
+            const Xbyak::Xmm src_vec = dst_inplace ? ctx.reg_alloc.UseScratchXmm(code, args[0]) : ctx.reg_alloc.UseXmm(code, args[0]);
+            const Xbyak::Xmm dst = dst_inplace ? src_vec : ctx.reg_alloc.ScratchXmm(code);
+            if (index == 0) {
+                code.vshufpd(dst, src2, src_vec, u8((1u << 1) | (src_idx & 1u)));
+            } else {
+                code.vshufpd(dst, src_vec, src2, u8(((src_idx & 1u) << 1) | 0u));
+            }
+            ctx.reg_alloc.DefineValue(code, inst, dst);
+            return;
+        }
+        if (args[2].IsInXmm(ctx.reg_alloc)) {
+            const bool dst_inplace = ctx.reg_alloc.IsLastUse(args[0]);
+            const Xbyak::Xmm src_elem = ctx.reg_alloc.UseXmm(code, args[2]);
+            const Xbyak::Xmm src_vec = dst_inplace ? ctx.reg_alloc.UseScratchXmm(code, args[0]) : ctx.reg_alloc.UseXmm(code, args[0]);
+            const Xbyak::Xmm dst = dst_inplace ? src_vec : ctx.reg_alloc.ScratchXmm(code);
+            if (index == 0) {
+                code.vmovsd(dst, src_vec, src_elem);
+            } else {
+                code.vpunpcklqdq(dst, src_vec, src_elem);
+            }
+            ctx.reg_alloc.DefineValue(code, inst, dst);
+            return;
+        }
+        if (!ctx.reg_alloc.IsLastUse(args[0])) {
+            const Xbyak::Xmm src_vec = ctx.reg_alloc.UseXmm(code, args[0]);
+            const Xbyak::Reg64 source_elem = ctx.reg_alloc.UseGpr(code, args[2]);
+            const Xbyak::Xmm dst = ctx.reg_alloc.ScratchXmm(code);
+            code.vpinsrq(dst, src_vec, source_elem, index);
+            ctx.reg_alloc.DefineValue(code, inst, dst);
+            return;
+        }
+    }
+
     auto const source_vector = ctx.reg_alloc.UseScratchXmm(code, args[0]);
 
     if (code.HasHostFeature(HostFeature::SSE41)) {
@@ -359,6 +470,30 @@ void EmitX64::EmitVectorSetElement64(EmitContext& ctx, IR::Inst* inst) {
 
 static void EmitVectorAbs(size_t esize, EmitContext& ctx, IR::Inst* inst, BlockOfCode& code) {
     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
+    if (code.HasHostFeature(HostFeature::AVX) && (esize == 8 || esize == 16 || esize == 32)) {
+        const bool inplace = ctx.reg_alloc.IsLastUse(args[0]);
+        auto const src = inplace ? ctx.reg_alloc.UseScratchXmm(code, args[0]) : ctx.reg_alloc.UseXmm(code, args[0]);
+        auto const dst = inplace ? src : ctx.reg_alloc.ScratchXmm(code);
+        switch (esize) {
+        case 8: code.vpabsb(dst, src); break;
+        case 16: code.vpabsw(dst, src); break;
+        case 32: code.vpabsd(dst, src); break;
+        default: UNREACHABLE();
+        }
+        ctx.reg_alloc.DefineValue(code, inst, dst);
+        return;
+    }
+    if (esize == 64 && code.HasHostFeature(HostFeature::AVX) && !code.HasHostFeature(HostFeature::AVX512_Ortho)) {
+        const bool inplace = ctx.reg_alloc.IsLastUse(args[0]);
+        auto const src = inplace ? ctx.reg_alloc.UseScratchXmm(code, args[0]) : ctx.reg_alloc.UseXmm(code, args[0]);
+        auto const dst = inplace ? src : ctx.reg_alloc.ScratchXmm(code);
+        code.vpshufd(xmm0, src, 0b11110101);
+        code.vpsrad(xmm0, xmm0, 31);
+        code.vpxor(dst, src, xmm0);
+        code.vpsubq(dst, dst, xmm0);
+        ctx.reg_alloc.DefineValue(code, inst, dst);
+        return;
+    }
     auto const data = ctx.reg_alloc.UseScratchXmm(code, args[0]);
     switch (esize) {
     case 8:
@@ -424,27 +559,44 @@ void EmitX64::EmitVectorAbs64(EmitContext& ctx, IR::Inst* inst) {
 }
 
 void EmitX64::EmitVectorAdd8(EmitContext& ctx, IR::Inst* inst) {
-    EmitVectorOperation(code, ctx, inst, &Xbyak::CodeGenerator::paddb);
+    EmitVectorOperation(code, ctx, inst, &Xbyak::CodeGenerator::paddb, AVX_VEC_OP(vpaddb));
 }
 
 void EmitX64::EmitVectorAdd16(EmitContext& ctx, IR::Inst* inst) {
-    EmitVectorOperation(code, ctx, inst, &Xbyak::CodeGenerator::paddw);
+    EmitVectorOperation(code, ctx, inst, &Xbyak::CodeGenerator::paddw, AVX_VEC_OP(vpaddw));
 }
 
 void EmitX64::EmitVectorAdd32(EmitContext& ctx, IR::Inst* inst) {
-    EmitVectorOperation(code, ctx, inst, &Xbyak::CodeGenerator::paddd);
+    EmitVectorOperation(code, ctx, inst, &Xbyak::CodeGenerator::paddd, AVX_VEC_OP(vpaddd));
 }
 
 void EmitX64::EmitVectorAdd64(EmitContext& ctx, IR::Inst* inst) {
-    EmitVectorOperation(code, ctx, inst, &Xbyak::CodeGenerator::paddq);
+    EmitVectorOperation(code, ctx, inst, &Xbyak::CodeGenerator::paddq, AVX_VEC_OP(vpaddq));
 }
 
 void EmitX64::EmitVectorAnd(EmitContext& ctx, IR::Inst* inst) {
-    EmitVectorOperation(code, ctx, inst, &Xbyak::CodeGenerator::pand);
+    EmitVectorOperation(code, ctx, inst, &Xbyak::CodeGenerator::pand, AVX_VEC_OP(vpand));
 }
 
 void EmitX64::EmitVectorAndNot(EmitContext& ctx, IR::Inst* inst) {
     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
+    PreserveLiveFlags preserve_flags{code, !args[0].IsImmediate() && !args[1].IsImmediate()};
+
+    if (code.HasHostFeature(HostFeature::AVX) && !ctx.reg_alloc.IsLastUse(args[1])) {
+        if (ctx.reg_alloc.IsLastUse(args[0])) {
+            auto const result = ctx.reg_alloc.UseScratchXmm(code, args[0]);
+            auto const xmm_b = ctx.reg_alloc.UseXmm(code, args[1]);
+            code.vpandn(result, xmm_b, result);
+            ctx.reg_alloc.DefineValue(code, inst, result);
+            return;
+        }
+        auto const xmm_a = ctx.reg_alloc.UseXmm(code, args[0]);
+        auto const xmm_b = ctx.reg_alloc.UseXmm(code, args[1]);
+        auto const result = ctx.reg_alloc.ScratchXmm(code);
+        code.vpandn(result, xmm_b, xmm_a);
+        ctx.reg_alloc.DefineValue(code, inst, result);
+        return;
+    }
 
     auto const xmm_a = ctx.reg_alloc.UseXmm(code, args[0]);
     auto const xmm_b = ctx.reg_alloc.UseScratchXmm(code, args[1]);
@@ -485,23 +637,35 @@ void EmitX64::EmitVectorArithmeticShiftRight8(EmitContext& ctx, IR::Inst* inst) 
 
 void EmitX64::EmitVectorArithmeticShiftRight16(EmitContext& ctx, IR::Inst* inst) {
     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
-
-    auto const result = ctx.reg_alloc.UseScratchXmm(code, args[0]);
     const u8 shift_amount = args[1].GetImmediateU8();
 
-    code.psraw(result, shift_amount);
+    if (code.HasHostFeature(HostFeature::AVX) && !ctx.reg_alloc.IsLastUse(args[0])) {
+        auto const src = ctx.reg_alloc.UseXmm(code, args[0]);
+        auto const result = ctx.reg_alloc.ScratchXmm(code);
+        code.vpsraw(result, src, shift_amount);
+        ctx.reg_alloc.DefineValue(code, inst, result);
+        return;
+    }
 
+    auto const result = ctx.reg_alloc.UseScratchXmm(code, args[0]);
+    code.psraw(result, shift_amount);
     ctx.reg_alloc.DefineValue(code, inst, result);
 }
 
 void EmitX64::EmitVectorArithmeticShiftRight32(EmitContext& ctx, IR::Inst* inst) {
     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
-
-    auto const result = ctx.reg_alloc.UseScratchXmm(code, args[0]);
     const u8 shift_amount = args[1].GetImmediateU8();
 
-    code.psrad(result, shift_amount);
+    if (code.HasHostFeature(HostFeature::AVX) && !ctx.reg_alloc.IsLastUse(args[0])) {
+        auto const src = ctx.reg_alloc.UseXmm(code, args[0]);
+        auto const result = ctx.reg_alloc.ScratchXmm(code);
+        code.vpsrad(result, src, shift_amount);
+        ctx.reg_alloc.DefineValue(code, inst, result);
+        return;
+    }
 
+    auto const result = ctx.reg_alloc.UseScratchXmm(code, args[0]);
+    code.psrad(result, shift_amount);
     ctx.reg_alloc.DefineValue(code, inst, result);
 }
 
@@ -629,6 +793,14 @@ void EmitX64::EmitVectorArithmeticVShift64(EmitContext& ctx, IR::Inst* inst) {
 
 void EmitX64::EmitVectorBroadcastLower8(EmitContext& ctx, IR::Inst* inst) {
     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
+    if (code.HasHostFeature(HostFeature::AVX2) && !ctx.reg_alloc.IsLastUse(args[0])) {
+        auto const src = ctx.reg_alloc.UseXmm(code, args[0]);
+        auto const dst = ctx.reg_alloc.ScratchXmm(code);
+        code.vpbroadcastb(dst, src);
+        code.vmovq(dst, dst);
+        ctx.reg_alloc.DefineValue(code, inst, dst);
+        return;
+    }
     auto const a = ctx.reg_alloc.UseScratchXmm(code, args[0]);
     if (code.HasHostFeature(HostFeature::AVX2)) {
         code.vpbroadcastb(a, a);
@@ -647,24 +819,71 @@ void EmitX64::EmitVectorBroadcastLower8(EmitContext& ctx, IR::Inst* inst) {
 
 void EmitX64::EmitVectorBroadcastLower16(EmitContext& ctx, IR::Inst* inst) {
     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
+    const bool has_avx = code.HasHostFeature(HostFeature::AVX);
+    if (!ctx.reg_alloc.IsLastUse(args[0])) {
+        auto const src = ctx.reg_alloc.UseXmm(code, args[0]);
+        auto const dst = ctx.reg_alloc.ScratchXmm(code);
+        if (has_avx) {
+            code.vpshuflw(dst, src, 0);
+            code.vmovq(dst, dst);
+        } else {
+            code.pshuflw(dst, src, 0);
+            code.movq(dst, dst);
+        }
+        ctx.reg_alloc.DefineValue(code, inst, dst);
+        code.MarkUpper64Zero(inst);
+        return;
+    }
     auto const a = ctx.reg_alloc.UseScratchXmm(code, args[0]);
-
-    code.pshuflw(a, a, 0);
-
+    if (has_avx) {
+        code.vpshuflw(a, a, 0);
+        code.vmovq(a, a);
+    } else {
+        code.pshuflw(a, a, 0);
+        code.movq(a, a);
+    }
     ctx.reg_alloc.DefineValue(code, inst, a);
+    code.MarkUpper64Zero(inst);
 }
 
 void EmitX64::EmitVectorBroadcastLower32(EmitContext& ctx, IR::Inst* inst) {
     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
+    const bool has_avx = code.HasHostFeature(HostFeature::AVX);
+    if (!ctx.reg_alloc.IsLastUse(args[0])) {
+        auto const src = ctx.reg_alloc.UseXmm(code, args[0]);
+        auto const dst = ctx.reg_alloc.ScratchXmm(code);
+        if (has_avx) {
+            code.vpshuflw(dst, src, 0b01000100);
+            code.vmovq(dst, dst);
+        } else {
+            code.pshuflw(dst, src, 0b01000100);
+            code.movq(dst, dst);
+        }
+        ctx.reg_alloc.DefineValue(code, inst, dst);
+        code.MarkUpper64Zero(inst);
+        return;
+    }
     auto const a = ctx.reg_alloc.UseScratchXmm(code, args[0]);
-
-    code.pshuflw(a, a, 0b01000100);
-
+    if (has_avx) {
+        code.vpshuflw(a, a, 0b01000100);
+        code.vmovq(a, a);
+    } else {
+        code.pshuflw(a, a, 0b01000100);
+        code.movq(a, a);
+    }
     ctx.reg_alloc.DefineValue(code, inst, a);
+    code.MarkUpper64Zero(inst);
 }
 
 void EmitX64::EmitVectorBroadcast8(EmitContext& ctx, IR::Inst* inst) {
     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
+    if (code.HasHostFeature(HostFeature::AVX2) && !ctx.reg_alloc.IsLastUse(args[0])) {
+        auto const src = ctx.reg_alloc.UseXmm(code, args[0]);
+        auto const dst = ctx.reg_alloc.ScratchXmm(code);
+        code.vpbroadcastb(dst, src);
+        ctx.reg_alloc.DefineValue(code, inst, dst);
+        return;
+    }
     auto const a = ctx.reg_alloc.UseScratchXmm(code, args[0]);
     if (code.HasHostFeature(HostFeature::AVX2)) {
         code.vpbroadcastb(a, a);
@@ -682,6 +901,13 @@ void EmitX64::EmitVectorBroadcast8(EmitContext& ctx, IR::Inst* inst) {
 
 void EmitX64::EmitVectorBroadcast16(EmitContext& ctx, IR::Inst* inst) {
     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
+    if (code.HasHostFeature(HostFeature::AVX2) && !ctx.reg_alloc.IsLastUse(args[0])) {
+        auto const src = ctx.reg_alloc.UseXmm(code, args[0]);
+        auto const dst = ctx.reg_alloc.ScratchXmm(code);
+        code.vpbroadcastw(dst, src);
+        ctx.reg_alloc.DefineValue(code, inst, dst);
+        return;
+    }
     auto const a = ctx.reg_alloc.UseScratchXmm(code, args[0]);
     if (code.HasHostFeature(HostFeature::AVX2)) {
         code.vpbroadcastw(a, a);
@@ -694,9 +920,25 @@ void EmitX64::EmitVectorBroadcast16(EmitContext& ctx, IR::Inst* inst) {
 
 void EmitX64::EmitVectorBroadcast32(EmitContext& ctx, IR::Inst* inst) {
     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
+    PreserveLiveFlags preserve_flags{code, !args[0].IsImmediate()};
+    if (!ctx.reg_alloc.IsLastUse(args[0])) {
+        auto const src = ctx.reg_alloc.UseXmm(code, args[0]);
+        auto const dst = ctx.reg_alloc.ScratchXmm(code);
+        if (code.HasHostFeature(HostFeature::AVX2)) {
+            code.vpbroadcastd(dst, src);
+        } else if (code.HasHostFeature(HostFeature::AVX)) {
+            code.vpshufd(dst, src, 0);
+        } else {
+            code.pshufd(dst, src, 0);
+        }
+        ctx.reg_alloc.DefineValue(code, inst, dst);
+        return;
+    }
     auto const a = ctx.reg_alloc.UseScratchXmm(code, args[0]);
     if (code.HasHostFeature(HostFeature::AVX2)) {
         code.vpbroadcastd(a, a);
+    } else if (code.HasHostFeature(HostFeature::AVX)) {
+        code.vpshufd(a, a, 0);
     } else {
         code.pshufd(a, a, 0);
     }
@@ -705,9 +947,23 @@ void EmitX64::EmitVectorBroadcast32(EmitContext& ctx, IR::Inst* inst) {
 
 void EmitX64::EmitVectorBroadcast64(EmitContext& ctx, IR::Inst* inst) {
     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
+    PreserveLiveFlags preserve_flags{code, !args[0].IsImmediate()};
+    if (code.HasHostFeature(HostFeature::AVX) && !ctx.reg_alloc.IsLastUse(args[0])) {
+        auto const src = ctx.reg_alloc.UseXmm(code, args[0]);
+        auto const dst = ctx.reg_alloc.ScratchXmm(code);
+        if (code.HasHostFeature(HostFeature::AVX2)) {
+            code.vpbroadcastq(dst, src);
+        } else {
+            code.vpunpcklqdq(dst, src, src);
+        }
+        ctx.reg_alloc.DefineValue(code, inst, dst);
+        return;
+    }
     auto const a = ctx.reg_alloc.UseScratchXmm(code, args[0]);
     if (code.HasHostFeature(HostFeature::AVX2)) {
         code.vpbroadcastq(a, a);
+    } else if (code.HasHostFeature(HostFeature::AVX)) {
+        code.vpunpcklqdq(a, a, a);
     } else {
         code.punpcklqdq(a, a);
     }
@@ -716,10 +972,23 @@ void EmitX64::EmitVectorBroadcast64(EmitContext& ctx, IR::Inst* inst) {
 
 void EmitX64::EmitVectorBroadcastElementLower8(EmitContext& ctx, IR::Inst* inst) {
     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
-    auto const a = ctx.reg_alloc.UseScratchXmm(code, args[0]);
     ASSERT(args[1].IsImmediate());
     const u8 index = args[1].GetImmediateU8();
     ASSERT(index < 16);
+    if (code.HasHostFeature(HostFeature::AVX2) && !ctx.reg_alloc.IsLastUse(args[0])) {
+        auto const src = ctx.reg_alloc.UseXmm(code, args[0]);
+        auto const dst = ctx.reg_alloc.ScratchXmm(code);
+        if (index > 0) {
+            code.vpsrldq(dst, src, index);
+            code.vpbroadcastb(dst, dst);
+        } else {
+            code.vpbroadcastb(dst, src);
+        }
+        code.vmovq(dst, dst);
+        ctx.reg_alloc.DefineValue(code, inst, dst);
+        return;
+    }
+    auto const a = ctx.reg_alloc.UseScratchXmm(code, args[0]);
     if (index > 0) {
         code.psrldq(a, index);
     }
@@ -740,10 +1009,22 @@ void EmitX64::EmitVectorBroadcastElementLower8(EmitContext& ctx, IR::Inst* inst)
 
 void EmitX64::EmitVectorBroadcastElementLower16(EmitContext& ctx, IR::Inst* inst) {
     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
-    auto const a = ctx.reg_alloc.UseScratchXmm(code, args[0]);
     ASSERT(args[1].IsImmediate());
     const u8 index = args[1].GetImmediateU8();
     ASSERT(index < 8);
+    if (!ctx.reg_alloc.IsLastUse(args[0]) && (index == 0 || code.HasHostFeature(HostFeature::AVX))) {
+        auto const src = ctx.reg_alloc.UseXmm(code, args[0]);
+        auto const dst = ctx.reg_alloc.ScratchXmm(code);
+        if (index > 0) {
+            code.vpsrldq(dst, src, u8(index * 2));
+            code.vpshuflw(dst, dst, 0);
+        } else {
+            code.pshuflw(dst, src, 0);
+        }
+        ctx.reg_alloc.DefineValue(code, inst, dst);
+        return;
+    }
+    auto const a = ctx.reg_alloc.UseScratchXmm(code, args[0]);
     if (index > 0) {
         code.psrldq(a, u8(index * 2));
     }
@@ -753,10 +1034,22 @@ void EmitX64::EmitVectorBroadcastElementLower16(EmitContext& ctx, IR::Inst* inst
 
 void EmitX64::EmitVectorBroadcastElementLower32(EmitContext& ctx, IR::Inst* inst) {
     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
-    auto const a = ctx.reg_alloc.UseScratchXmm(code, args[0]);
     ASSERT(args[1].IsImmediate());
     const u8 index = args[1].GetImmediateU8();
     ASSERT(index < 4);
+    if (!ctx.reg_alloc.IsLastUse(args[0]) && (index == 0 || code.HasHostFeature(HostFeature::AVX))) {
+        auto const src = ctx.reg_alloc.UseXmm(code, args[0]);
+        auto const dst = ctx.reg_alloc.ScratchXmm(code);
+        if (index > 0) {
+            code.vpsrldq(dst, src, u8(index * 4));
+            code.vpshuflw(dst, dst, 0b01'00'01'00);
+        } else {
+            code.pshuflw(dst, src, 0b01'00'01'00);
+        }
+        ctx.reg_alloc.DefineValue(code, inst, dst);
+        return;
+    }
+    auto const a = ctx.reg_alloc.UseScratchXmm(code, args[0]);
 
     if (index > 0) {
         code.psrldq(a, u8(index * 4));
@@ -769,10 +1062,22 @@ void EmitX64::EmitVectorBroadcastElementLower32(EmitContext& ctx, IR::Inst* inst
 
 void EmitX64::EmitVectorBroadcastElement8(EmitContext& ctx, IR::Inst* inst) {
     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
-    auto const a = ctx.reg_alloc.UseScratchXmm(code, args[0]);
     ASSERT(args[1].IsImmediate());
     const u8 index = args[1].GetImmediateU8();
     ASSERT(index < 16);
+    if (code.HasHostFeature(HostFeature::AVX2) && !ctx.reg_alloc.IsLastUse(args[0])) {
+        auto const src = ctx.reg_alloc.UseXmm(code, args[0]);
+        auto const dst = ctx.reg_alloc.ScratchXmm(code);
+        if (index > 0) {
+            code.vpsrldq(dst, src, index);
+            code.vpbroadcastb(dst, dst);
+        } else {
+            code.vpbroadcastb(dst, src);
+        }
+        ctx.reg_alloc.DefineValue(code, inst, dst);
+        return;
+    }
+    auto const a = ctx.reg_alloc.UseScratchXmm(code, args[0]);
     if (index > 0) {
         code.psrldq(a, index);
     }
@@ -793,16 +1098,50 @@ void EmitX64::EmitVectorBroadcastElement8(EmitContext& ctx, IR::Inst* inst) {
 
 void EmitX64::EmitVectorBroadcastElement16(EmitContext& ctx, IR::Inst* inst) {
     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
-    auto const a = ctx.reg_alloc.UseScratchXmm(code, args[0]);
     ASSERT(args[1].IsImmediate());
     const u8 index = args[1].GetImmediateU8();
     ASSERT(index < 8);
+    const bool has_avx = code.HasHostFeature(HostFeature::AVX);
+    if (!ctx.reg_alloc.IsLastUse(args[0])) {
+        auto const src = ctx.reg_alloc.UseXmm(code, args[0]);
+        auto const dst = ctx.reg_alloc.ScratchXmm(code);
+        if (index == 0 && code.HasHostFeature(HostFeature::AVX2)) {
+            code.vpbroadcastw(dst, src);
+        } else if (index < 4) {
+            if (has_avx) {
+                code.vpshuflw(dst, src, mcl::bit::replicate_element<2, u8>(index));
+                code.vpunpcklqdq(dst, dst, dst);
+            } else {
+                code.pshuflw(dst, src, mcl::bit::replicate_element<2, u8>(index));
+                code.punpcklqdq(dst, dst);
+            }
+        } else {
+            if (has_avx) {
+                code.vpshufhw(dst, src, mcl::bit::replicate_element<2, u8>(u8(index - 4)));
+                code.vpunpckhqdq(dst, dst, dst);
+            } else {
+                code.pshufhw(dst, src, mcl::bit::replicate_element<2, u8>(u8(index - 4)));
+                code.punpckhqdq(dst, dst);
+            }
+        }
+        ctx.reg_alloc.DefineValue(code, inst, dst);
+        return;
+    }
+    auto const a = ctx.reg_alloc.UseScratchXmm(code, args[0]);
     if (index == 0 && code.HasHostFeature(HostFeature::AVX2)) {
         code.vpbroadcastw(a, a);
-    } else {
-        if (index < 4) {
+    } else if (index < 4) {
+        if (has_avx) {
+            code.vpshuflw(a, a, mcl::bit::replicate_element<2, u8>(index));
+            code.vpunpcklqdq(a, a, a);
+        } else {
             code.pshuflw(a, a, mcl::bit::replicate_element<2, u8>(index));
             code.punpcklqdq(a, a);
+        }
+    } else {
+        if (has_avx) {
+            code.vpshufhw(a, a, mcl::bit::replicate_element<2, u8>(u8(index - 4)));
+            code.vpunpckhqdq(a, a, a);
         } else {
             code.pshufhw(a, a, mcl::bit::replicate_element<2, u8>(u8(index - 4)));
             code.punpckhqdq(a, a);
@@ -813,23 +1152,49 @@ void EmitX64::EmitVectorBroadcastElement16(EmitContext& ctx, IR::Inst* inst) {
 
 void EmitX64::EmitVectorBroadcastElement32(EmitContext& ctx, IR::Inst* inst) {
     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
-    auto const a = ctx.reg_alloc.UseScratchXmm(code, args[0]);
+    PreserveLiveFlags preserve_flags{code, !args[0].IsImmediate()};
     ASSERT(args[1].IsImmediate());
     const u8 index = args[1].GetImmediateU8();
     ASSERT(index < 4);
+    const u8 imm = mcl::bit::replicate_element<2, u8>(index);
 
-    code.pshufd(a, a, mcl::bit::replicate_element<2, u8>(index));
+    if (!ctx.reg_alloc.IsLastUse(args[0])) {
+        auto const src = ctx.reg_alloc.UseXmm(code, args[0]);
+        auto const dst = ctx.reg_alloc.ScratchXmm(code);
+        if (code.HasHostFeature(HostFeature::AVX)) {
+            code.vpermilps(dst, src, imm);
+        } else {
+            code.pshufd(dst, src, imm);
+        }
+        ctx.reg_alloc.DefineValue(code, inst, dst);
+        return;
+    }
 
+    auto const a = ctx.reg_alloc.UseScratchXmm(code, args[0]);
+    if (code.HasHostFeature(HostFeature::AVX)) {
+        code.vpermilps(a, a, imm);
+    } else {
+        code.pshufd(a, a, imm);
+    }
     ctx.reg_alloc.DefineValue(code, inst, a);
 }
 
 void EmitX64::EmitVectorBroadcastElement64(EmitContext& ctx, IR::Inst* inst) {
     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
-    auto const a = ctx.reg_alloc.UseScratchXmm(code, args[0]);
+    PreserveLiveFlags preserve_flags{code, !args[0].IsImmediate()};
     ASSERT(args[1].IsImmediate());
     const u8 index = args[1].GetImmediateU8();
     ASSERT(index < 2);
 
+    if (code.HasHostFeature(HostFeature::AVX) && !ctx.reg_alloc.IsLastUse(args[0])) {
+        auto const src = ctx.reg_alloc.UseXmm(code, args[0]);
+        auto const dst = ctx.reg_alloc.ScratchXmm(code);
+        code.vpermilpd(dst, src, mcl::bit::replicate_element<1, u8>(index));
+        ctx.reg_alloc.DefineValue(code, inst, dst);
+        return;
+    }
+
+    auto const a = ctx.reg_alloc.UseScratchXmm(code, args[0]);
     if (code.HasHostFeature(HostFeature::AVX)) {
         code.vpermilpd(a, a, mcl::bit::replicate_element<1, u8>(index));
     } else {
@@ -1010,6 +1375,18 @@ void EmitX64::EmitVectorCountLeadingZeros32(EmitContext& ctx, IR::Inst* inst) {
 
 void EmitX64::EmitVectorDeinterleaveEven8(EmitContext& ctx, IR::Inst* inst) {
     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
+    if (code.HasHostFeature(HostFeature::AVX)) {
+        const bool inplace = ctx.reg_alloc.IsLastUse(args[0]);
+        auto const lhs = inplace ? ctx.reg_alloc.UseScratchXmm(code, args[0]) : ctx.reg_alloc.UseXmm(code, args[0]);
+        auto const rhs = ctx.reg_alloc.UseXmm(code, args[1]);
+        auto const dst = inplace ? lhs : ctx.reg_alloc.ScratchXmm(code);
+        const auto mask = code.Const(xword, 0x00FF00FF00FF00FF, 0x00FF00FF00FF00FF);
+        code.vpand(dst, lhs, mask);
+        code.vpand(xmm0, rhs, mask);
+        code.vpackuswb(dst, dst, xmm0);
+        ctx.reg_alloc.DefineValue(code, inst, dst);
+        return;
+    }
     auto const lhs = ctx.reg_alloc.UseScratchXmm(code, args[0]);
     auto const rhs = ctx.reg_alloc.UseScratchXmm(code, args[1]);
     auto const tmp = ctx.reg_alloc.ScratchXmm(code);
@@ -1024,6 +1401,18 @@ void EmitX64::EmitVectorDeinterleaveEven8(EmitContext& ctx, IR::Inst* inst) {
 
 void EmitX64::EmitVectorDeinterleaveEven16(EmitContext& ctx, IR::Inst* inst) {
     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
+    if (code.HasHostFeature(HostFeature::AVX)) {
+        const bool inplace = ctx.reg_alloc.IsLastUse(args[0]);
+        auto const lhs = inplace ? ctx.reg_alloc.UseScratchXmm(code, args[0]) : ctx.reg_alloc.UseXmm(code, args[0]);
+        auto const rhs = ctx.reg_alloc.UseXmm(code, args[1]);
+        auto const dst = inplace ? lhs : ctx.reg_alloc.ScratchXmm(code);
+        const auto mask = code.Const(xword, 0x0000FFFF0000FFFF, 0x0000FFFF0000FFFF);
+        code.vpand(dst, lhs, mask);
+        code.vpand(xmm0, rhs, mask);
+        code.vpackusdw(dst, dst, xmm0);
+        ctx.reg_alloc.DefineValue(code, inst, dst);
+        return;
+    }
     auto const lhs = ctx.reg_alloc.UseScratchXmm(code, args[0]);
     auto const rhs = ctx.reg_alloc.UseScratchXmm(code, args[1]);
 
@@ -1049,6 +1438,14 @@ void EmitX64::EmitVectorDeinterleaveEven16(EmitContext& ctx, IR::Inst* inst) {
 
 void EmitX64::EmitVectorDeinterleaveEven32(EmitContext& ctx, IR::Inst* inst) {
     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
+    if (code.HasHostFeature(HostFeature::AVX) && !ctx.reg_alloc.IsLastUse(args[0])) {
+        auto const lhs = ctx.reg_alloc.UseXmm(code, args[0]);
+        auto const rhs = ctx.reg_alloc.UseXmm(code, args[1]);
+        auto const dst = ctx.reg_alloc.ScratchXmm(code);
+        code.vshufps(dst, lhs, rhs, 0b10001000);
+        ctx.reg_alloc.DefineValue(code, inst, dst);
+        return;
+    }
     auto const lhs = ctx.reg_alloc.UseScratchXmm(code, args[0]);
     auto const rhs = ctx.reg_alloc.UseXmm(code, args[1]);
 
@@ -1059,6 +1456,14 @@ void EmitX64::EmitVectorDeinterleaveEven32(EmitContext& ctx, IR::Inst* inst) {
 
 void EmitX64::EmitVectorDeinterleaveEven64(EmitContext& ctx, IR::Inst* inst) {
     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
+    if (code.HasHostFeature(HostFeature::AVX) && !ctx.reg_alloc.IsLastUse(args[0])) {
+        auto const lhs = ctx.reg_alloc.UseXmm(code, args[0]);
+        auto const rhs = ctx.reg_alloc.UseXmm(code, args[1]);
+        auto const dst = ctx.reg_alloc.ScratchXmm(code);
+        code.vshufpd(dst, lhs, rhs, 0b00);
+        ctx.reg_alloc.DefineValue(code, inst, dst);
+        return;
+    }
     auto const lhs = ctx.reg_alloc.UseScratchXmm(code, args[0]);
     auto const rhs = ctx.reg_alloc.UseXmm(code, args[1]);
 
@@ -1069,6 +1474,17 @@ void EmitX64::EmitVectorDeinterleaveEven64(EmitContext& ctx, IR::Inst* inst) {
 
 void EmitX64::EmitVectorDeinterleaveEvenLower8(EmitContext& ctx, IR::Inst* inst) {
     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
+    if (code.HasHostFeature(HostFeature::AVX)) {
+        const bool inplace = ctx.reg_alloc.IsLastUse(args[0]);
+        auto const lhs = inplace ? ctx.reg_alloc.UseScratchXmm(code, args[0]) : ctx.reg_alloc.UseXmm(code, args[0]);
+        auto const rhs = ctx.reg_alloc.UseXmm(code, args[1]);
+        auto const dst = inplace ? lhs : ctx.reg_alloc.ScratchXmm(code);
+        code.vpunpcklbw(dst, lhs, rhs);
+        code.vpshufb(dst, dst, code.Const(xword, 0x0D'09'05'01'0C'08'04'00, 0x8080808080808080));
+        ctx.reg_alloc.DefineValue(code, inst, dst);
+        code.MarkUpper64Zero(inst);
+        return;
+    }
     auto const lhs = ctx.reg_alloc.UseScratchXmm(code, args[0]);
 
     if (code.HasHostFeature(HostFeature::SSSE3)) {
@@ -1089,10 +1505,22 @@ void EmitX64::EmitVectorDeinterleaveEvenLower8(EmitContext& ctx, IR::Inst* inst)
     }
 
     ctx.reg_alloc.DefineValue(code, inst, lhs);
+    code.MarkUpper64Zero(inst);
 }
 
 void EmitX64::EmitVectorDeinterleaveEvenLower16(EmitContext& ctx, IR::Inst* inst) {
     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
+    if (code.HasHostFeature(HostFeature::AVX)) {
+        const bool inplace = ctx.reg_alloc.IsLastUse(args[0]);
+        auto const lhs = inplace ? ctx.reg_alloc.UseScratchXmm(code, args[0]) : ctx.reg_alloc.UseXmm(code, args[0]);
+        auto const rhs = ctx.reg_alloc.UseXmm(code, args[1]);
+        auto const dst = inplace ? lhs : ctx.reg_alloc.ScratchXmm(code);
+        code.vpunpcklwd(dst, lhs, rhs);
+        code.vpshufb(dst, dst, code.Const(xword, 0x0B0A'0302'0908'0100, 0x8080'8080'8080'8080));
+        ctx.reg_alloc.DefineValue(code, inst, dst);
+        code.MarkUpper64Zero(inst);
+        return;
+    }
     auto const lhs = ctx.reg_alloc.UseScratchXmm(code, args[0]);
 
     if (code.HasHostFeature(HostFeature::SSSE3)) {
@@ -1115,10 +1543,21 @@ void EmitX64::EmitVectorDeinterleaveEvenLower16(EmitContext& ctx, IR::Inst* inst
     }
 
     ctx.reg_alloc.DefineValue(code, inst, lhs);
+    code.MarkUpper64Zero(inst);
 }
 
 void EmitX64::EmitVectorDeinterleaveEvenLower32(EmitContext& ctx, IR::Inst* inst) {
     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
+    if (code.HasHostFeature(HostFeature::AVX)) {
+        const bool inplace = ctx.reg_alloc.IsLastUse(args[0]);
+        auto const lhs = inplace ? ctx.reg_alloc.UseScratchXmm(code, args[0]) : ctx.reg_alloc.UseXmm(code, args[0]);
+        auto const rhs = ctx.reg_alloc.UseXmm(code, args[1]);
+        auto const dst = inplace ? lhs : ctx.reg_alloc.ScratchXmm(code);
+        code.vinsertps(dst, lhs, rhs, 0b00011100);
+        ctx.reg_alloc.DefineValue(code, inst, dst);
+        code.MarkUpper64Zero(inst);
+        return;
+    }
     auto const lhs = ctx.reg_alloc.UseScratchXmm(code, args[0]);
     auto const rhs = ctx.reg_alloc.UseXmm(code, args[1]);
 
@@ -1131,10 +1570,22 @@ void EmitX64::EmitVectorDeinterleaveEvenLower32(EmitContext& ctx, IR::Inst* inst
     }
 
     ctx.reg_alloc.DefineValue(code, inst, lhs);
+    code.MarkUpper64Zero(inst);
 }
 
 void EmitX64::EmitVectorDeinterleaveOdd8(EmitContext& ctx, IR::Inst* inst) {
     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
+    if (code.HasHostFeature(HostFeature::AVX)) {
+        const bool inplace = ctx.reg_alloc.IsLastUse(args[0]);
+        auto const lhs = inplace ? ctx.reg_alloc.UseScratchXmm(code, args[0]) : ctx.reg_alloc.UseXmm(code, args[0]);
+        auto const rhs = ctx.reg_alloc.UseXmm(code, args[1]);
+        auto const dst = inplace ? lhs : ctx.reg_alloc.ScratchXmm(code);
+        code.vpsraw(dst, lhs, 8);
+        code.vpsraw(xmm0, rhs, 8);
+        code.vpacksswb(dst, dst, xmm0);
+        ctx.reg_alloc.DefineValue(code, inst, dst);
+        return;
+    }
     auto const lhs = ctx.reg_alloc.UseScratchXmm(code, args[0]);
     auto const rhs = ctx.reg_alloc.UseScratchXmm(code, args[1]);
 
@@ -1147,6 +1598,17 @@ void EmitX64::EmitVectorDeinterleaveOdd8(EmitContext& ctx, IR::Inst* inst) {
 
 void EmitX64::EmitVectorDeinterleaveOdd16(EmitContext& ctx, IR::Inst* inst) {
     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
+    if (code.HasHostFeature(HostFeature::AVX)) {
+        const bool inplace = ctx.reg_alloc.IsLastUse(args[0]);
+        auto const lhs = inplace ? ctx.reg_alloc.UseScratchXmm(code, args[0]) : ctx.reg_alloc.UseXmm(code, args[0]);
+        auto const rhs = ctx.reg_alloc.UseXmm(code, args[1]);
+        auto const dst = inplace ? lhs : ctx.reg_alloc.ScratchXmm(code);
+        code.vpsrad(dst, lhs, 16);
+        code.vpsrad(xmm0, rhs, 16);
+        code.vpackssdw(dst, dst, xmm0);
+        ctx.reg_alloc.DefineValue(code, inst, dst);
+        return;
+    }
     auto const lhs = ctx.reg_alloc.UseScratchXmm(code, args[0]);
     auto const rhs = ctx.reg_alloc.UseScratchXmm(code, args[1]);
 
@@ -1159,6 +1621,14 @@ void EmitX64::EmitVectorDeinterleaveOdd16(EmitContext& ctx, IR::Inst* inst) {
 
 void EmitX64::EmitVectorDeinterleaveOdd32(EmitContext& ctx, IR::Inst* inst) {
     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
+    if (code.HasHostFeature(HostFeature::AVX) && !ctx.reg_alloc.IsLastUse(args[0])) {
+        auto const lhs = ctx.reg_alloc.UseXmm(code, args[0]);
+        auto const rhs = ctx.reg_alloc.UseXmm(code, args[1]);
+        auto const dst = ctx.reg_alloc.ScratchXmm(code);
+        code.vshufps(dst, lhs, rhs, 0b11011101);
+        ctx.reg_alloc.DefineValue(code, inst, dst);
+        return;
+    }
     auto const lhs = ctx.reg_alloc.UseScratchXmm(code, args[0]);
     auto const rhs = ctx.reg_alloc.UseXmm(code, args[1]);
 
@@ -1169,6 +1639,14 @@ void EmitX64::EmitVectorDeinterleaveOdd32(EmitContext& ctx, IR::Inst* inst) {
 
 void EmitX64::EmitVectorDeinterleaveOdd64(EmitContext& ctx, IR::Inst* inst) {
     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
+    if (code.HasHostFeature(HostFeature::AVX) && !ctx.reg_alloc.IsLastUse(args[0])) {
+        auto const lhs = ctx.reg_alloc.UseXmm(code, args[0]);
+        auto const rhs = ctx.reg_alloc.UseXmm(code, args[1]);
+        auto const dst = ctx.reg_alloc.ScratchXmm(code);
+        code.vshufpd(dst, lhs, rhs, 0b11);
+        ctx.reg_alloc.DefineValue(code, inst, dst);
+        return;
+    }
     auto const lhs = ctx.reg_alloc.UseScratchXmm(code, args[0]);
     auto const rhs = ctx.reg_alloc.UseXmm(code, args[1]);
 
@@ -1179,6 +1657,17 @@ void EmitX64::EmitVectorDeinterleaveOdd64(EmitContext& ctx, IR::Inst* inst) {
 
 void EmitX64::EmitVectorDeinterleaveOddLower8(EmitContext& ctx, IR::Inst* inst) {
     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
+    if (code.HasHostFeature(HostFeature::AVX)) {
+        const bool inplace = ctx.reg_alloc.IsLastUse(args[0]);
+        auto const lhs = inplace ? ctx.reg_alloc.UseScratchXmm(code, args[0]) : ctx.reg_alloc.UseXmm(code, args[0]);
+        auto const rhs = ctx.reg_alloc.UseXmm(code, args[1]);
+        auto const dst = inplace ? lhs : ctx.reg_alloc.ScratchXmm(code);
+        code.vpunpcklbw(dst, lhs, rhs);
+        code.vpshufb(dst, dst, code.Const(xword, 0x0F'0B'07'03'0E'0A'06'02, 0x8080808080808080));
+        ctx.reg_alloc.DefineValue(code, inst, dst);
+        code.MarkUpper64Zero(inst);
+        return;
+    }
     auto const lhs = ctx.reg_alloc.UseScratchXmm(code, args[0]);
 
     if (code.HasHostFeature(HostFeature::SSSE3)) {
@@ -1197,10 +1686,22 @@ void EmitX64::EmitVectorDeinterleaveOddLower8(EmitContext& ctx, IR::Inst* inst) 
     }
 
     ctx.reg_alloc.DefineValue(code, inst, lhs);
+    code.MarkUpper64Zero(inst);
 }
 
 void EmitX64::EmitVectorDeinterleaveOddLower16(EmitContext& ctx, IR::Inst* inst) {
     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
+    if (code.HasHostFeature(HostFeature::AVX)) {
+        const bool inplace = ctx.reg_alloc.IsLastUse(args[0]);
+        auto const lhs = inplace ? ctx.reg_alloc.UseScratchXmm(code, args[0]) : ctx.reg_alloc.UseXmm(code, args[0]);
+        auto const rhs = ctx.reg_alloc.UseXmm(code, args[1]);
+        auto const dst = inplace ? lhs : ctx.reg_alloc.ScratchXmm(code);
+        code.vpunpcklwd(dst, lhs, rhs);
+        code.vpshufb(dst, dst, code.Const(xword, 0x0F0E'0706'0D0C'0504, 0x8080'8080'8080'8080));
+        ctx.reg_alloc.DefineValue(code, inst, dst);
+        code.MarkUpper64Zero(inst);
+        return;
+    }
     auto const lhs = ctx.reg_alloc.UseScratchXmm(code, args[0]);
 
     if (code.HasHostFeature(HostFeature::SSSE3)) {
@@ -1219,10 +1720,23 @@ void EmitX64::EmitVectorDeinterleaveOddLower16(EmitContext& ctx, IR::Inst* inst)
     }
 
     ctx.reg_alloc.DefineValue(code, inst, lhs);
+    code.MarkUpper64Zero(inst);
 }
 
 void EmitX64::EmitVectorDeinterleaveOddLower32(EmitContext& ctx, IR::Inst* inst) {
     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
+
+    if (code.HasHostFeature(HostFeature::AVX)) {
+        const bool inplace = ctx.reg_alloc.IsLastUse(args[1]);
+        auto const lhs = ctx.reg_alloc.UseXmm(code, args[0]);
+        auto const rhs = inplace ? ctx.reg_alloc.UseScratchXmm(code, args[1]) : ctx.reg_alloc.UseXmm(code, args[1]);
+        auto const dst = inplace ? rhs : ctx.reg_alloc.ScratchXmm(code);
+        // copy bytes 4:7 of lhs to bytes 0:3 of dst, keep bytes 4:7 of rhs, zero upper 8 bytes
+        code.vinsertps(dst, rhs, lhs, 0b01001100);
+        ctx.reg_alloc.DefineValue(code, inst, dst);
+        code.MarkUpper64Zero(inst);
+        return;
+    }
 
     if (code.HasHostFeature(HostFeature::SSE41)) {
         auto const lhs = ctx.reg_alloc.UseXmm(code, args[0]);
@@ -1232,6 +1746,7 @@ void EmitX64::EmitVectorDeinterleaveOddLower32(EmitContext& ctx, IR::Inst* inst)
         code.insertps(rhs, lhs, 0b01001100);
 
         ctx.reg_alloc.DefineValue(code, inst, rhs);
+        code.MarkUpper64Zero(inst);
     } else {
         auto const lhs = ctx.reg_alloc.UseScratchXmm(code, args[0]);
         auto const rhs = ctx.reg_alloc.UseXmm(code, args[1]);
@@ -1242,28 +1757,29 @@ void EmitX64::EmitVectorDeinterleaveOddLower32(EmitContext& ctx, IR::Inst* inst)
         code.unpckhpd(lhs, zero);
 
         ctx.reg_alloc.DefineValue(code, inst, lhs);
+        code.MarkUpper64Zero(inst);
     }
 }
 
 void EmitX64::EmitVectorEor(EmitContext& ctx, IR::Inst* inst) {
-    EmitVectorOperation(code, ctx, inst, &Xbyak::CodeGenerator::pxor);
+    EmitVectorOperation(code, ctx, inst, &Xbyak::CodeGenerator::pxor, AVX_VEC_OP(vpxor));
 }
 
 void EmitX64::EmitVectorEqual8(EmitContext& ctx, IR::Inst* inst) {
-    EmitVectorOperation(code, ctx, inst, &Xbyak::CodeGenerator::pcmpeqb);
+    EmitVectorOperation(code, ctx, inst, &Xbyak::CodeGenerator::pcmpeqb, AVX_VEC_OP(vpcmpeqb));
 }
 
 void EmitX64::EmitVectorEqual16(EmitContext& ctx, IR::Inst* inst) {
-    EmitVectorOperation(code, ctx, inst, &Xbyak::CodeGenerator::pcmpeqw);
+    EmitVectorOperation(code, ctx, inst, &Xbyak::CodeGenerator::pcmpeqw, AVX_VEC_OP(vpcmpeqw));
 }
 
 void EmitX64::EmitVectorEqual32(EmitContext& ctx, IR::Inst* inst) {
-    EmitVectorOperation(code, ctx, inst, &Xbyak::CodeGenerator::pcmpeqd);
+    EmitVectorOperation(code, ctx, inst, &Xbyak::CodeGenerator::pcmpeqd, AVX_VEC_OP(vpcmpeqd));
 }
 
 void EmitX64::EmitVectorEqual64(EmitContext& ctx, IR::Inst* inst) {
     if (code.HasHostFeature(HostFeature::SSE41)) {
-        EmitVectorOperation(code, ctx, inst, &Xbyak::CodeGenerator::pcmpeqq);
+        EmitVectorOperation(code, ctx, inst, &Xbyak::CodeGenerator::pcmpeqq, AVX_VEC_OP(vpcmpeqq));
         return;
     }
 
@@ -1319,6 +1835,16 @@ void EmitX64::EmitVectorExtract(EmitContext& ctx, IR::Inst* inst) {
         return;
     }
 
+    if (code.HasHostFeature(HostFeature::AVX) && !ctx.reg_alloc.IsLastUse(args[1])) {
+        auto const xmm_a = ctx.reg_alloc.UseXmm(code, args[0]);
+        auto const xmm_b = ctx.reg_alloc.UseXmm(code, args[1]);
+        auto const dst = ctx.reg_alloc.ScratchXmm(code);
+
+        code.vpalignr(dst, xmm_b, xmm_a, position / 8);
+        ctx.reg_alloc.DefineValue(code, inst, dst);
+        return;
+    }
+
     if (code.HasHostFeature(HostFeature::SSSE3)) {
         auto const xmm_a = ctx.reg_alloc.UseXmm(code, args[0]);
         auto const xmm_b = ctx.reg_alloc.UseScratchXmm(code, args[1]);
@@ -1340,11 +1866,27 @@ void EmitX64::EmitVectorExtract(EmitContext& ctx, IR::Inst* inst) {
 
 void EmitX64::EmitVectorExtractLower(EmitContext& ctx, IR::Inst* inst) {
     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
-
-    auto const xmm_a = ctx.reg_alloc.UseScratchXmm(code, args[0]);
-
     const u8 position = args[2].GetImmediateU8();
     ASSERT(position % 8 == 0);
+
+    if (code.HasHostFeature(HostFeature::AVX)) {
+        const bool inplace = ctx.reg_alloc.IsLastUse(args[0]);
+        auto const xmm_a = inplace ? ctx.reg_alloc.UseScratchXmm(code, args[0]) : ctx.reg_alloc.UseXmm(code, args[0]);
+        auto const dst = inplace ? xmm_a : ctx.reg_alloc.ScratchXmm(code);
+        if (position != 0) {
+            auto const xmm_b = ctx.reg_alloc.UseXmm(code, args[1]);
+            code.vpunpcklqdq(dst, xmm_a, xmm_b);
+            code.vpsrldq(dst, dst, position / 8);
+            code.vmovq(dst, dst);
+        } else {
+            code.vmovq(dst, xmm_a);
+        }
+        ctx.reg_alloc.DefineValue(code, inst, dst);
+        code.MarkUpper64Zero(inst);
+        return;
+    }
+
+    auto const xmm_a = ctx.reg_alloc.UseScratchXmm(code, args[0]);
 
     if (position != 0) {
         auto const xmm_b = ctx.reg_alloc.UseXmm(code, args[1]);
@@ -1355,23 +1897,24 @@ void EmitX64::EmitVectorExtractLower(EmitContext& ctx, IR::Inst* inst) {
     code.movq(xmm_a, xmm_a);
 
     ctx.reg_alloc.DefineValue(code, inst, xmm_a);
+    code.MarkUpper64Zero(inst);
 }
 
 void EmitX64::EmitVectorGreaterS8(EmitContext& ctx, IR::Inst* inst) {
-    EmitVectorOperation(code, ctx, inst, &Xbyak::CodeGenerator::pcmpgtb);
+    EmitVectorOperation(code, ctx, inst, &Xbyak::CodeGenerator::pcmpgtb, AVX_VEC_OP(vpcmpgtb));
 }
 
 void EmitX64::EmitVectorGreaterS16(EmitContext& ctx, IR::Inst* inst) {
-    EmitVectorOperation(code, ctx, inst, &Xbyak::CodeGenerator::pcmpgtw);
+    EmitVectorOperation(code, ctx, inst, &Xbyak::CodeGenerator::pcmpgtw, AVX_VEC_OP(vpcmpgtw));
 }
 
 void EmitX64::EmitVectorGreaterS32(EmitContext& ctx, IR::Inst* inst) {
-    EmitVectorOperation(code, ctx, inst, &Xbyak::CodeGenerator::pcmpgtd);
+    EmitVectorOperation(code, ctx, inst, &Xbyak::CodeGenerator::pcmpgtd, AVX_VEC_OP(vpcmpgtd));
 }
 
 void EmitX64::EmitVectorGreaterS64(EmitContext& ctx, IR::Inst* inst) {
     if (code.HasHostFeature(HostFeature::SSE42)) {
-        EmitVectorOperation(code, ctx, inst, &Xbyak::CodeGenerator::pcmpgtq);
+        EmitVectorOperation(code, ctx, inst, &Xbyak::CodeGenerator::pcmpgtq, AVX_VEC_OP(vpcmpgtq));
     } else {
         auto args = ctx.reg_alloc.GetArgumentInfo(inst);
         auto const tmp0 = ctx.reg_alloc.UseScratchXmm(code, args[0]);
@@ -1568,6 +2111,20 @@ void EmitX64::EmitVectorHalvingSubU32(EmitContext& ctx, IR::Inst* inst) {
 static void EmitVectorInterleaveLower(BlockOfCode& code, EmitContext& ctx, IR::Inst* inst, int size) {
     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
 
+    if (code.HasHostFeature(HostFeature::AVX) && !ctx.reg_alloc.IsLastUse(args[0])) {
+        auto const a = ctx.reg_alloc.UseXmm(code, args[0]);
+        auto const b = ctx.reg_alloc.UseXmm(code, args[1]);
+        auto const dst = ctx.reg_alloc.ScratchXmm(code);
+        switch (size) {
+        case 8:  code.vpunpcklbw(dst, a, b); break;
+        case 16: code.vpunpcklwd(dst, a, b); break;
+        case 32: code.vpunpckldq(dst, a, b); break;
+        case 64: code.vpunpcklqdq(dst, a, b); break;
+        }
+        ctx.reg_alloc.DefineValue(code, inst, dst);
+        return;
+    }
+
     auto const a = ctx.reg_alloc.UseScratchXmm(code, args[0]);
     auto const b = ctx.reg_alloc.UseXmm(code, args[1]);
 
@@ -1607,6 +2164,20 @@ void EmitX64::EmitVectorInterleaveLower64(EmitContext& ctx, IR::Inst* inst) {
 
 static void EmitVectorInterleaveUpper(BlockOfCode& code, EmitContext& ctx, IR::Inst* inst, int size) {
     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
+
+    if (code.HasHostFeature(HostFeature::AVX) && !ctx.reg_alloc.IsLastUse(args[0])) {
+        auto const a = ctx.reg_alloc.UseXmm(code, args[0]);
+        auto const b = ctx.reg_alloc.UseXmm(code, args[1]);
+        auto const dst = ctx.reg_alloc.ScratchXmm(code);
+        switch (size) {
+        case 8:  code.vpunpckhbw(dst, a, b); break;
+        case 16: code.vpunpckhwd(dst, a, b); break;
+        case 32: code.vpunpckhdq(dst, a, b); break;
+        case 64: code.vpunpckhqdq(dst, a, b); break;
+        }
+        ctx.reg_alloc.DefineValue(code, inst, dst);
+        return;
+    }
 
     auto const a = ctx.reg_alloc.UseScratchXmm(code, args[0]);
     auto const b = ctx.reg_alloc.UseXmm(code, args[1]);
@@ -1673,34 +2244,52 @@ void EmitX64::EmitVectorLogicalShiftLeft8(EmitContext& ctx, IR::Inst* inst) {
 
 void EmitX64::EmitVectorLogicalShiftLeft16(EmitContext& ctx, IR::Inst* inst) {
     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
-
-    auto const result = ctx.reg_alloc.UseScratchXmm(code, args[0]);
     const u8 shift_amount = args[1].GetImmediateU8();
 
-    code.psllw(result, shift_amount);
+    if (code.HasHostFeature(HostFeature::AVX) && !ctx.reg_alloc.IsLastUse(args[0])) {
+        auto const src = ctx.reg_alloc.UseXmm(code, args[0]);
+        auto const result = ctx.reg_alloc.ScratchXmm(code);
+        code.vpsllw(result, src, shift_amount);
+        ctx.reg_alloc.DefineValue(code, inst, result);
+        return;
+    }
 
+    auto const result = ctx.reg_alloc.UseScratchXmm(code, args[0]);
+    code.psllw(result, shift_amount);
     ctx.reg_alloc.DefineValue(code, inst, result);
 }
 
 void EmitX64::EmitVectorLogicalShiftLeft32(EmitContext& ctx, IR::Inst* inst) {
     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
-
-    auto const result = ctx.reg_alloc.UseScratchXmm(code, args[0]);
     const u8 shift_amount = args[1].GetImmediateU8();
 
-    code.pslld(result, shift_amount);
+    if (code.HasHostFeature(HostFeature::AVX) && !ctx.reg_alloc.IsLastUse(args[0])) {
+        auto const src = ctx.reg_alloc.UseXmm(code, args[0]);
+        auto const result = ctx.reg_alloc.ScratchXmm(code);
+        code.vpslld(result, src, shift_amount);
+        ctx.reg_alloc.DefineValue(code, inst, result);
+        return;
+    }
 
+    auto const result = ctx.reg_alloc.UseScratchXmm(code, args[0]);
+    code.pslld(result, shift_amount);
     ctx.reg_alloc.DefineValue(code, inst, result);
 }
 
 void EmitX64::EmitVectorLogicalShiftLeft64(EmitContext& ctx, IR::Inst* inst) {
     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
-
-    auto const result = ctx.reg_alloc.UseScratchXmm(code, args[0]);
     const u8 shift_amount = args[1].GetImmediateU8();
 
-    code.psllq(result, shift_amount);
+    if (code.HasHostFeature(HostFeature::AVX) && !ctx.reg_alloc.IsLastUse(args[0])) {
+        auto const src = ctx.reg_alloc.UseXmm(code, args[0]);
+        auto const result = ctx.reg_alloc.ScratchXmm(code);
+        code.vpsllq(result, src, shift_amount);
+        ctx.reg_alloc.DefineValue(code, inst, result);
+        return;
+    }
 
+    auto const result = ctx.reg_alloc.UseScratchXmm(code, args[0]);
+    code.psllq(result, shift_amount);
     ctx.reg_alloc.DefineValue(code, inst, result);
 }
 
@@ -1730,34 +2319,52 @@ void EmitX64::EmitVectorLogicalShiftRight8(EmitContext& ctx, IR::Inst* inst) {
 
 void EmitX64::EmitVectorLogicalShiftRight16(EmitContext& ctx, IR::Inst* inst) {
     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
-
-    auto const result = ctx.reg_alloc.UseScratchXmm(code, args[0]);
     const u8 shift_amount = args[1].GetImmediateU8();
 
-    code.psrlw(result, shift_amount);
+    if (code.HasHostFeature(HostFeature::AVX) && !ctx.reg_alloc.IsLastUse(args[0])) {
+        auto const src = ctx.reg_alloc.UseXmm(code, args[0]);
+        auto const result = ctx.reg_alloc.ScratchXmm(code);
+        code.vpsrlw(result, src, shift_amount);
+        ctx.reg_alloc.DefineValue(code, inst, result);
+        return;
+    }
 
+    auto const result = ctx.reg_alloc.UseScratchXmm(code, args[0]);
+    code.psrlw(result, shift_amount);
     ctx.reg_alloc.DefineValue(code, inst, result);
 }
 
 void EmitX64::EmitVectorLogicalShiftRight32(EmitContext& ctx, IR::Inst* inst) {
     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
-
-    auto const result = ctx.reg_alloc.UseScratchXmm(code, args[0]);
     const u8 shift_amount = args[1].GetImmediateU8();
 
-    code.psrld(result, shift_amount);
+    if (code.HasHostFeature(HostFeature::AVX) && !ctx.reg_alloc.IsLastUse(args[0])) {
+        auto const src = ctx.reg_alloc.UseXmm(code, args[0]);
+        auto const result = ctx.reg_alloc.ScratchXmm(code);
+        code.vpsrld(result, src, shift_amount);
+        ctx.reg_alloc.DefineValue(code, inst, result);
+        return;
+    }
 
+    auto const result = ctx.reg_alloc.UseScratchXmm(code, args[0]);
+    code.psrld(result, shift_amount);
     ctx.reg_alloc.DefineValue(code, inst, result);
 }
 
 void EmitX64::EmitVectorLogicalShiftRight64(EmitContext& ctx, IR::Inst* inst) {
     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
-
-    auto const result = ctx.reg_alloc.UseScratchXmm(code, args[0]);
     const u8 shift_amount = args[1].GetImmediateU8();
 
-    code.psrlq(result, shift_amount);
+    if (code.HasHostFeature(HostFeature::AVX) && !ctx.reg_alloc.IsLastUse(args[0])) {
+        auto const src = ctx.reg_alloc.UseXmm(code, args[0]);
+        auto const result = ctx.reg_alloc.ScratchXmm(code);
+        code.vpsrlq(result, src, shift_amount);
+        ctx.reg_alloc.DefineValue(code, inst, result);
+        return;
+    }
 
+    auto const result = ctx.reg_alloc.UseScratchXmm(code, args[0]);
+    code.psrlq(result, shift_amount);
     ctx.reg_alloc.DefineValue(code, inst, result);
 }
 
@@ -1988,7 +2595,7 @@ void FallbackMinMaxU32(BlockOfCode& code, EmitContext& ctx, auto const& a, auto 
 
 void EmitX64::EmitVectorMaxS8(EmitContext& ctx, IR::Inst* inst) {
     if (code.HasHostFeature(HostFeature::SSE41)) {
-        EmitVectorOperation(code, ctx, inst, &Xbyak::CodeGenerator::pmaxsb);
+        EmitVectorOperation(code, ctx, inst, &Xbyak::CodeGenerator::pmaxsb, AVX_VEC_OP(vpmaxsb));
     } else {
         auto args = ctx.reg_alloc.GetArgumentInfo(inst);
         auto const a = ctx.reg_alloc.UseScratchXmm(code, args[0]);
@@ -2004,12 +2611,12 @@ void EmitX64::EmitVectorMaxS8(EmitContext& ctx, IR::Inst* inst) {
 }
 
 void EmitX64::EmitVectorMaxS16(EmitContext& ctx, IR::Inst* inst) {
-    EmitVectorOperation(code, ctx, inst, &Xbyak::CodeGenerator::pmaxsw);
+    EmitVectorOperation(code, ctx, inst, &Xbyak::CodeGenerator::pmaxsw, AVX_VEC_OP(vpmaxsw));
 }
 
 void EmitX64::EmitVectorMaxS32(EmitContext& ctx, IR::Inst* inst) {
     if (code.HasHostFeature(HostFeature::SSE41)) {
-        EmitVectorOperation(code, ctx, inst, &Xbyak::CodeGenerator::pmaxsd);
+        EmitVectorOperation(code, ctx, inst, &Xbyak::CodeGenerator::pmaxsd, AVX_VEC_OP(vpmaxsd));
     } else {
         auto args = ctx.reg_alloc.GetArgumentInfo(inst);
         auto const tmp0 = ctx.reg_alloc.UseScratchXmm(code, args[0]);
@@ -2032,11 +2639,26 @@ void EmitX64::EmitVectorMaxS64(EmitContext& ctx, IR::Inst* inst) {
         code.vpmaxsq(xmm_a, xmm_a, xmm_b);
         ctx.reg_alloc.DefineValue(code, inst, xmm_a);
     } else if (code.HasHostFeature(HostFeature::AVX)) {
-        auto const x = ctx.reg_alloc.UseScratchXmm(code, args[0]);
-        auto const y = ctx.reg_alloc.UseXmm(code, args[1]);
-        code.vpcmpgtq(xmm0, y, x);
-        code.pblendvb(x, y);
-        ctx.reg_alloc.DefineValue(code, inst, x);
+        if (ctx.reg_alloc.IsLastUse(args[0])) {
+            auto const x = ctx.reg_alloc.UseScratchXmm(code, args[0]);
+            auto const y = ctx.reg_alloc.UseXmm(code, args[1]);
+            code.vpcmpgtq(xmm0, y, x);
+            code.vpblendvb(x, x, y, xmm0);
+            ctx.reg_alloc.DefineValue(code, inst, x);
+        } else if (ctx.reg_alloc.IsLastUse(args[1])) {
+            auto const y = ctx.reg_alloc.UseScratchXmm(code, args[1]);
+            auto const x = ctx.reg_alloc.UseXmm(code, args[0]);
+            code.vpcmpgtq(xmm0, y, x);
+            code.vpblendvb(y, x, y, xmm0);
+            ctx.reg_alloc.DefineValue(code, inst, y);
+        } else {
+            auto const x = ctx.reg_alloc.UseXmm(code, args[0]);
+            auto const y = ctx.reg_alloc.UseXmm(code, args[1]);
+            auto const dst = ctx.reg_alloc.ScratchXmm(code);
+            code.vpcmpgtq(xmm0, y, x);
+            code.vpblendvb(dst, x, y, xmm0);
+            ctx.reg_alloc.DefineValue(code, inst, dst);
+        }
     } else {
         auto const tmp0 = ctx.reg_alloc.UseScratchXmm(code, args[0]);
         auto const tmp1 = ctx.reg_alloc.UseXmm(code, args[1]);
@@ -2064,12 +2686,12 @@ void EmitX64::EmitVectorMaxS64(EmitContext& ctx, IR::Inst* inst) {
 }
 
 void EmitX64::EmitVectorMaxU8(EmitContext& ctx, IR::Inst* inst) {
-    EmitVectorOperation(code, ctx, inst, &Xbyak::CodeGenerator::pmaxub);
+    EmitVectorOperation(code, ctx, inst, &Xbyak::CodeGenerator::pmaxub, AVX_VEC_OP(vpmaxub));
 }
 
 void EmitX64::EmitVectorMaxU16(EmitContext& ctx, IR::Inst* inst) {
     if (code.HasHostFeature(HostFeature::SSE41)) {
-        EmitVectorOperation(code, ctx, inst, &Xbyak::CodeGenerator::pmaxuw);
+        EmitVectorOperation(code, ctx, inst, &Xbyak::CodeGenerator::pmaxuw, AVX_VEC_OP(vpmaxuw));
     } else {
         auto args = ctx.reg_alloc.GetArgumentInfo(inst);
         auto const a = ctx.reg_alloc.UseScratchXmm(code, args[0]);
@@ -2081,7 +2703,7 @@ void EmitX64::EmitVectorMaxU16(EmitContext& ctx, IR::Inst* inst) {
 
 void EmitX64::EmitVectorMaxU32(EmitContext& ctx, IR::Inst* inst) {
     if (code.HasHostFeature(HostFeature::SSE41)) {
-        EmitVectorOperation(code, ctx, inst, &Xbyak::CodeGenerator::pmaxud);
+        EmitVectorOperation(code, ctx, inst, &Xbyak::CodeGenerator::pmaxud, AVX_VEC_OP(vpmaxud));
     } else {
         auto args = ctx.reg_alloc.GetArgumentInfo(inst);
         auto const a = ctx.reg_alloc.UseScratchXmm(code, args[0]);
@@ -2107,7 +2729,7 @@ void EmitX64::EmitVectorMaxU64(EmitContext& ctx, IR::Inst* inst) {
         code.vpsubq(tmp0, y, tmp1);
         code.vpsubq(tmp1, x, tmp1);
         code.vpcmpgtq(tmp1, tmp0, tmp1);
-        code.pblendvb(x, y); // XMM0 is implicit
+        code.vpblendvb(x, x, y, tmp1);
         ctx.reg_alloc.DefineValue(code, inst, x);
     } else if (code.HasHostFeature(HostFeature::SSE41)) {
         auto const tmp0 = ctx.reg_alloc.UseScratchXmm(code, args[0]);
@@ -2157,7 +2779,7 @@ void EmitX64::EmitVectorMaxU64(EmitContext& ctx, IR::Inst* inst) {
 
 void EmitX64::EmitVectorMinS8(EmitContext& ctx, IR::Inst* inst) {
     if (code.HasHostFeature(HostFeature::SSE41)) {
-        EmitVectorOperation(code, ctx, inst, &Xbyak::CodeGenerator::pminsb);
+        EmitVectorOperation(code, ctx, inst, &Xbyak::CodeGenerator::pminsb, AVX_VEC_OP(vpminsb));
     } else {
         auto args = ctx.reg_alloc.GetArgumentInfo(inst);
         auto const a = ctx.reg_alloc.UseScratchXmm(code, args[0]);
@@ -2173,12 +2795,12 @@ void EmitX64::EmitVectorMinS8(EmitContext& ctx, IR::Inst* inst) {
 }
 
 void EmitX64::EmitVectorMinS16(EmitContext& ctx, IR::Inst* inst) {
-    EmitVectorOperation(code, ctx, inst, &Xbyak::CodeGenerator::pminsw);
+    EmitVectorOperation(code, ctx, inst, &Xbyak::CodeGenerator::pminsw, AVX_VEC_OP(vpminsw));
 }
 
 void EmitX64::EmitVectorMinS32(EmitContext& ctx, IR::Inst* inst) {
     if (code.HasHostFeature(HostFeature::SSE41)) {
-        EmitVectorOperation(code, ctx, inst, &Xbyak::CodeGenerator::pminsd);
+        EmitVectorOperation(code, ctx, inst, &Xbyak::CodeGenerator::pminsd, AVX_VEC_OP(vpminsd));
     } else {
         auto args = ctx.reg_alloc.GetArgumentInfo(inst);
         auto const a = ctx.reg_alloc.UseScratchXmm(code, args[0]);
@@ -2196,11 +2818,26 @@ void EmitX64::EmitVectorMinS64(EmitContext& ctx, IR::Inst* inst) {
         code.vpminsq(xmm_a, xmm_a, xmm_b);
         ctx.reg_alloc.DefineValue(code, inst, xmm_a);
     } else if (code.HasHostFeature(HostFeature::AVX)) {
-        auto const x = ctx.reg_alloc.UseXmm(code, args[0]);
-        auto const y = ctx.reg_alloc.UseScratchXmm(code, args[1]);
-        code.vpcmpgtq(xmm0, y, x);
-        code.pblendvb(y, x);
-        ctx.reg_alloc.DefineValue(code, inst, y);
+        if (ctx.reg_alloc.IsLastUse(args[1])) {
+            auto const x = ctx.reg_alloc.UseXmm(code, args[0]);
+            auto const y = ctx.reg_alloc.UseScratchXmm(code, args[1]);
+            code.vpcmpgtq(xmm0, y, x);
+            code.vpblendvb(y, y, x, xmm0);
+            ctx.reg_alloc.DefineValue(code, inst, y);
+        } else if (ctx.reg_alloc.IsLastUse(args[0])) {
+            auto const x = ctx.reg_alloc.UseScratchXmm(code, args[0]);
+            auto const y = ctx.reg_alloc.UseXmm(code, args[1]);
+            code.vpcmpgtq(xmm0, y, x);
+            code.vpblendvb(x, y, x, xmm0);
+            ctx.reg_alloc.DefineValue(code, inst, x);
+        } else {
+            auto const x = ctx.reg_alloc.UseXmm(code, args[0]);
+            auto const y = ctx.reg_alloc.UseXmm(code, args[1]);
+            auto const dst = ctx.reg_alloc.ScratchXmm(code);
+            code.vpcmpgtq(xmm0, y, x);
+            code.vpblendvb(dst, y, x, xmm0);
+            ctx.reg_alloc.DefineValue(code, inst, dst);
+        }
     } else {
         auto const tmp0 = ctx.reg_alloc.UseScratchXmm(code, args[0]);
         auto const tmp1 = ctx.reg_alloc.UseXmm(code, args[1]);
@@ -2229,12 +2866,12 @@ void EmitX64::EmitVectorMinS64(EmitContext& ctx, IR::Inst* inst) {
 }
 
 void EmitX64::EmitVectorMinU8(EmitContext& ctx, IR::Inst* inst) {
-    EmitVectorOperation(code, ctx, inst, &Xbyak::CodeGenerator::pminub);
+    EmitVectorOperation(code, ctx, inst, &Xbyak::CodeGenerator::pminub, AVX_VEC_OP(vpminub));
 }
 
 void EmitX64::EmitVectorMinU16(EmitContext& ctx, IR::Inst* inst) {
     if (code.HasHostFeature(HostFeature::SSE41)) {
-        EmitVectorOperation(code, ctx, inst, &Xbyak::CodeGenerator::pminuw);
+        EmitVectorOperation(code, ctx, inst, &Xbyak::CodeGenerator::pminuw, AVX_VEC_OP(vpminuw));
     } else {
         auto args = ctx.reg_alloc.GetArgumentInfo(inst);
         auto const a = ctx.reg_alloc.UseScratchXmm(code, args[0]);
@@ -2246,7 +2883,7 @@ void EmitX64::EmitVectorMinU16(EmitContext& ctx, IR::Inst* inst) {
 
 void EmitX64::EmitVectorMinU32(EmitContext& ctx, IR::Inst* inst) {
     if (code.HasHostFeature(HostFeature::SSE41)) {
-        EmitVectorOperation(code, ctx, inst, &Xbyak::CodeGenerator::pminud);
+        EmitVectorOperation(code, ctx, inst, &Xbyak::CodeGenerator::pminud, AVX_VEC_OP(vpminud));
     } else {
         auto args = ctx.reg_alloc.GetArgumentInfo(inst);
         auto const a = ctx.reg_alloc.UseScratchXmm(code, args[0]);
@@ -2272,7 +2909,7 @@ void EmitX64::EmitVectorMinU64(EmitContext& ctx, IR::Inst* inst) {
         code.vpsubq(tmp0, y, tmp1);
         code.vpsubq(tmp1, x, tmp1);
         code.vpcmpgtq(tmp1, tmp0, tmp1);
-        code.pblendvb(y, x);
+        code.vpblendvb(y, y, x, tmp1);
         ctx.reg_alloc.DefineValue(code, inst, y);
     } else if (code.HasHostFeature(HostFeature::SSE41)) {
         auto const tmp0 = ctx.reg_alloc.UseScratchXmm(code, args[0]);
@@ -2358,12 +2995,12 @@ void EmitX64::EmitVectorMultiply8(EmitContext& ctx, IR::Inst* inst) {
 }
 
 void EmitX64::EmitVectorMultiply16(EmitContext& ctx, IR::Inst* inst) {
-    EmitVectorOperation(code, ctx, inst, &Xbyak::CodeGenerator::pmullw);
+    EmitVectorOperation(code, ctx, inst, &Xbyak::CodeGenerator::pmullw, AVX_VEC_OP(vpmullw));
 }
 
 void EmitX64::EmitVectorMultiply32(EmitContext& ctx, IR::Inst* inst) {
     if (code.HasHostFeature(HostFeature::SSE41)) {
-        EmitVectorOperation(code, ctx, inst, &Xbyak::CodeGenerator::pmulld);
+        EmitVectorOperation(code, ctx, inst, &Xbyak::CodeGenerator::pmulld, AVX_VEC_OP(vpmulld));
     } else {
         auto args = ctx.reg_alloc.GetArgumentInfo(inst);
         auto const a = ctx.reg_alloc.UseScratchXmm(code, args[0]);
@@ -2464,15 +3101,26 @@ void EmitX64::EmitVectorNarrow16(EmitContext& ctx, IR::Inst* inst) {
         code.vpmovwb(result, a);
 
         ctx.reg_alloc.DefineValue(code, inst, result);
+        code.MarkUpper64Zero(inst);
+    } else if (code.HasHostFeature(HostFeature::AVX)) {
+        const bool inplace = ctx.reg_alloc.IsLastUse(args[0]);
+        auto const a = inplace ? ctx.reg_alloc.UseScratchXmm(code, args[0]) : ctx.reg_alloc.UseXmm(code, args[0]);
+        auto const dst = inplace ? a : ctx.reg_alloc.ScratchXmm(code);
+        code.vpxor(xmm0, xmm0, xmm0);
+        code.vpand(dst, a, code.Const(xword, 0x00FF00FF00FF00FF, 0x00FF00FF00FF00FF));
+        code.vpackuswb(dst, dst, xmm0);
+        ctx.reg_alloc.DefineValue(code, inst, dst);
+        code.MarkUpper64Zero(inst);
     } else {
-    auto const a = ctx.reg_alloc.UseScratchXmm(code, args[0]);
-    auto const zeros = ctx.reg_alloc.ScratchXmm(code);
+        auto const a = ctx.reg_alloc.UseScratchXmm(code, args[0]);
+        auto const zeros = ctx.reg_alloc.ScratchXmm(code);
 
-    code.pxor(zeros, zeros);
-    code.pand(a, code.Const(xword, 0x00FF00FF00FF00FF, 0x00FF00FF00FF00FF));
-    code.packuswb(a, zeros);
+        code.pxor(zeros, zeros);
+        code.pand(a, code.Const(xword, 0x00FF00FF00FF00FF, 0x00FF00FF00FF00FF));
+        code.packuswb(a, zeros);
 
-    ctx.reg_alloc.DefineValue(code, inst, a);
+        ctx.reg_alloc.DefineValue(code, inst, a);
+        code.MarkUpper64Zero(inst);
     }
 }
 
@@ -2483,19 +3131,30 @@ void EmitX64::EmitVectorNarrow32(EmitContext& ctx, IR::Inst* inst) {
         auto const result = ctx.reg_alloc.ScratchXmm(code);
         code.vpmovdw(result, a);
         ctx.reg_alloc.DefineValue(code, inst, result);
+        code.MarkUpper64Zero(inst);
+    } else if (code.HasHostFeature(HostFeature::AVX)) {
+        const bool inplace = ctx.reg_alloc.IsLastUse(args[0]);
+        auto const a = inplace ? ctx.reg_alloc.UseScratchXmm(code, args[0]) : ctx.reg_alloc.UseXmm(code, args[0]);
+        auto const dst = inplace ? a : ctx.reg_alloc.ScratchXmm(code);
+        code.vpxor(xmm0, xmm0, xmm0);
+        code.vpblendw(dst, a, xmm0, 0b10101010);
+        code.vpackusdw(dst, dst, xmm0);
+        ctx.reg_alloc.DefineValue(code, inst, dst);
+        code.MarkUpper64Zero(inst);
     } else {
-    auto const a = ctx.reg_alloc.UseScratchXmm(code, args[0]);
-    auto const zeros = ctx.reg_alloc.ScratchXmm(code);
-    code.pxor(zeros, zeros);
-    if (code.HasHostFeature(HostFeature::SSE41)) {
-        code.pblendw(a, zeros, 0b10101010);
-        code.packusdw(a, zeros);
-    } else {
-        code.pslld(a, 16);
-        code.psrad(a, 16);
-        code.packssdw(a, zeros);
-    }
-    ctx.reg_alloc.DefineValue(code, inst, a);
+        auto const a = ctx.reg_alloc.UseScratchXmm(code, args[0]);
+        auto const zeros = ctx.reg_alloc.ScratchXmm(code);
+        code.pxor(zeros, zeros);
+        if (code.HasHostFeature(HostFeature::SSE41)) {
+            code.pblendw(a, zeros, 0b10101010);
+            code.packusdw(a, zeros);
+        } else {
+            code.pslld(a, 16);
+            code.psrad(a, 16);
+            code.packssdw(a, zeros);
+        }
+        ctx.reg_alloc.DefineValue(code, inst, a);
+        code.MarkUpper64Zero(inst);
     }
 }
 
@@ -2509,12 +3168,22 @@ void EmitX64::EmitVectorNarrow64(EmitContext& ctx, IR::Inst* inst) {
         code.vpmovqd(result, a);
 
         ctx.reg_alloc.DefineValue(code, inst, result);
+        code.MarkUpper64Zero(inst);
+    } else if (code.HasHostFeature(HostFeature::AVX)) {
+        const bool inplace = ctx.reg_alloc.IsLastUse(args[0]);
+        auto const a = inplace ? ctx.reg_alloc.UseScratchXmm(code, args[0]) : ctx.reg_alloc.UseXmm(code, args[0]);
+        auto const dst = inplace ? a : ctx.reg_alloc.ScratchXmm(code);
+        code.vpxor(xmm0, xmm0, xmm0);
+        code.vshufps(dst, a, xmm0, 0b00001000);
+        ctx.reg_alloc.DefineValue(code, inst, dst);
+        code.MarkUpper64Zero(inst);
     } else {
         auto const a = ctx.reg_alloc.UseScratchXmm(code, args[0]);
         auto const zeros = ctx.reg_alloc.ScratchXmm(code);
         code.pxor(zeros, zeros);
         code.shufps(a, zeros, 0b00001000);
         ctx.reg_alloc.DefineValue(code, inst, a);
+        code.MarkUpper64Zero(inst);
     }
 }
 
@@ -2526,6 +3195,13 @@ void EmitX64::EmitVectorNot(EmitContext& ctx, IR::Inst* inst) {
         auto const operand = ctx.reg_alloc.UseXmm(code, args[0]);
         code.vpternlogq(result, operand, operand, u8(~Tern::c));
         ctx.reg_alloc.DefineValue(code, inst, result);
+    } else if (code.HasHostFeature(HostFeature::AVX)) {
+        const bool inplace = ctx.reg_alloc.IsLastUse(args[0]);
+        auto const src = inplace ? ctx.reg_alloc.UseScratchXmm(code, args[0]) : ctx.reg_alloc.UseXmm(code, args[0]);
+        auto const dst = inplace ? src : ctx.reg_alloc.ScratchXmm(code);
+        code.vpcmpeqw(xmm0, xmm0, xmm0);
+        code.vpxor(dst, src, xmm0);
+        ctx.reg_alloc.DefineValue(code, inst, dst);
     } else {
         auto const xmm_a = ctx.reg_alloc.UseScratchXmm(code, args[0]);
         auto const xmm_b = ctx.reg_alloc.ScratchXmm(code);
@@ -2536,7 +3212,7 @@ void EmitX64::EmitVectorNot(EmitContext& ctx, IR::Inst* inst) {
 }
 
 void EmitX64::EmitVectorOr(EmitContext& ctx, IR::Inst* inst) {
-    EmitVectorOperation(code, ctx, inst, &Xbyak::CodeGenerator::por);
+    EmitVectorOperation(code, ctx, inst, &Xbyak::CodeGenerator::por, AVX_VEC_OP(vpor));
 }
 
 void EmitX64::EmitVectorPairedAddLower8(EmitContext& ctx, IR::Inst* inst) {
@@ -2623,7 +3299,14 @@ void EmitX64::EmitVectorPairedAdd8(EmitContext& ctx, IR::Inst* inst) {
 void EmitX64::EmitVectorPairedAdd16(EmitContext& ctx, IR::Inst* inst) {
     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
 
-    if (code.HasHostFeature(HostFeature::SSSE3)) {
+    if (code.HasHostFeature(HostFeature::AVX)) {
+        const bool inplace = ctx.reg_alloc.IsLastUse(args[0]);
+        auto const a = inplace ? ctx.reg_alloc.UseScratchXmm(code, args[0]) : ctx.reg_alloc.UseXmm(code, args[0]);
+        auto const b = ctx.reg_alloc.UseXmm(code, args[1]);
+        auto const dst = inplace ? a : ctx.reg_alloc.ScratchXmm(code);
+        code.vphaddw(dst, a, b);
+        ctx.reg_alloc.DefineValue(code, inst, dst);
+    } else if (code.HasHostFeature(HostFeature::SSSE3)) {
         auto const a = ctx.reg_alloc.UseScratchXmm(code, args[0]);
         auto const b = ctx.reg_alloc.UseXmm(code, args[1]);
 
@@ -2653,7 +3336,14 @@ void EmitX64::EmitVectorPairedAdd16(EmitContext& ctx, IR::Inst* inst) {
 void EmitX64::EmitVectorPairedAdd32(EmitContext& ctx, IR::Inst* inst) {
     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
 
-    if (code.HasHostFeature(HostFeature::SSSE3)) {
+    if (code.HasHostFeature(HostFeature::AVX)) {
+        const bool inplace = ctx.reg_alloc.IsLastUse(args[0]);
+        auto const a = inplace ? ctx.reg_alloc.UseScratchXmm(code, args[0]) : ctx.reg_alloc.UseXmm(code, args[0]);
+        auto const b = ctx.reg_alloc.UseXmm(code, args[1]);
+        auto const dst = inplace ? a : ctx.reg_alloc.ScratchXmm(code);
+        code.vphaddd(dst, a, b);
+        ctx.reg_alloc.DefineValue(code, inst, dst);
+    } else if (code.HasHostFeature(HostFeature::SSSE3)) {
         auto const a = ctx.reg_alloc.UseScratchXmm(code, args[0]);
         auto const b = ctx.reg_alloc.UseXmm(code, args[1]);
 
@@ -2680,6 +3370,18 @@ void EmitX64::EmitVectorPairedAdd32(EmitContext& ctx, IR::Inst* inst) {
 
 void EmitX64::EmitVectorPairedAdd64(EmitContext& ctx, IR::Inst* inst) {
     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
+
+    if (code.HasHostFeature(HostFeature::AVX)) {
+        const bool inplace = ctx.reg_alloc.IsLastUse(args[0]);
+        auto const a = inplace ? ctx.reg_alloc.UseScratchXmm(code, args[0]) : ctx.reg_alloc.UseXmm(code, args[0]);
+        auto const b = ctx.reg_alloc.UseXmm(code, args[1]);
+        auto const dst = inplace ? a : ctx.reg_alloc.ScratchXmm(code);
+        code.vpunpckhqdq(xmm0, a, b);
+        code.vpunpcklqdq(dst, a, b);
+        code.vpaddq(dst, dst, xmm0);
+        ctx.reg_alloc.DefineValue(code, inst, dst);
+        return;
+    }
 
     auto const a = ctx.reg_alloc.UseScratchXmm(code, args[0]);
     auto const b = ctx.reg_alloc.UseXmm(code, args[1]);
@@ -3887,10 +4589,10 @@ void EmitX64::EmitVectorRoundingHalvingAddS32(EmitContext& ctx, IR::Inst* inst) 
 static void EmitVectorRoundingHalvingAddUnsigned(size_t esize, EmitContext& ctx, IR::Inst* inst, BlockOfCode& code) {
     switch (esize) {
     case 8:
-        EmitVectorOperation(code, ctx, inst, &Xbyak::CodeGenerator::pavgb);
+        EmitVectorOperation(code, ctx, inst, &Xbyak::CodeGenerator::pavgb, AVX_VEC_OP(vpavgb));
         return;
     case 16:
-        EmitVectorOperation(code, ctx, inst, &Xbyak::CodeGenerator::pavgw);
+        EmitVectorOperation(code, ctx, inst, &Xbyak::CodeGenerator::pavgw, AVX_VEC_OP(vpavgw));
         return;
     case 32: {
         auto args = ctx.reg_alloc.GetArgumentInfo(inst);
@@ -4067,6 +4769,17 @@ void EmitX64::EmitVectorRoundingShiftLeftU64(EmitContext& ctx, IR::Inst* inst) {
 void EmitX64::EmitVectorSignExtend8(EmitContext& ctx, IR::Inst* inst) {
     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
     if (code.HasHostFeature(HostFeature::SSE41)) {
+        if (!ctx.reg_alloc.IsLastUse(args[0])) {
+            auto const a = ctx.reg_alloc.UseXmm(code, args[0]);
+            auto const dst = ctx.reg_alloc.ScratchXmm(code);
+            if (code.HasHostFeature(HostFeature::AVX)) {
+                code.vpmovsxbw(dst, a);
+            } else {
+                code.pmovsxbw(dst, a);
+            }
+            ctx.reg_alloc.DefineValue(code, inst, dst);
+            return;
+        }
         auto const a = ctx.reg_alloc.UseScratchXmm(code, args[0]);
         code.pmovsxbw(a, a);
         ctx.reg_alloc.DefineValue(code, inst, a);
@@ -4083,6 +4796,17 @@ void EmitX64::EmitVectorSignExtend8(EmitContext& ctx, IR::Inst* inst) {
 void EmitX64::EmitVectorSignExtend16(EmitContext& ctx, IR::Inst* inst) {
     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
     if (code.HasHostFeature(HostFeature::SSE41)) {
+        if (!ctx.reg_alloc.IsLastUse(args[0])) {
+            auto const a = ctx.reg_alloc.UseXmm(code, args[0]);
+            auto const dst = ctx.reg_alloc.ScratchXmm(code);
+            if (code.HasHostFeature(HostFeature::AVX)) {
+                code.vpmovsxwd(dst, a);
+            } else {
+                code.pmovsxwd(dst, a);
+            }
+            ctx.reg_alloc.DefineValue(code, inst, dst);
+            return;
+        }
         auto const a = ctx.reg_alloc.UseScratchXmm(code, args[0]);
         code.pmovsxwd(a, a);
         ctx.reg_alloc.DefineValue(code, inst, a);
@@ -4098,6 +4822,17 @@ void EmitX64::EmitVectorSignExtend16(EmitContext& ctx, IR::Inst* inst) {
 
 void EmitX64::EmitVectorSignExtend32(EmitContext& ctx, IR::Inst* inst) {
     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
+    if (code.HasHostFeature(HostFeature::SSE41) && !ctx.reg_alloc.IsLastUse(args[0])) {
+        auto const a = ctx.reg_alloc.UseXmm(code, args[0]);
+        auto const dst = ctx.reg_alloc.ScratchXmm(code);
+        if (code.HasHostFeature(HostFeature::AVX)) {
+            code.vpmovsxdq(dst, a);
+        } else {
+            code.pmovsxdq(dst, a);
+        }
+        ctx.reg_alloc.DefineValue(code, inst, dst);
+        return;
+    }
     auto const a = ctx.reg_alloc.UseScratchXmm(code, args[0]);
 
     if (code.HasHostFeature(HostFeature::SSE41)) {
@@ -5300,19 +6035,19 @@ void EmitX64::EmitVectorSignedSaturatedShiftLeftUnsigned64(EmitContext& ctx, IR:
 }
 
 void EmitX64::EmitVectorSub8(EmitContext& ctx, IR::Inst* inst) {
-    EmitVectorOperation(code, ctx, inst, &Xbyak::CodeGenerator::psubb);
+    EmitVectorOperation(code, ctx, inst, &Xbyak::CodeGenerator::psubb, AVX_VEC_OP(vpsubb));
 }
 
 void EmitX64::EmitVectorSub16(EmitContext& ctx, IR::Inst* inst) {
-    EmitVectorOperation(code, ctx, inst, &Xbyak::CodeGenerator::psubw);
+    EmitVectorOperation(code, ctx, inst, &Xbyak::CodeGenerator::psubw, AVX_VEC_OP(vpsubw));
 }
 
 void EmitX64::EmitVectorSub32(EmitContext& ctx, IR::Inst* inst) {
-    EmitVectorOperation(code, ctx, inst, &Xbyak::CodeGenerator::psubd);
+    EmitVectorOperation(code, ctx, inst, &Xbyak::CodeGenerator::psubd, AVX_VEC_OP(vpsubd));
 }
 
 void EmitX64::EmitVectorSub64(EmitContext& ctx, IR::Inst* inst) {
-    EmitVectorOperation(code, ctx, inst, &Xbyak::CodeGenerator::psubq);
+    EmitVectorOperation(code, ctx, inst, &Xbyak::CodeGenerator::psubq, AVX_VEC_OP(vpsubq));
 }
 
 void EmitX64::EmitVectorTable(EmitContext&, IR::Inst* inst) {
@@ -5414,6 +6149,19 @@ void EmitX64::EmitVectorTableLookup64(EmitContext& ctx, IR::Inst* inst) {
         0x6060606060606060,
     };
 
+    if (code.HasHostFeature(HostFeature::AVX) && is_defaults_zero && table_size == 1) {
+        auto const indicies = ctx.reg_alloc.UseXmm(code, args[2]);
+        auto const xmm_table0 = ctx.reg_alloc.UseXmm(code, table[0]);
+        auto const result = ctx.reg_alloc.ScratchXmm(code);
+
+        code.vmovq(result, xmm_table0);
+        code.vpaddusb(xmm0, indicies, code.Const(xword, 0x7070707070707070, 0xFFFFFFFFFFFFFFFF));
+        code.vpshufb(result, result, xmm0);
+
+        ctx.reg_alloc.DefineValue(code, inst, result);
+        return;
+    }
+
     if (code.HasHostFeature(HostFeature::SSSE3) && is_defaults_zero && table_size == 1) {
         auto const indicies = ctx.reg_alloc.UseScratchXmm(code, args[2]);
         auto const xmm_table0 = ctx.reg_alloc.UseXmm(code, table[0]);
@@ -5423,6 +6171,20 @@ void EmitX64::EmitVectorTableLookup64(EmitContext& ctx, IR::Inst* inst) {
         code.movsd(result, xmm_table0);
         code.paddusb(indicies, code.Const(xword, 0x7070707070707070, 0xFFFFFFFFFFFFFFFF));
         code.pshufb(result, indicies);
+
+        ctx.reg_alloc.DefineValue(code, inst, result);
+        return;
+    }
+
+    if (code.HasHostFeature(HostFeature::AVX) && is_defaults_zero && table_size == 2) {
+        auto const indicies = ctx.reg_alloc.UseXmm(code, args[2]);
+        auto const xmm_table0 = ctx.reg_alloc.UseXmm(code, table[0]);
+        auto const xmm_table0_upper = ctx.reg_alloc.UseXmm(code, table[1]);
+        auto const result = ctx.reg_alloc.ScratchXmm(code);
+
+        code.vpunpcklqdq(result, xmm_table0, xmm_table0_upper);
+        code.vpaddusb(xmm0, indicies, code.Const(xword, 0x7070707070707070, 0xFFFFFFFFFFFFFFFF));
+        code.vpshufb(result, result, xmm0);
 
         ctx.reg_alloc.DefineValue(code, inst, result);
         return;
@@ -5441,6 +6203,27 @@ void EmitX64::EmitVectorTableLookup64(EmitContext& ctx, IR::Inst* inst) {
         return;
     }
 
+    if (code.HasHostFeature(HostFeature::AVX) && table_size <= 2) {
+        auto const indicies = ctx.reg_alloc.UseXmm(code, args[2]);
+        auto const defaults = ctx.reg_alloc.UseXmm(code, args[0]);
+        auto const xmm_table0 = ctx.reg_alloc.UseXmm(code, table[0]);
+        auto const result = ctx.reg_alloc.ScratchXmm(code);
+
+        if (table_size == 2) {
+            auto const xmm_table0_upper = ctx.reg_alloc.UseXmm(code, table[1]);
+            code.vpunpcklqdq(result, xmm_table0, xmm_table0_upper);
+            ctx.reg_alloc.Release(xmm_table0_upper);
+            code.vpshufb(result, result, indicies);
+        } else {
+            code.vpshufb(result, xmm_table0, indicies);
+        }
+        code.vpaddusb(xmm0, indicies, code.Const(xword, sat_const[table_size], 0xFFFFFFFFFFFFFFFF));
+        code.vpblendvb(result, result, defaults, xmm0);
+
+        ctx.reg_alloc.DefineValue(code, inst, result);
+        return;
+    }
+
     if (code.HasHostFeature(HostFeature::SSE41) && table_size <= 2) {
         auto const indicies = ctx.reg_alloc.UseXmm(code, args[2]);
         auto const defaults = ctx.reg_alloc.UseXmm(code, args[0]);
@@ -5452,16 +6235,48 @@ void EmitX64::EmitVectorTableLookup64(EmitContext& ctx, IR::Inst* inst) {
             ctx.reg_alloc.Release(xmm_table0_upper);
         }
 
-        if (code.HasHostFeature(HostFeature::AVX)) {
-            code.vpaddusb(xmm0, indicies, code.Const(xword, sat_const[table_size], 0xFFFFFFFFFFFFFFFF));
-        } else {
-            code.movaps(xmm0, indicies);
-            code.paddusb(xmm0, code.Const(xword, sat_const[table_size], 0xFFFFFFFFFFFFFFFF));
-        }
+        code.movaps(xmm0, indicies);
+        code.paddusb(xmm0, code.Const(xword, sat_const[table_size], 0xFFFFFFFFFFFFFFFF));
         code.pshufb(xmm_table0, indicies);
         code.pblendvb(xmm_table0, defaults);
 
         ctx.reg_alloc.DefineValue(code, inst, xmm_table0);
+        return;
+    }
+
+    if (code.HasHostFeature(HostFeature::AVX) && is_defaults_zero) {
+        auto const indicies = ctx.reg_alloc.UseXmm(code, args[2]);
+        auto const res0 = ctx.reg_alloc.ScratchXmm(code);
+        auto const res1 = ctx.reg_alloc.ScratchXmm(code);
+        auto const idx1 = ctx.reg_alloc.ScratchXmm(code);
+
+        {
+            auto const t0 = ctx.reg_alloc.UseXmm(code, table[0]);
+            auto const t1 = ctx.reg_alloc.UseXmm(code, table[1]);
+            code.vpunpcklqdq(res0, t0, t1);
+            ctx.reg_alloc.Release(t0);
+            ctx.reg_alloc.Release(t1);
+        }
+        {
+            auto const t2 = ctx.reg_alloc.UseXmm(code, table[2]);
+            if (table_size == 3) {
+                code.vmovq(res1, t2);
+            } else {
+                ASSERT(table_size == 4);
+                auto const t3 = ctx.reg_alloc.UseXmm(code, table[3]);
+                code.vpunpcklqdq(res1, t2, t3);
+                ctx.reg_alloc.Release(t3);
+            }
+            ctx.reg_alloc.Release(t2);
+        }
+
+        code.vpaddusb(xmm0, indicies, code.Const(xword, 0x7070707070707070, 0xFFFFFFFFFFFFFFFF));
+        code.vpaddusb(idx1, indicies, code.Const(xword, 0x6060606060606060, 0xFFFFFFFFFFFFFFFF));
+        code.vpshufb(res0, res0, xmm0);
+        code.vpshufb(res1, res1, idx1);
+        code.vpblendvb(res0, res0, res1, xmm0);
+
+        ctx.reg_alloc.DefineValue(code, inst, res0);
         return;
     }
 
@@ -5485,18 +6300,50 @@ void EmitX64::EmitVectorTableLookup64(EmitContext& ctx, IR::Inst* inst) {
             ctx.reg_alloc.Release(xmm_table1_upper);
         }
 
-        if (code.HasHostFeature(HostFeature::AVX)) {
-            code.vpaddusb(xmm0, indicies, code.Const(xword, 0x7070707070707070, 0xFFFFFFFFFFFFFFFF));
-        } else {
-            code.movaps(xmm0, indicies);
-            code.paddusb(xmm0, code.Const(xword, 0x7070707070707070, 0xFFFFFFFFFFFFFFFF));
-        }
+        code.movaps(xmm0, indicies);
+        code.paddusb(xmm0, code.Const(xword, 0x7070707070707070, 0xFFFFFFFFFFFFFFFF));
         code.paddusb(indicies, code.Const(xword, 0x6060606060606060, 0xFFFFFFFFFFFFFFFF));
         code.pshufb(xmm_table0, xmm0);
         code.pshufb(xmm_table1, indicies);
         code.pblendvb(xmm_table0, xmm_table1);
 
         ctx.reg_alloc.DefineValue(code, inst, xmm_table0);
+        return;
+    }
+
+    if (code.HasHostFeature(HostFeature::AVX)) {
+        auto const indicies = ctx.reg_alloc.UseXmm(code, args[2]);
+        auto const defaults = ctx.reg_alloc.UseXmm(code, args[0]);
+        auto const res0 = ctx.reg_alloc.ScratchXmm(code);
+        auto const res1 = ctx.reg_alloc.ScratchXmm(code);
+
+        {
+            auto const t0 = ctx.reg_alloc.UseXmm(code, table[0]);
+            auto const t1 = ctx.reg_alloc.UseXmm(code, table[1]);
+            code.vpunpcklqdq(res0, t0, t1);
+            ctx.reg_alloc.Release(t0);
+            ctx.reg_alloc.Release(t1);
+        }
+        {
+            auto const t2 = ctx.reg_alloc.UseXmm(code, table[2]);
+            if (table_size == 4) {
+                auto const t3 = ctx.reg_alloc.UseXmm(code, table[3]);
+                code.vpunpcklqdq(res1, t2, t3);
+                ctx.reg_alloc.Release(t3);
+                code.vpshufb(res1, res1, indicies);
+            } else {
+                code.vpshufb(res1, t2, indicies);
+            }
+            ctx.reg_alloc.Release(t2);
+        }
+
+        code.vpaddusb(xmm0, indicies, code.Const(xword, 0x7070707070707070, 0xFFFFFFFFFFFFFFFF));
+        code.vpshufb(res0, res0, indicies);
+        code.vpblendvb(res0, res0, res1, xmm0);
+        code.vpaddusb(xmm0, indicies, code.Const(xword, sat_const[table_size], 0xFFFFFFFFFFFFFFFF));
+        code.vpblendvb(res0, res0, defaults, xmm0);
+
+        ctx.reg_alloc.DefineValue(code, inst, res0);
         return;
     }
 
@@ -5517,21 +6364,13 @@ void EmitX64::EmitVectorTableLookup64(EmitContext& ctx, IR::Inst* inst) {
             ctx.reg_alloc.Release(xmm_table1_upper);
         }
 
-        if (code.HasHostFeature(HostFeature::AVX)) {
-            code.vpaddusb(xmm0, indicies, code.Const(xword, 0x7070707070707070, 0xFFFFFFFFFFFFFFFF));
-        } else {
-            code.movaps(xmm0, indicies);
-            code.paddusb(xmm0, code.Const(xword, 0x7070707070707070, 0xFFFFFFFFFFFFFFFF));
-        }
+        code.movaps(xmm0, indicies);
+        code.paddusb(xmm0, code.Const(xword, 0x7070707070707070, 0xFFFFFFFFFFFFFFFF));
         code.pshufb(xmm_table0, indicies);
         code.pshufb(xmm_table1, indicies);
         code.pblendvb(xmm_table0, xmm_table1);
-        if (code.HasHostFeature(HostFeature::AVX)) {
-            code.vpaddusb(xmm0, indicies, code.Const(xword, sat_const[table_size], 0xFFFFFFFFFFFFFFFF));
-        } else {
-            code.movaps(xmm0, indicies);
-            code.paddusb(xmm0, code.Const(xword, sat_const[table_size], 0xFFFFFFFFFFFFFFFF));
-        }
+        code.movaps(xmm0, indicies);
+        code.paddusb(xmm0, code.Const(xword, sat_const[table_size], 0xFFFFFFFFFFFFFFFF));
         code.pblendvb(xmm_table0, defaults);
 
         ctx.reg_alloc.DefineValue(code, inst, xmm_table0);
@@ -5666,6 +6505,15 @@ void EmitX64::EmitVectorTableLookup128(EmitContext& ctx, IR::Inst* inst) {
             code.vpermb(result | k1, indicies, xmm_table0);
             ctx.reg_alloc.DefineValue(code, inst, result);
         }
+    } else if (code.HasHostFeature(HostFeature::AVX) && is_defaults_zero && table_size == 1) {
+        auto const indicies = ctx.reg_alloc.UseXmm(code, args[2]);
+        auto const xmm_table0 = ctx.reg_alloc.UseXmm(code, table[0]);
+        auto const result = ctx.reg_alloc.ScratchXmm(code);
+
+        code.vpaddusb(result, indicies, code.Const(xword, 0x7070707070707070, 0x7070707070707070));
+        code.vpshufb(result, xmm_table0, result);
+
+        ctx.reg_alloc.DefineValue(code, inst, result);
     } else if (code.HasHostFeature(HostFeature::SSSE3) && is_defaults_zero && table_size == 1) {
         auto const indicies = ctx.reg_alloc.UseScratchXmm(code, args[2]);
         auto const xmm_table0 = ctx.reg_alloc.UseScratchXmm(code, table[0]);
@@ -5674,32 +6522,50 @@ void EmitX64::EmitVectorTableLookup128(EmitContext& ctx, IR::Inst* inst) {
         code.pshufb(xmm_table0, indicies);
 
         ctx.reg_alloc.DefineValue(code, inst, xmm_table0);
+    } else if (code.HasHostFeature(HostFeature::AVX) && table_size == 1) {
+        auto const indicies = ctx.reg_alloc.UseXmm(code, args[2]);
+        auto const defaults = ctx.reg_alloc.UseXmm(code, args[0]);
+        auto const xmm_table0 = ctx.reg_alloc.UseXmm(code, table[0]);
+        auto const result = ctx.reg_alloc.ScratchXmm(code);
+
+        code.vpaddusb(xmm0, indicies, code.Const(xword, 0x7070707070707070, 0x7070707070707070));
+        code.vpshufb(result, xmm_table0, indicies);
+        code.vpblendvb(result, result, defaults, xmm0);
+
+        ctx.reg_alloc.DefineValue(code, inst, result);
     } else if (code.HasHostFeature(HostFeature::SSE41) && table_size == 1) {
         auto const indicies = ctx.reg_alloc.UseXmm(code, args[2]);
         auto const defaults = ctx.reg_alloc.UseXmm(code, args[0]);
         auto const xmm_table0 = ctx.reg_alloc.UseScratchXmm(code, table[0]);
 
-        if (code.HasHostFeature(HostFeature::AVX)) {
-            code.vpaddusb(xmm0, indicies, code.Const(xword, 0x7070707070707070, 0x7070707070707070));
-        } else {
-            code.movaps(xmm0, indicies);
-            code.paddusb(xmm0, code.Const(xword, 0x7070707070707070, 0x7070707070707070));
-        }
+        code.movaps(xmm0, indicies);
+        code.paddusb(xmm0, code.Const(xword, 0x7070707070707070, 0x7070707070707070));
         code.pshufb(xmm_table0, indicies);
         code.pblendvb(xmm_table0, defaults);
 
         ctx.reg_alloc.DefineValue(code, inst, xmm_table0);
+    } else if (code.HasHostFeature(HostFeature::AVX) && is_defaults_zero && table_size == 2) {
+        auto const indicies = ctx.reg_alloc.UseXmm(code, args[2]);
+        auto const xmm_table0 = ctx.reg_alloc.UseXmm(code, table[0]);
+        auto const xmm_table1 = ctx.reg_alloc.UseXmm(code, table[1]);
+        auto const res0 = ctx.reg_alloc.ScratchXmm(code);
+        auto const res1 = ctx.reg_alloc.ScratchXmm(code);
+
+        code.vpaddusb(xmm0, indicies, code.Const(xword, 0x7070707070707070, 0x7070707070707070));
+        code.vpaddusb(res1, indicies, code.Const(xword, 0x6060606060606060, 0x6060606060606060));
+        code.vpshufb(res0, xmm_table0, xmm0);
+        code.vpshufb(res1, xmm_table1, res1);
+        code.vpblendvb(res0, res0, res1, xmm0);
+
+        ctx.reg_alloc.DefineValue(code, inst, res0);
+        return;
     } else if (code.HasHostFeature(HostFeature::SSE41) && is_defaults_zero && table_size == 2) {
         auto const indicies = ctx.reg_alloc.UseScratchXmm(code, args[2]);
         auto const xmm_table0 = ctx.reg_alloc.UseScratchXmm(code, table[0]);
         auto const xmm_table1 = ctx.reg_alloc.UseScratchXmm(code, table[1]);
 
-        if (code.HasHostFeature(HostFeature::AVX)) {
-            code.vpaddusb(xmm0, indicies, code.Const(xword, 0x7070707070707070, 0x7070707070707070));
-        } else {
-            code.movaps(xmm0, indicies);
-            code.paddusb(xmm0, code.Const(xword, 0x7070707070707070, 0x7070707070707070));
-        }
+        code.movaps(xmm0, indicies);
+        code.paddusb(xmm0, code.Const(xword, 0x7070707070707070, 0x7070707070707070));
         code.paddusb(indicies, code.Const(xword, 0x6060606060606060, 0x6060606060606060));
         code.pshufb(xmm_table0, xmm0);
         code.pshufb(xmm_table1, indicies);
@@ -5715,7 +6581,7 @@ void EmitX64::EmitVectorTableLookup128(EmitContext& ctx, IR::Inst* inst) {
         code.vpandd(masked, indicies, code.Const(xword_b, 0xF0F0F0F0F0F0F0F0, 0xF0F0F0F0F0F0F0F0));
 
         for (size_t i = 0; i < table_size; ++i) {
-            auto const xmm_table = ctx.reg_alloc.UseScratchXmm(code, table[i]);
+            auto const xmm_table = ctx.reg_alloc.UseXmm(code, table[i]);
             const Xbyak::Opmask table_mask = k1;
             const u64 table_index = mcl::bit::replicate_element<u8, u64>(i * 16);
 
@@ -5726,6 +6592,32 @@ void EmitX64::EmitVectorTableLookup128(EmitContext& ctx, IR::Inst* inst) {
             } else {
                 code.vpshufb(result | table_mask, xmm_table, indicies);
             }
+
+            ctx.reg_alloc.Release(xmm_table);
+        }
+
+        ctx.reg_alloc.DefineValue(code, inst, result);
+    } else if (code.HasHostFeature(HostFeature::AVX)) {
+        auto const indicies = ctx.reg_alloc.UseXmm(code, args[2]);
+        auto const result = ctx.reg_alloc.UseScratchXmm(code, args[0]);
+        auto const masked = ctx.reg_alloc.ScratchXmm(code);
+        auto const shuffled = ctx.reg_alloc.ScratchXmm(code);
+
+        code.vpand(masked, indicies, code.Const(xword, 0xF0F0F0F0F0F0F0F0, 0xF0F0F0F0F0F0F0F0));
+
+        for (size_t i = 0; i < table_size; ++i) {
+            auto const xmm_table = ctx.reg_alloc.UseXmm(code, table[i]);
+
+            const u64 table_index = mcl::bit::replicate_element<u8, u64>(i * 16);
+
+            if (table_index == 0) {
+                code.vpxor(xmm0, xmm0, xmm0);
+                code.vpcmpeqb(xmm0, xmm0, masked);
+            } else {
+                code.vpcmpeqb(xmm0, masked, code.Const(xword, table_index, table_index));
+            }
+            code.vpshufb(shuffled, xmm_table, indicies);
+            code.vpblendvb(result, result, shuffled, xmm0);
 
             ctx.reg_alloc.Release(xmm_table);
         }
@@ -5747,8 +6639,6 @@ void EmitX64::EmitVectorTableLookup128(EmitContext& ctx, IR::Inst* inst) {
             if (table_index == 0) {
                 code.pxor(xmm0, xmm0);
                 code.pcmpeqb(xmm0, masked);
-            } else if (code.HasHostFeature(HostFeature::AVX)) {
-                code.vpcmpeqb(xmm0, masked, code.Const(xword, table_index, table_index));
             } else {
                 code.movaps(xmm0, code.Const(xword, table_index, table_index));
                 code.pcmpeqb(xmm0, masked);
@@ -5796,10 +6686,27 @@ void EmitX64::EmitVectorTableLookup128(EmitContext& ctx, IR::Inst* inst) {
 
 void EmitX64::EmitVectorTranspose8(EmitContext& ctx, IR::Inst* inst) {
     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
+    const bool part = args[2].GetImmediateU1();
+
+    if (code.HasHostFeature(HostFeature::AVX)) {
+        const bool inplace = ctx.reg_alloc.IsLastUse(args[0]);
+        auto const lower = inplace ? ctx.reg_alloc.UseScratchXmm(code, args[0]) : ctx.reg_alloc.UseXmm(code, args[0]);
+        auto const upper = ctx.reg_alloc.UseXmm(code, args[1]);
+        auto const dst = inplace ? lower : ctx.reg_alloc.ScratchXmm(code);
+        if (!part) {
+            code.vpand(dst, lower, code.Const(xword, 0x00FF00FF00FF00FF, 0x00FF00FF00FF00FF));
+            code.vpsllw(xmm0, upper, 8);
+        } else {
+            code.vpsrlw(dst, lower, 8);
+            code.vpand(xmm0, upper, code.Const(xword, 0xFF00FF00FF00FF00, 0xFF00FF00FF00FF00));
+        }
+        code.vpor(dst, dst, xmm0);
+        ctx.reg_alloc.DefineValue(code, inst, dst);
+        return;
+    }
 
     auto const lower = ctx.reg_alloc.UseScratchXmm(code, args[0]);
     auto const upper = ctx.reg_alloc.UseScratchXmm(code, args[1]);
-    const bool part = args[2].GetImmediateU1();
 
     if (!part) {
         code.pand(lower, code.Const(xword, 0x00FF00FF00FF00FF, 0x00FF00FF00FF00FF));
@@ -5815,10 +6722,27 @@ void EmitX64::EmitVectorTranspose8(EmitContext& ctx, IR::Inst* inst) {
 
 void EmitX64::EmitVectorTranspose16(EmitContext& ctx, IR::Inst* inst) {
     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
+    const bool part = args[2].GetImmediateU1();
+
+    if (code.HasHostFeature(HostFeature::AVX)) {
+        const bool inplace = ctx.reg_alloc.IsLastUse(args[0]);
+        auto const lower = inplace ? ctx.reg_alloc.UseScratchXmm(code, args[0]) : ctx.reg_alloc.UseXmm(code, args[0]);
+        auto const upper = ctx.reg_alloc.UseXmm(code, args[1]);
+        auto const dst = inplace ? lower : ctx.reg_alloc.ScratchXmm(code);
+        if (!part) {
+            code.vpand(dst, lower, code.Const(xword, 0x0000FFFF0000FFFF, 0x0000FFFF0000FFFF));
+            code.vpslld(xmm0, upper, 16);
+        } else {
+            code.vpsrld(dst, lower, 16);
+            code.vpand(xmm0, upper, code.Const(xword, 0xFFFF0000FFFF0000, 0xFFFF0000FFFF0000));
+        }
+        code.vpor(dst, dst, xmm0);
+        ctx.reg_alloc.DefineValue(code, inst, dst);
+        return;
+    }
 
     auto const lower = ctx.reg_alloc.UseScratchXmm(code, args[0]);
     auto const upper = ctx.reg_alloc.UseScratchXmm(code, args[1]);
-    const bool part = args[2].GetImmediateU1();
 
     if (!part) {
         code.pand(lower, code.Const(xword, 0x0000FFFF0000FFFF, 0x0000FFFF0000FFFF));
@@ -5834,10 +6758,22 @@ void EmitX64::EmitVectorTranspose16(EmitContext& ctx, IR::Inst* inst) {
 
 void EmitX64::EmitVectorTranspose32(EmitContext& ctx, IR::Inst* inst) {
     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
+    const bool part = args[2].GetImmediateU1();
+
+    if (code.HasHostFeature(HostFeature::AVX) && !ctx.reg_alloc.IsLastUse(args[0])) {
+        auto const lower = ctx.reg_alloc.UseXmm(code, args[0]);
+        auto const upper = ctx.reg_alloc.UseXmm(code, args[1]);
+        auto const dst = ctx.reg_alloc.ScratchXmm(code);
+
+        code.vshufps(dst, lower, upper, !part ? 0b10001000 : 0b11011101);
+        code.vpshufd(dst, dst, 0b11011000);
+
+        ctx.reg_alloc.DefineValue(code, inst, dst);
+        return;
+    }
 
     auto const lower = ctx.reg_alloc.UseScratchXmm(code, args[0]);
     auto const upper = ctx.reg_alloc.UseXmm(code, args[1]);
-    const bool part = args[2].GetImmediateU1();
 
     code.shufps(lower, upper, !part ? 0b10001000 : 0b11011101);
     code.pshufd(lower, lower, 0b11011000);
@@ -5847,10 +6783,21 @@ void EmitX64::EmitVectorTranspose32(EmitContext& ctx, IR::Inst* inst) {
 
 void EmitX64::EmitVectorTranspose64(EmitContext& ctx, IR::Inst* inst) {
     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
+    const bool part = args[2].GetImmediateU1();
+
+    if (code.HasHostFeature(HostFeature::AVX) && !ctx.reg_alloc.IsLastUse(args[0])) {
+        auto const lower = ctx.reg_alloc.UseXmm(code, args[0]);
+        auto const upper = ctx.reg_alloc.UseXmm(code, args[1]);
+        auto const dst = ctx.reg_alloc.ScratchXmm(code);
+
+        code.vshufpd(dst, lower, upper, !part ? 0b00 : 0b11);
+
+        ctx.reg_alloc.DefineValue(code, inst, dst);
+        return;
+    }
 
     auto const lower = ctx.reg_alloc.UseScratchXmm(code, args[0]);
     auto const upper = ctx.reg_alloc.UseXmm(code, args[1]);
-    const bool part = args[2].GetImmediateU1();
 
     code.shufpd(lower, upper, !part ? 0b00 : 0b11);
 
@@ -6261,6 +7208,17 @@ void EmitX64::EmitVectorUnsignedSaturatedShiftLeft64(EmitContext& ctx, IR::Inst*
 
 void EmitX64::EmitVectorZeroExtend8(EmitContext& ctx, IR::Inst* inst) {
     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
+    if (code.HasHostFeature(HostFeature::SSE41) && !ctx.reg_alloc.IsLastUse(args[0])) {
+        auto const a = ctx.reg_alloc.UseXmm(code, args[0]);
+        auto const dst = ctx.reg_alloc.ScratchXmm(code);
+        if (code.HasHostFeature(HostFeature::AVX)) {
+            code.vpmovzxbw(dst, a);
+        } else {
+            code.pmovzxbw(dst, a);
+        }
+        ctx.reg_alloc.DefineValue(code, inst, dst);
+        return;
+    }
     auto const a = ctx.reg_alloc.UseScratchXmm(code, args[0]);
     if (code.HasHostFeature(HostFeature::SSE41)) {
         code.pmovzxbw(a, a);
@@ -6274,6 +7232,17 @@ void EmitX64::EmitVectorZeroExtend8(EmitContext& ctx, IR::Inst* inst) {
 
 void EmitX64::EmitVectorZeroExtend16(EmitContext& ctx, IR::Inst* inst) {
     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
+    if (code.HasHostFeature(HostFeature::SSE41) && !ctx.reg_alloc.IsLastUse(args[0])) {
+        auto const a = ctx.reg_alloc.UseXmm(code, args[0]);
+        auto const dst = ctx.reg_alloc.ScratchXmm(code);
+        if (code.HasHostFeature(HostFeature::AVX)) {
+            code.vpmovzxwd(dst, a);
+        } else {
+            code.pmovzxwd(dst, a);
+        }
+        ctx.reg_alloc.DefineValue(code, inst, dst);
+        return;
+    }
     auto const a = ctx.reg_alloc.UseScratchXmm(code, args[0]);
     if (code.HasHostFeature(HostFeature::SSE41)) {
         code.pmovzxwd(a, a);
@@ -6287,6 +7256,17 @@ void EmitX64::EmitVectorZeroExtend16(EmitContext& ctx, IR::Inst* inst) {
 
 void EmitX64::EmitVectorZeroExtend32(EmitContext& ctx, IR::Inst* inst) {
     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
+    if (code.HasHostFeature(HostFeature::SSE41) && !ctx.reg_alloc.IsLastUse(args[0])) {
+        auto const a = ctx.reg_alloc.UseXmm(code, args[0]);
+        auto const dst = ctx.reg_alloc.ScratchXmm(code);
+        if (code.HasHostFeature(HostFeature::AVX)) {
+            code.vpmovzxdq(dst, a);
+        } else {
+            code.pmovzxdq(dst, a);
+        }
+        ctx.reg_alloc.DefineValue(code, inst, dst);
+        return;
+    }
     auto const a = ctx.reg_alloc.UseScratchXmm(code, args[0]);
     if (code.HasHostFeature(HostFeature::SSE41)) {
         code.pmovzxdq(a, a);
@@ -6300,28 +7280,93 @@ void EmitX64::EmitVectorZeroExtend32(EmitContext& ctx, IR::Inst* inst) {
 
 void EmitX64::EmitVectorZeroExtend64(EmitContext& ctx, IR::Inst* inst) {
     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
+    PreserveLiveFlags preserve_flags{code, !args[0].IsImmediate()};
+    if (!args[0].IsImmediate() && args[0].IsInXmm(ctx.reg_alloc) && code.IsUpper64Zero(args[0].GetInst())) {
+        ctx.reg_alloc.DefineValue(code, inst, args[0]);
+        if (code.IsUpper96Zero(args[0].GetInst())) {
+            code.MarkUpper96Zero(inst);
+        } else {
+            code.MarkUpper64Zero(inst);
+        }
+        return;
+    }
+    const bool has_avx = code.HasHostFeature(HostFeature::AVX);
+    if (!ctx.reg_alloc.IsLastUse(args[0])) {
+        auto const src = ctx.reg_alloc.UseXmm(code, args[0]);
+        auto const dst = ctx.reg_alloc.ScratchXmm(code);
+        if (has_avx) code.vmovq(dst, src);
+        else code.movq(dst, src);
+        ctx.reg_alloc.DefineValue(code, inst, dst);
+        code.MarkUpper64Zero(inst);
+        return;
+    }
     auto const a = ctx.reg_alloc.UseScratchXmm(code, args[0]);
-    auto const zeros = ctx.reg_alloc.ScratchXmm(code);
-    code.pxor(zeros, zeros);
-    code.punpcklqdq(a, zeros);
+    if (has_avx) code.vmovq(a, a);
+    else code.movq(a, a);
     ctx.reg_alloc.DefineValue(code, inst, a);
+    code.MarkUpper64Zero(inst);
 }
 
 void EmitX64::EmitVectorZeroUpper(EmitContext& ctx, IR::Inst* inst) {
     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
+    PreserveLiveFlags preserve_flags{code, !args[0].IsImmediate()};
+    if (!args[0].IsImmediate() && args[0].IsInXmm(ctx.reg_alloc)) {
+        const IR::Inst* src_inst = args[0].GetInst();
+        const auto op = src_inst->GetOpcode();
+        if (code.IsUpper64Zero(src_inst) ||
+            op == IR::Opcode::ZeroExtendLongToQuad || op == IR::Opcode::VectorZeroUpper ||
+            op == IR::Opcode::VectorZeroExtend64 ||
+            op == IR::Opcode::VectorBroadcastLower16 || op == IR::Opcode::VectorBroadcastLower32 ||
+            (op == IR::Opcode::VectorBroadcastLower8 && code.HasHostFeature(HostFeature::SSSE3)) ||
+            op == IR::Opcode::VectorPairedAddLower8 || op == IR::Opcode::VectorPairedAddLower16 ||
+            op == IR::Opcode::VectorPairedAddLower32 ||
+            op == IR::Opcode::A64GetD || op == IR::Opcode::A64GetS || op == IR::Opcode::ZeroVector) {
+            ctx.reg_alloc.DefineValue(code, inst, args[0]);
+            if (code.IsUpper96Zero(src_inst)) {
+                code.MarkUpper96Zero(inst);
+            } else {
+                code.MarkUpper64Zero(inst);
+            }
+            return;
+        }
+    }
+    if (!ctx.reg_alloc.IsLastUse(args[0])) {
+        auto const src = ctx.reg_alloc.UseXmm(code, args[0]);
+        auto const dst = ctx.reg_alloc.ScratchXmm(code);
+        if (code.HasHostFeature(HostFeature::AVX)) {
+            code.vmovq(dst, src);
+        } else {
+            code.movq(dst, src);
+        }
+        ctx.reg_alloc.DefineValue(code, inst, dst);
+        code.MarkUpper64Zero(inst);
+        return;
+    }
     auto const a = ctx.reg_alloc.UseScratchXmm(code, args[0]);
 
-    code.movq(a, a);  // TODO: !IsLastUse
+    if (code.HasHostFeature(HostFeature::AVX)) {
+        code.vmovq(a, a);
+    } else {
+        code.movq(a, a);
+    }
 
     ctx.reg_alloc.DefineValue(code, inst, a);
+    code.MarkUpper64Zero(inst);
 }
 
 void EmitX64::EmitZeroVector(EmitContext& ctx, IR::Inst* inst) {
+    PreserveLiveFlags preserve_flags{code};
     auto const a = ctx.reg_alloc.ScratchXmm(code);
-    code.pxor(a, a);
+    if (code.HasHostFeature(HostFeature::AVX)) {
+        code.vpxor(a, a, a);
+    } else {
+        code.pxor(a, a);
+    }
     ctx.reg_alloc.DefineValue(code, inst, a);
+    code.MarkUpper96Zero(inst);
 }
 
 }  // namespace Dynarmic::Backend::X64
 
+#undef AVX_VEC_OP
 #undef ICODE

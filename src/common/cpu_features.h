@@ -14,6 +14,10 @@
 #include <ratio>
 
 #include "common/common_types.h"
+#if defined(ARCHITECTURE_x86_64)
+#include "common/uint128.h"
+#include "common/x64/rdtsc.h"
+#endif
 
 namespace Common {
 
@@ -49,6 +53,30 @@ public:
 
     /// @returns The guest CNTPCT ticks (at GetGuestCNTFRQ()) since the construction of this clock.
     s64 GetCNTPCT() const;
+
+    /// Inline fast path for guest CNTPCT ticks (single leading lfence on x86-64 invariant TSC).
+    [[nodiscard]] inline s64 GetCNTPCTInline() const noexcept {
+#if defined(ARCHITECTURE_x86_64)
+        if (invariant) [[likely]] {
+            const u64 tsc = Common::X64::FencedRDTSC();
+            const u64 factor = cntpct_rdtsc_factor.load(std::memory_order_relaxed);
+            return static_cast<s64>(Common::MultiplyHigh(tsc, factor));
+        }
+#endif
+        return GetCNTPCT();
+    }
+
+    /// Unfenced inline CNTPCT ticks (for callers immediately following a serializing instruction).
+    [[nodiscard]] inline s64 GetCNTPCTUnfenced() const noexcept {
+#if defined(ARCHITECTURE_x86_64)
+        if (invariant) [[likely]] {
+            const u64 tsc = Common::X64::UnfencedRDTSC();
+            const u64 factor = cntpct_rdtsc_factor.load(std::memory_order_relaxed);
+            return static_cast<s64>(Common::MultiplyHigh(tsc, factor));
+        }
+#endif
+        return GetCNTPCT();
+    }
 
     /// @returns The guest GPU ticks since the construction of this clock.
     s64 GetGPUTick() const;

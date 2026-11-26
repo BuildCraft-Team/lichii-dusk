@@ -16,6 +16,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <span>
 #include <string>
 #include <type_traits>
 #include "common/container/unordered_map.h"
@@ -155,6 +156,18 @@ public:
 
     void LoadDiskResources(u64 title_id, std::stop_token stop_loading,
                            const VideoCore::DiskResourceLoadCallback& callback);
+
+    void InvalidateRegion(VAddr addr, size_t size);
+    void InvalidateRegions(std::span<const std::pair<VAddr, size_t>> sequences);
+    void OnCacheInvalidation(VAddr addr, size_t size);
+
+    void SetPageFilterEpoch(std::atomic<u64>* epoch) noexcept {
+        page_filter.SetOnMarkEpoch(epoch);
+    }
+
+    [[nodiscard]] bool HasCachedPages(DAddr addr, u64 size) const noexcept {
+        return page_filter.Any(addr, size);
+    }
 
 private:
     [[nodiscard]] GraphicsPipeline* CurrentGraphicsPipelineSlowPath();
@@ -303,7 +316,21 @@ private:
     std::optional<std::chrono::steady_clock::time_point> prebuild_load_begin;
 
     GraphicsPipelineCacheKey graphics_key{};
+    FixedPipelineState::RefreshCache graphics_state_refresh_cache{};
     GraphicsPipeline* current_pipeline{};
+    const Tegra::Engines::Maxwell3D* last_key_maxwell3d{};
+    Maxwell::PrimitiveTopology last_key_topology{};
+    Tegra::Engines::Maxwell3D::EngineHint last_key_engine_state{};
+    bool last_squashed_iterated_blend{};
+    bool graphics_key_valid{};
+    bool pipekey_verify{};
+    u8 pipe_relevant_shadow_mask{VideoCommon::PipeDirty::All};
+    Tegra::Engines::Maxwell3D::DirtyState::Flags pipe_core_mask{};
+    Tegra::Engines::Maxwell3D::DirtyState::Flags pipe_color_mask{};
+    Tegra::Engines::Maxwell3D::DirtyState::Flags pipe_blend_mask{};
+    Tegra::Engines::Maxwell3D::DirtyState::Flags pipe_dyn_mask{};
+    Tegra::Engines::Maxwell3D::DirtyState::Flags pipe_any_flags_mask{};
+    std::atomic<u64> code_invalidation_epoch{1};
     /// Native mesh draws' vertex input, lent by the first key of each pipeline
     MeshVertexInputs<GraphicsPipelineCacheKey> mesh_vertex_inputs;
     /// mesh_vertex_inputs holds the mesh pipelines the boot load built

@@ -33,7 +33,7 @@ class KScopedDisableDispatch;
 class KScopedSchedulerLock;
 class KScopedSchedulerLockAndSleep;
 
-class KScheduler final {
+class alignas(64) KScheduler final {
 public:
     LICHII_NON_COPYABLE(KScheduler);
     LICHII_NON_MOVEABLE(KScheduler);
@@ -62,20 +62,39 @@ public:
     }
 
     bool IsIdle() const {
-        return m_current_thread.load() == m_idle_thread;
+        return m_current_thread.load(std::memory_order_acquire) == m_idle_thread;
     }
 
     KThread* GetPreviousThread() const {
-        return m_state.prev_thread;
+        return m_state.prev_thread.load(std::memory_order_acquire);
     }
 
     KThread* GetSchedulerCurrentThread() const {
-        return m_current_thread.load();
+        return m_current_thread.load(std::memory_order_acquire);
+    }
+
+    KThread* GetHighestPriorityThread() const {
+        return m_state.highest_priority_thread;
     }
 
     s64 GetLastContextSwitchTime() const {
         return m_last_context_switch_time;
     }
+
+    s32 GetCoreId() const {
+        return m_core_id;
+    }
+
+    bool NeedsScheduling() const {
+        return m_state.needs_scheduling.load(std::memory_order_acquire);
+    }
+
+    bool NeedsSchedulingRelaxed() const {
+        return m_state.needs_scheduling.load(std::memory_order_relaxed);
+    }
+
+    void RescheduleCurrentCoreImpl(KernelCore& kernel);
+    void RescheduleCurrentCoreImpl(KernelCore& kernel, KThread* cur_thread);
 
     // Static public API.
     static bool CanSchedule(KernelCore& kernel) {
@@ -86,19 +105,34 @@ public:
     }
 
     static bool IsSchedulerUpdateNeeded(KernelCore& kernel) {
-        return kernel.GlobalSchedulerContext().m_scheduler_update_needed;
+        const auto& ctx = kernel.GlobalSchedulerContext();
+        return (ctx.m_dirty_core_mask | ctx.m_idle_scan_mask) != 0;
     }
     static void SetSchedulerUpdateNeeded(KernelCore& kernel) {
-        kernel.GlobalSchedulerContext().m_scheduler_update_needed = true;
+        auto& ctx = kernel.GlobalSchedulerContext();
+        ctx.m_dirty_core_mask |=
+            GlobalSchedulerContext::AllCoresMask | GlobalSchedulerContext::DummyUpdateBit;
+        ctx.m_idle_scan_mask |= ctx.m_idle_core_mask;
+    }
+    static void MarkCoresDirty(KernelCore& kernel, u64 mask) {
+        kernel.GlobalSchedulerContext().m_dirty_core_mask |= mask;
+    }
+    static void MarkIdleCoresForScan(KernelCore& kernel, u64 mask) {
+        kernel.GlobalSchedulerContext().m_idle_scan_mask |= mask;
     }
     static void ClearSchedulerUpdateNeeded(KernelCore& kernel) {
-        kernel.GlobalSchedulerContext().m_scheduler_update_needed = false;
+        auto& ctx = kernel.GlobalSchedulerContext();
+        ctx.m_dirty_core_mask = 0;
+        ctx.m_idle_scan_mask = 0;
     }
 
     static void DisableScheduling(KernelCore& kernel);
     static void EnableScheduling(KernelCore& kernel, u64 cores_needing_scheduling);
+    static void EnableScheduling(KernelCore& kernel, u64 cores_needing_scheduling,
+                                 KThread* cur_thread);
 
     static u64 UpdateHighestPriorityThreads(KernelCore& kernel);
+    static u64 UpdateHighestPriorityThreads(KernelCore& kernel, KThread* cur_thread);
 
     static void ClearPreviousThread(KernelCore& kernel, KThread* thread);
 
@@ -113,27 +147,31 @@ public:
     static void YieldWithoutCoreMigration(KernelCore& kernel);
     static void YieldWithCoreMigration(KernelCore& kernel);
     static void YieldToAnyThread(KernelCore& kernel);
+    static bool TryFastYieldInJit(KernelCore& kernel, s64 ns);
+    static bool TryFastYieldInJit(KernelCore& kernel, KThread* cur_thread,
+                                  KScheduler* cur_scheduler, s64 ns);
 
 private:
     // Static private API.
     static KSchedulerPriorityQueue& GetPriorityQueue(KernelCore& kernel) {
         return kernel.GlobalSchedulerContext().m_priority_queue;
     }
-    static u64 UpdateHighestPriorityThreadsImpl(KernelCore& kernel);
+    static u64 UpdateHighestPriorityThreadsImpl(KernelCore& kernel, KThread* cur_thread);
 
     static void RescheduleCurrentHLEThread(KernelCore& kernel);
+    static void RescheduleCurrentHLEThread(KernelCore& kernel, KThread* cur_thread);
 
     // Instanced private API.
-    void ScheduleImpl(KernelCore& kernel);
+    bool ScheduleImpl(KernelCore& kernel, KThread* cur_thread);
     void ScheduleImplFiber(KernelCore& kernel);
-    void SwitchThread(KernelCore& kernel, KThread* next_thread);
+    void SwitchThread(KernelCore& kernel, KThread* cur_thread, KThread* next_thread);
 
-    void Schedule(KernelCore& kernel);
+    bool Schedule(KernelCore& kernel, KThread* cur_thread);
     void ScheduleOnInterrupt(KernelCore& kernel);
 
     void RescheduleOtherCores(KernelCore& kernel, u64 cores_needing_scheduling);
     void RescheduleCurrentCore(KernelCore& kernel);
-    void RescheduleCurrentCoreImpl(KernelCore& kernel);
+    void RescheduleCurrentCore(KernelCore& kernel, KThread* cur_thread);
 
     u64 UpdateHighestPriorityThread(KernelCore& kernel, KThread* thread);
 
@@ -163,11 +201,29 @@ private:
     bool m_switch_from_schedule{};
 };
 
-class KScopedSchedulerLock : public KScopedLock<KScheduler::LockType> {
+class KScopedSchedulerLock {
 public:
     explicit KScopedSchedulerLock(KernelCore& kernel)
-        : KScopedLock(kernel.GlobalSchedulerContext().m_scheduler_lock) {}
-    ~KScopedSchedulerLock() = default;
+        : m_lock(kernel.GlobalSchedulerContext().m_scheduler_lock),
+          m_cur_thread(GetCurrentThreadPointer(kernel)) {
+        m_lock.Lock(m_cur_thread);
+    }
+    explicit KScopedSchedulerLock(KernelCore& kernel, KThread* cur_thread)
+        : m_lock(kernel.GlobalSchedulerContext().m_scheduler_lock), m_cur_thread(cur_thread) {
+        m_lock.Lock(m_cur_thread);
+    }
+    ~KScopedSchedulerLock() {
+        m_lock.Unlock(m_cur_thread);
+    }
+
+    KScopedSchedulerLock(const KScopedSchedulerLock&) = delete;
+    KScopedSchedulerLock& operator=(const KScopedSchedulerLock&) = delete;
+    KScopedSchedulerLock(KScopedSchedulerLock&&) = delete;
+    KScopedSchedulerLock& operator=(KScopedSchedulerLock&&) = delete;
+
+private:
+    KScheduler::LockType& m_lock;
+    KThread* m_cur_thread;
 };
 
 } // namespace Kernel

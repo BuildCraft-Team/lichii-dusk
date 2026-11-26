@@ -29,6 +29,7 @@
 #include "core/device_memory.h"
 #include "core/device_memory_manager.h"
 #include "core/memory.h"
+#include "core/tracked_page_generation.h"
 #include "video_core/nx2_perf.h"
 
 namespace Core {
@@ -283,7 +284,7 @@ void DeviceMemoryManager<Traits>::HintCold(DAddr address, size_t size) {
     std::vector<Run> runs;
     const size_t page_end = Common::DivCeil(address + size, Memory::LICHII_PAGESIZE);
     for (size_t page = address >> Memory::LICHII_PAGEBITS; page < page_end; ++page) {
-        const u32 compressed = tracked_entries[page].compressed_physical_ptr;
+        const u32 compressed = GetCompressedPhysicalPtr(page);
         if (compressed == 0) {
             continue;
         }
@@ -366,11 +367,13 @@ void DeviceMemoryManager<Traits>::Map(DAddr address, VAddr virtual_address, size
             .store(static_cast<u32>(asid.id) + 1U, std::memory_order_release);
         if (ptr == nullptr) [[unlikely]] {
             tracked_entries.GetUnchecked(start_page_d + i).compressed_physical_ptr = 0;
+            SetCompressedPhysicalPtrLocked(start_page_d + i, 0);
             continue;
         }
         auto phys_addr = static_cast<u32>(GetRawPhysicalAddr(ptr) >> Memory::LICHII_PAGEBITS) + 1U;
-        tracked_entries.GetUnchecked(start_page_d + i).compressed_physical_ptr = phys_addr;
         InsertCPUBacking(start_page_d + i, new_vaddress, asid);
+        tracked_entries.GetUnchecked(start_page_d + i).compressed_physical_ptr = phys_addr;
+        SetCompressedPhysicalPtrLocked(start_page_d + i, phys_addr);
         const u32 base_dev = compressed_device_addr[phys_addr - 1U];
         const u32 new_dev = static_cast<u32>(start_page_d + i);
         if (base_dev == 0) [[likely]] {
@@ -395,7 +398,14 @@ void DeviceMemoryManager<Traits>::Unmap(DAddr address, size_t size) {
     size_t start_page_d = address >> Memory::LICHII_PAGEBITS;
     size_t num_pages = Common::AlignUp(size, Memory::LICHII_PAGESIZE) >> Memory::LICHII_PAGEBITS;
     device_inter->InvalidateRegion(address, size);
-    while (deferred_cached_updates.load(std::memory_order_acquire) != 0) {
+    for (;;) {
+        u32 active = 0;
+        for (const auto& shard : deferred_cached_updates) {
+            active += shard.count.load(std::memory_order_acquire);
+        }
+        if (active == 0) {
+            break;
+        }
         std::this_thread::yield();
     }
     std::scoped_lock lk(kept_mutex, mapping_guard);
@@ -412,6 +422,7 @@ void DeviceMemoryManager<Traits>::Unmap(DAddr address, size_t size) {
         auto& entry = tracked_entries.GetUnchecked(start_page_d + i);
         auto phys_addr = entry.compressed_physical_ptr;
         entry.compressed_physical_ptr = 0;
+        SetCompressedPhysicalPtrLocked(start_page_d + i, 0);
         entry.cpu_backing_address = 0;
         entry.continuity_tracker = 0;
         mapping_asid_plus1.GetAndFault(start_page_d + i).store(0, std::memory_order_release);
@@ -473,20 +484,36 @@ void DeviceMemoryManager<Traits>::TrackContinuityImpl(DAddr address, VAddr virtu
 }
 template <typename Traits>
 u8* DeviceMemoryManager<Traits>::GetSpan(const DAddr src_addr, const std::size_t size) {
-    size_t page_index = src_addr >> page_bits;
-    size_t subbits = src_addr & page_mask;
-    if ((static_cast<size_t>(tracked_entries[page_index].continuity_tracker+1) << page_bits) >= size + subbits) {
-        return GetPointer<u8>(src_addr);
+    const size_t page_index = src_addr >> page_bits;
+    if (!tracked_entries.IsCommittedPage(page_index)) [[unlikely]] {
+        return nullptr;
+    }
+    const auto& entry = tracked_entries.GetUnchecked(page_index);
+    const size_t subbits = src_addr & page_mask;
+    if ((static_cast<size_t>(entry.continuity_tracker + 1) << page_bits) >= size + subbits) {
+        const u32 phys_addr = entry.compressed_physical_ptr;
+        if (phys_addr == 0) [[unlikely]] {
+            return nullptr;
+        }
+        return GetPointerFromRaw<u8>((PAddr(phys_addr - 1) << page_bits) + subbits);
     }
     return nullptr;
 }
 
 template <typename Traits>
 const u8* DeviceMemoryManager<Traits>::GetSpan(const DAddr src_addr, const std::size_t size) const {
-    size_t page_index = src_addr >> page_bits;
-    size_t subbits = src_addr & page_mask;
-    if ((static_cast<size_t>(tracked_entries[page_index].continuity_tracker+1) << page_bits) >= size + subbits) {
-        return GetPointer<u8>(src_addr);
+    const size_t page_index = src_addr >> page_bits;
+    if (!tracked_entries.IsCommittedPage(page_index)) [[unlikely]] {
+        return nullptr;
+    }
+    const auto& entry = tracked_entries.GetUnchecked(page_index);
+    const size_t subbits = src_addr & page_mask;
+    if ((static_cast<size_t>(entry.continuity_tracker + 1) << page_bits) >= size + subbits) {
+        const u32 phys_addr = entry.compressed_physical_ptr;
+        if (phys_addr == 0) [[unlikely]] {
+            return nullptr;
+        }
+        return GetPointerFromRaw<u8>((PAddr(phys_addr - 1) << page_bits) + subbits);
     }
     return nullptr;
 }
@@ -503,28 +530,6 @@ void DeviceMemoryManager<Traits>::InnerGatherDeviceAddresses(Common::ScratchBuff
     }
     buffer.resize(1);
     buffer[0] = backing;
-}
-
-template <typename Traits>
-template <typename T>
-T* DeviceMemoryManager<Traits>::GetPointer(DAddr address) {
-    const size_t index = address >> Memory::LICHII_PAGEBITS;
-    const size_t offset = address & Memory::LICHII_PAGEMASK;
-    auto phys_addr = tracked_entries[index].compressed_physical_ptr;
-    if (phys_addr == 0) [[unlikely]]
-        return nullptr;
-    return GetPointerFromRaw<T>((PAddr(phys_addr - 1) << Memory::LICHII_PAGEBITS) + offset);
-}
-
-template <typename Traits>
-template <typename T>
-const T* DeviceMemoryManager<Traits>::GetPointer(DAddr address) const {
-    const size_t index = address >> Memory::LICHII_PAGEBITS;
-    const size_t offset = address & Memory::LICHII_PAGEMASK;
-    auto phys_addr = tracked_entries[index].compressed_physical_ptr;
-    if (phys_addr == 0)
-        return nullptr;
-    return GetPointerFromRaw<T>((PAddr(phys_addr - 1) << Memory::LICHII_PAGEBITS) + offset);
 }
 
 template <typename Traits>
@@ -549,7 +554,7 @@ void DeviceMemoryManager<Traits>::KeepWrites(DAddr address, size_t size) {
     const size_t last = (address + size - 1) >> Memory::LICHII_PAGEBITS;
     std::scoped_lock lk(kept_mutex);
     for (size_t page = first; page <= last; ++page) {
-        if (tracked_entries[page].compressed_physical_ptr == 0) {
+        if (GetCompressedPhysicalPtr(page) == 0) {
             kept_pages.try_emplace(page);
         }
     }
@@ -568,7 +573,7 @@ bool DeviceMemoryManager<Traits>::ReadKept(DAddr address, void* dest_pointer, si
         const size_t page = address >> Memory::LICHII_PAGEBITS;
         const size_t offset = address & Memory::LICHII_PAGEMASK;
         const size_t amount = (std::min<size_t>)(Memory::LICHII_PAGESIZE - offset, size);
-        if (const auto phys = tracked_entries[page].compressed_physical_ptr; phys != 0) {
+        if (const auto phys = GetCompressedPhysicalPtr(page); phys != 0) {
             handled = true; // mapped since the caller looked
             std::memcpy(dest, GetPointerFromRaw<u8>((PAddr(phys - 1) << Memory::LICHII_PAGEBITS) + offset),
                         amount);
@@ -601,7 +606,7 @@ bool DeviceMemoryManager<Traits>::WriteKept(DAddr address, const void* src_point
         const size_t page = address >> Memory::LICHII_PAGEBITS;
         const size_t offset = address & Memory::LICHII_PAGEMASK;
         const size_t amount = (std::min<size_t>)(Memory::LICHII_PAGESIZE - offset, size);
-        if (const auto phys = tracked_entries[page].compressed_physical_ptr; phys != 0) {
+        if (const auto phys = GetCompressedPhysicalPtr(page); phys != 0) {
             handled = true;
             std::memcpy(GetPointerFromRaw<u8>((PAddr(phys - 1) << Memory::LICHII_PAGEBITS) + offset), src,
                         amount);
@@ -625,11 +630,17 @@ void DeviceMemoryManager<Traits>::WalkBlock(DAddr addr, std::size_t size, auto o
     std::size_t page_index = addr >> Memory::LICHII_PAGEBITS;
     std::size_t page_offset = addr & Memory::LICHII_PAGEMASK;
     while (remaining_size) {
-        const auto phys_addr = tracked_entries[page_index].compressed_physical_ptr;
-        // An unmapped page says nothing about the pages after it: its run cannot be trusted, so
-        // only this page is handed to on_unmapped before the walk moves on.
-        const size_t next_pages =
-            phys_addr == 0 ? 1 : std::size_t(tracked_entries[page_index].continuity_tracker + 1);
+        u32 phys_addr = 0;
+        size_t next_pages = 1;
+        if (tracked_entries.IsCommittedPage(page_index)) [[likely]] {
+            const auto& entry = tracked_entries.GetUnchecked(page_index);
+            phys_addr = entry.compressed_physical_ptr;
+            // An unmapped page says nothing about the pages after it: its run cannot be trusted, so
+            // only this page is handed to on_unmapped before the walk moves on.
+            if (phys_addr != 0) [[likely]] {
+                next_pages = std::size_t(entry.continuity_tracker + 1);
+            }
+        }
         const std::size_t copy_amount = (std::min)((next_pages << Memory::LICHII_PAGEBITS) - page_offset, remaining_size);
         const auto current_vaddr = u64((page_index << Memory::LICHII_PAGEBITS) + page_offset);
         SCOPE_EXIT{
@@ -639,7 +650,7 @@ void DeviceMemoryManager<Traits>::WalkBlock(DAddr addr, std::size_t size, auto o
             remaining_size -= copy_amount;
         };
 
-        if (phys_addr == 0) {
+        if (phys_addr == 0) [[unlikely]] {
             on_unmapped(copy_amount, current_vaddr);
             continue;
         }
@@ -664,7 +675,7 @@ void DeviceMemoryManager<Traits>::ReadBlock(DAddr address, void* dest_pointer, s
         }
 
         const std::size_t page_index = address >> Memory::LICHII_PAGEBITS;
-        const auto phys_addr = tracked_entries[page_index].compressed_physical_ptr;
+        const auto phys_addr = GetCompressedPhysicalPtr(page_index);
         if (phys_addr != 0) {
             auto* const mem_ptr = GetPointerFromRaw<u8>((PAddr(phys_addr - 1) << Memory::LICHII_PAGEBITS));
             cache.slots[cache.cursor] = TranslationEntry{.guest_page = guest_page, .host_ptr = mem_ptr};
@@ -740,7 +751,7 @@ void DeviceMemoryManager<Traits>::ReadBlockUnsafe(DAddr address, void* dest_poin
         }
 
         const std::size_t page_index = address >> Memory::LICHII_PAGEBITS;
-        const auto phys_addr = tracked_entries[page_index].compressed_physical_ptr;
+        const auto phys_addr = GetCompressedPhysicalPtr(page_index);
         if (phys_addr != 0) {
             auto* const mem_ptr = GetPointerFromRaw<u8>((PAddr(phys_addr - 1) << Memory::LICHII_PAGEBITS));
             cache.slots[cache.cursor] = TranslationEntry{.guest_page = guest_page, .host_ptr = mem_ptr};
@@ -823,20 +834,33 @@ void DeviceMemoryManager<Traits>::UnregisterProcess(Asid asid) {
     live_process_count.fetch_sub(1, std::memory_order_release);
 }
 
+namespace dmm_detail {
+inline thread_local u64 t_touched_tracked_stripes{0};
+} // namespace dmm_detail
+
 template <typename Traits>
-void DeviceMemoryManager<Traits>::UpdatePagesCachedCountNoLock(DAddr addr, size_t size, s32 delta) {
+bool DeviceMemoryManager<Traits>::UpdatePagesCachedCountNoLock(DAddr addr, size_t size, s32 delta) {
+    if (size == 0) [[unlikely]] {
+        return false;
+    }
     u64 uncache_begin = 0;
     u64 cache_begin = 0;
     u64 uncache_bytes = 0;
     u64 cache_bytes = 0;
+    u64 touched_stripes = 0;
     const auto MarkRegionCaching = &DeviceMemoryManager<Traits>::DeviceMethods::MarkRegionCaching;
 
-    std::atomic_thread_fence(std::memory_order_acquire);
     const size_t page_end = Common::DivCeil(addr + size, Memory::LICHII_PAGESIZE);
     size_t page = addr >> Memory::LICHII_PAGEBITS;
-    auto [asid, base_vaddress] = ExtractCPUBacking(page);
-    auto* memory_device_inter =
-        asid.id < registered_processes.size() ? registered_processes[asid.id] : nullptr;
+    if (page >= page_end) [[unlikely]] {
+        return false;
+    }
+    static_assert(std::has_single_bit(sizeof(TrackedEntry)));
+    const size_t entries_per_host_page = Common::HostPageSize / sizeof(TrackedEntry);
+    const size_t chunk_mask = entries_per_host_page - 1;
+
+    Asid asid{~size_t{0}};
+    Memory::Memory* memory_device_inter = nullptr;
     const auto release_pending = [&] {
         if (uncache_bytes > 0) {
             if (memory_device_inter != nullptr) {
@@ -853,72 +877,98 @@ void DeviceMemoryManager<Traits>::UpdatePagesCachedCountNoLock(DAddr addr, size_
             cache_bytes = 0;
         }
     };
-    size_t old_vpage = (base_vaddress >> Memory::LICHII_PAGEBITS) - 1;
-    for (; page != page_end; ++page) {
-        CounterAtomicType& count = cached_pages->at(page >> subentries_shift).Count(page);
-        auto [asid_2, vpage] = ExtractCPUBacking(page);
-        vpage >>= Memory::LICHII_PAGEBITS;
-
-        if (vpage == 0) [[unlikely]] {
+    size_t old_vpage = ~size_t{0};
+    while (page < page_end) {
+        const size_t chunk_end = (std::min)(page_end, (page | chunk_mask) + 1);
+        if (!tracked_entries.IsCommittedPage(page)) [[unlikely]] {
             release_pending();
+            page = chunk_end;
             continue;
         }
+        for (; page < chunk_end; ++page) {
+            CounterType& count = (*cached_pages)[page >> subentries_shift].Count(page);
+            auto [asid_2, vpage] = ExtractCPUBackingUnchecked(page);
+            vpage >>= Memory::LICHII_PAGEBITS;
 
-        if (asid.id != asid_2.id) [[unlikely]] {
-            release_pending();
-            asid = asid_2;
-            memory_device_inter =
-                asid_2.id < registered_processes.size() ? registered_processes[asid_2.id] : nullptr;
-        }
-
-        if (vpage != old_vpage + 1) [[unlikely]] {
-            release_pending();
-        }
-
-        old_vpage = vpage;
-
-        // Adds or subtracts 1, as count is a unsigned 8-bit value
-        count.fetch_add(static_cast<CounterType>(delta), std::memory_order_release);
-
-        // Assume delta is either -1 or 1
-        if (count.load(std::memory_order::relaxed) == 0) {
-            if (uncache_bytes == 0) {
-                uncache_begin = vpage;
+            if (vpage == 0) [[unlikely]] {
+                release_pending();
+                continue;
             }
-            uncache_bytes += Memory::LICHII_PAGESIZE;
-        } else if (uncache_bytes > 0) {
-            if (memory_device_inter != nullptr) {
-                MarkRegionCaching(memory_device_inter, uncache_begin << Memory::LICHII_PAGEBITS,
-                                  uncache_bytes, false);
+
+            if (asid.id != asid_2.id) [[unlikely]] {
+                release_pending();
+                asid = asid_2;
+                memory_device_inter =
+                    asid_2.id < registered_processes.size() ? registered_processes[asid_2.id] : nullptr;
             }
-            uncache_bytes = 0;
-        }
-        if (count.load(std::memory_order::relaxed) == 1 && delta > 0) {
-            if (cache_bytes == 0) {
-                cache_begin = vpage;
+
+            if (vpage != old_vpage + 1) [[unlikely]] {
+                release_pending();
             }
-            cache_bytes += Memory::LICHII_PAGESIZE;
-        } else if (cache_bytes > 0) {
-            if (memory_device_inter != nullptr) {
-                MarkRegionCaching(memory_device_inter, cache_begin << Memory::LICHII_PAGEBITS,
-                                  cache_bytes, true);
+
+            old_vpage = vpage;
+
+            // Adds or subtracts 1, as count is an unsigned 8-bit value.
+            // Protected exclusively by ScopedCounterStripes (256 KiB = 64 bytes per stripe).
+            const CounterType next = static_cast<CounterType>(count + static_cast<CounterType>(delta));
+            count = next;
+            if (delta > 0) {
+                // Any positive count update (including 1 -> 2 when a deferred -1 is in flight or
+                // two caches overlap on the page) must bump this vpage's tracked generation stripe
+                // so NoteStoredWrite never misses a re-tracked page before a concurrent store lands.
+                touched_stripes |= (u64{1} << TrackedGenerationStripeForVPage(vpage));
             }
-            cache_bytes = 0;
+
+            // Assume delta is either -1 or 1
+            if (next == 0) {
+                if (uncache_bytes == 0) {
+                    uncache_begin = vpage;
+                }
+                uncache_bytes += Memory::LICHII_PAGESIZE;
+            } else if (uncache_bytes > 0) {
+                if (memory_device_inter != nullptr) {
+                    MarkRegionCaching(memory_device_inter, uncache_begin << Memory::LICHII_PAGEBITS,
+                                      uncache_bytes, false);
+                }
+                uncache_bytes = 0;
+            }
+            if (next == 1 && delta > 0) {
+                if (cache_bytes == 0) {
+                    cache_begin = vpage;
+                }
+                cache_bytes += Memory::LICHII_PAGESIZE;
+            } else if (cache_bytes > 0) {
+                if (memory_device_inter != nullptr) {
+                    MarkRegionCaching(memory_device_inter, cache_begin << Memory::LICHII_PAGEBITS,
+                                      cache_bytes, true);
+                }
+                cache_bytes = 0;
+            }
         }
     }
     release_pending();
-    if (delta > 0) {
-        // Before the caller reads the pages' guest memory: a CPU write whose check after its
-        // store (NoteStoredWrite) doesn't see this bump stored its bytes before that read.
-        g_pages_tracked_generation.fetch_add(1, std::memory_order_seq_cst);
-        std::atomic_thread_fence(std::memory_order_seq_cst);
+    if (touched_stripes != 0) {
+        dmm_detail::t_touched_tracked_stripes |= touched_stripes;
     }
+    return touched_stripes != 0;
 }
 
 template <typename Traits>
 void DeviceMemoryManager<Traits>::UpdatePagesCachedCount(DAddr addr, size_t size, s32 delta) {
-    Common::ScopedRangeLock lk(counter_guard, addr, size);
-    UpdatePagesCachedCountNoLock(addr, size, delta);
+    const u64 prev_stripes = dmm_detail::t_touched_tracked_stripes;
+    dmm_detail::t_touched_tracked_stripes = 0;
+    bool any_cached = false;
+    {
+        ScopedCounterStripes lk(counter_stripes, addr, size);
+        any_cached = UpdatePagesCachedCountNoLock(addr, size, delta);
+    }
+    const u64 touched_stripes = dmm_detail::t_touched_tracked_stripes;
+    dmm_detail::t_touched_tracked_stripes = prev_stripes;
+    if (delta > 0 && any_cached) {
+        // Before the caller reads the pages' guest memory: a CPU write whose check after its
+        // store (NoteStoredWrite) doesn't see this bump stored its bytes before that read.
+        BumpTrackedPageGenerationStripes(touched_stripes);
+    }
 }
 
 template <typename Traits>
@@ -926,6 +976,91 @@ void DeviceMemoryManager<Traits>::UpdatePagesCachedBatch(std::span<const std::pa
     if (ranges.empty()) {
         return;
     }
+    if (ranges.size() == 1) [[likely]] {
+        const auto [addr, size] = ranges[0];
+        if (size == 0) [[unlikely]] {
+            return;
+        }
+        const size_t first_page = addr >> Memory::LICHII_PAGEBITS;
+        const size_t last_page = (addr + size - 1) >> Memory::LICHII_PAGEBITS;
+        if (first_page == last_page) [[likely]] {
+            const size_t stripe_idx =
+                (first_page >> COUNTER_STRIPE_PAGE_SHIFT) & (NUM_COUNTER_STRIPES - 1);
+            bool any_cached = false;
+            size_t touched_vpage = 0;
+            {
+                std::scoped_lock lk{counter_stripes[stripe_idx].mutex};
+                if (tracked_entries.IsCommittedPage(first_page)) [[likely]] {
+                    auto [asid, vaddr] = ExtractCPUBackingUnchecked(first_page);
+                    const size_t vpage = vaddr >> Memory::LICHII_PAGEBITS;
+                    if (vpage != 0) [[likely]] {
+                        CounterType& count =
+                            (*cached_pages)[first_page >> subentries_shift].Count(first_page);
+                        const CounterType next =
+                            static_cast<CounterType>(count + static_cast<CounterType>(delta));
+                        count = next;
+                        if (delta > 0) {
+                            any_cached = true;
+                            touched_vpage = vpage;
+                        }
+                        if (next == 0 || (next == 1 && delta > 0)) [[likely]] {
+                            if (auto* iface = asid.id < registered_processes.size()
+                                                  ? registered_processes[asid.id]
+                                                  : nullptr;
+                                iface != nullptr) [[likely]] {
+                                DeviceMethods::MarkRegionCaching(
+                                    iface, vpage << Memory::LICHII_PAGEBITS,
+                                    Memory::LICHII_PAGESIZE, next != 0);
+                            }
+                        }
+                    }
+                }
+            }
+            if (delta > 0 && any_cached) {
+                BumpTrackedPageGenerationForVPage(touched_vpage);
+            }
+            return;
+        }
+    }
+    const auto apply_sorted_ranges = [&](std::span<const std::pair<DAddr, size_t>> sorted_ranges) {
+        const u64 prev_stripes = dmm_detail::t_touched_tracked_stripes;
+        dmm_detail::t_touched_tracked_stripes = 0;
+        s32 held_stripe = -1;
+        const auto release_held = [&] {
+            if (held_stripe >= 0) {
+                counter_stripes[static_cast<size_t>(held_stripe)].mutex.unlock();
+                held_stripe = -1;
+            }
+        };
+        SCOPE_EXIT {
+            release_held();
+            dmm_detail::t_touched_tracked_stripes = prev_stripes;
+        };
+        for (const auto& [addr, size] : sorted_ranges) {
+            if (size == 0) [[unlikely]] {
+                continue;
+            }
+            const size_t first_page = addr >> page_bits;
+            const size_t last_page = (addr + size - 1) >> page_bits;
+            const size_t first_stripe = first_page >> COUNTER_STRIPE_PAGE_SHIFT;
+            const size_t last_stripe = last_page >> COUNTER_STRIPE_PAGE_SHIFT;
+            if (first_stripe == last_stripe) [[likely]] {
+                const s32 stripe_idx =
+                    static_cast<s32>(first_stripe & (NUM_COUNTER_STRIPES - 1));
+                if (stripe_idx != held_stripe) {
+                    release_held();
+                    counter_stripes[static_cast<size_t>(stripe_idx)].mutex.lock();
+                    held_stripe = stripe_idx;
+                }
+                (void)UpdatePagesCachedCountNoLock(addr, size, delta);
+            } else {
+                release_held();
+                ScopedCounterStripes lk(counter_stripes, addr, size);
+                (void)UpdatePagesCachedCountNoLock(addr, size, delta);
+            }
+        }
+        return dmm_detail::t_touched_tracked_stripes;
+    };
     // Runs already sorted with gaps between them (the buffer tracker's) are what the sort and
     // merge below would produce: use them as they are instead of two heap copies.
     const bool separated =
@@ -933,12 +1068,9 @@ void DeviceMemoryManager<Traits>::UpdatePagesCachedBatch(std::span<const std::pa
             return a.first > b.first || a.first + a.second >= b.first;
         }) == ranges.end();
     if (separated && !VideoCommon::Nx2Perf::Slow(VideoCommon::Nx2Perf::Site::DeviceSeparated)) {
-        const DAddr lock_begin = ranges.front().first;
-        const DAddr lock_end = ranges.back().first + ranges.back().second;
-        Common::ScopedRangeLock lk(counter_guard, lock_begin,
-                                   static_cast<size_t>(lock_end - lock_begin));
-        for (const auto& [addr, size] : ranges) {
-            UpdatePagesCachedCountNoLock(addr, size, delta);
+        const u64 touched_stripes = apply_sorted_ranges(ranges);
+        if (delta > 0 && touched_stripes != 0) {
+            BumpTrackedPageGenerationStripes(touched_stripes);
         }
         return;
     }
@@ -973,12 +1105,9 @@ void DeviceMemoryManager<Traits>::UpdatePagesCachedBatch(std::span<const std::pa
         }
     }
 
-    const DAddr lock_begin = coalesced.front().first;
-    const DAddr lock_end = coalesced.back().first + coalesced.back().second;
-    Common::ScopedRangeLock lk(counter_guard, lock_begin, static_cast<size_t>(lock_end - lock_begin));
-
-    for (const auto& [addr, size] : coalesced) {
-        UpdatePagesCachedCountNoLock(addr, size, delta);
+    const u64 touched_stripes = apply_sorted_ranges(coalesced);
+    if (delta > 0 && touched_stripes != 0) {
+        BumpTrackedPageGenerationStripes(touched_stripes);
     }
 }
 

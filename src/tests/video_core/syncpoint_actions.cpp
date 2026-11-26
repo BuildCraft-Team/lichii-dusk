@@ -11,6 +11,30 @@
 
 using Tegra::Host1x::SyncpointManager;
 
+TEST_CASE("Timed guest syncpoint waits finish at publication despite a pending action",
+          "[video_core][syncpoint_actions]") {
+    using Clock = std::chrono::steady_clock;
+    using namespace std::chrono_literals;
+    SyncpointManager manager;
+    manager.IncrementGuest(0);
+    manager.IncrementHost(0);
+    manager.IncrementHost(0);
+    manager.IncrementGuest(1);
+    manager.IncrementGuest(1);
+    REQUIRE_FALSE(manager.WaitGuestUntil(0, 2, Clock::now() + 1ms));
+
+    std::atomic<bool> release_action{false};
+    manager.RegisterGuestAction(0, 2, [&] { release_action.wait(false); });
+    std::jthread publisher([&] { manager.IncrementGuest(0); });
+    const bool reached = manager.WaitGuestUntil(0, 2, Clock::now() + 2s);
+    release_action.store(true);
+    release_action.notify_one();
+    publisher.join();
+
+    REQUIRE(reached);
+    REQUIRE(manager.WaitGuestUntil(0, 2, Clock::now()));
+}
+
 TEST_CASE("Already reached syncpoints run actions immediately with a zero handle",
           "[video_core][syncpoint_actions]") {
     SyncpointManager manager;

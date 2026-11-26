@@ -19,8 +19,9 @@
 #include "common/common_types.h"
 #include "common/range_mutex.h"
 #include "common/scratch_buffer.h"
-#include "common/thread_worker.h"
 #include "common/sparse_large_vector.h"
+#include "common/thread.h"
+#include "common/thread_worker.h"
 
 namespace Core {
 
@@ -33,13 +34,6 @@ class DeviceMemory;
 namespace Memory {
 class Memory;
 }
-
-/// Bumped each time pages become tracked again (UpdatePagesCachedCount with a positive delta):
-/// a cache takes the CPU's writes there and treats the pages as clean from then on. A CPU write
-/// marks its page before storing its bytes (Memory::Write), so a cache that tracks the page
-/// again in between can take the old bytes for the new ones; a write that sees this change after
-/// its store marks the page again (NoteStoredWrite in memory.cpp).
-inline std::atomic<u64> g_pages_tracked_generation{};
 
 template <typename DTraits>
 struct DeviceMemoryManagerAllocator;
@@ -99,10 +93,22 @@ public:
 
     // Write / Read
     template <typename T>
-    T* GetPointer(DAddr address);
+    T* GetPointer(DAddr address) {
+        const u32 phys_addr = GetCompressedPhysicalPtr(address >> page_bits);
+        if (phys_addr == 0) [[unlikely]] {
+            return nullptr;
+        }
+        return GetPointerFromRaw<T>((PAddr(phys_addr - 1) << page_bits) + (address & page_mask));
+    }
 
     template <typename T>
-    const T* GetPointer(DAddr address) const;
+    const T* GetPointer(DAddr address) const {
+        const u32 phys_addr = GetCompressedPhysicalPtr(address >> page_bits);
+        if (phys_addr == 0) [[unlikely]] {
+            return nullptr;
+        }
+        return GetPointerFromRaw<T>((PAddr(phys_addr - 1) << page_bits) + (address & page_mask));
+    }
 
     template <typename Func>
     void ApplyOpOnPAddr(PAddr address, Common::ScratchBuffer<u32>& buffer, Func&& operation) {
@@ -131,9 +137,9 @@ public:
     }
 
     PAddr GetPhysicalRawAddressFromDAddr(DAddr address) const {
-        PAddr subbits = PAddr(address & page_mask);
-        auto paddr = tracked_entries[(address >> page_bits)].compressed_physical_ptr;
-        if (paddr == 0) {
+        const PAddr subbits = PAddr(address & page_mask);
+        const u32 paddr = GetCompressedPhysicalPtr(address >> page_bits);
+        if (paddr == 0) [[unlikely]] {
             return 0;
         }
         return (PAddr(paddr - 1) << page_bits) + subbits;
@@ -180,11 +186,17 @@ public:
     /// applied their count changes (RasterizerVulkan::OnCPUWrite). Unmap waits for every holder
     /// after invalidating the range: a change applied once the page has no backing is lost, and
     /// the page would keep its count and never be protected again.
+    static size_t DeferredUpdateShard() noexcept {
+        static std::atomic<size_t> next_shard{0};
+        thread_local const size_t shard = next_shard.fetch_add(1, std::memory_order_relaxed) & 7U;
+        return shard;
+    }
+
     void BeginDeferredCachedUpdates() {
-        deferred_cached_updates.fetch_add(1, std::memory_order_relaxed);
+        deferred_cached_updates[DeferredUpdateShard()].count.fetch_add(1, std::memory_order_relaxed);
     }
     void EndDeferredCachedUpdates() {
-        deferred_cached_updates.fetch_sub(1, std::memory_order_release);
+        deferred_cached_updates[DeferredUpdateShard()].count.fetch_sub(1, std::memory_order_release);
     }
 
     /// Traps the next guest CPU read of these pages, to learn which GPU writes the CPU reads.
@@ -218,7 +230,72 @@ private:
     }
 
     // Internal helper that performs the update assuming the caller already holds the necessary lock.
-    void UpdatePagesCachedCountNoLock(DAddr addr, size_t size, s32 delta);
+    // Returns true if any mapped page received a positive count update (delta > 0).
+    bool UpdatePagesCachedCountNoLock(DAddr addr, size_t size, s32 delta);
+
+    static constexpr size_t NUM_COUNTER_STRIPES = 256;
+    static constexpr size_t COUNTER_STRIPE_PAGE_SHIFT = 6; // 256 KiB (1 cache line of counters) per stripe
+    struct alignas(64) CounterStripe {
+        Common::NativeMutex mutex;
+    };
+    struct alignas(64) DeferredUpdateCounter {
+        std::atomic<u32> count{};
+    };
+    class ScopedCounterStripes final {
+    public:
+        ScopedCounterStripes(std::array<CounterStripe, NUM_COUNTER_STRIPES>& stripes_, DAddr addr,
+                             size_t size)
+            : stripes{stripes_} {
+            if (size == 0) {
+                return;
+            }
+            const size_t first_page = addr >> page_bits;
+            const size_t last_page = (addr + size - 1) >> page_bits;
+            const size_t first_stripe = (first_page >> COUNTER_STRIPE_PAGE_SHIFT);
+            const size_t last_stripe = (last_page >> COUNTER_STRIPE_PAGE_SHIFT);
+            const size_t stripe_span = last_stripe - first_stripe + 1;
+            if (stripe_span == 1) [[likely]] {
+                single_idx = static_cast<s32>(first_stripe & (NUM_COUNTER_STRIPES - 1));
+                stripes[static_cast<size_t>(single_idx)].mutex.lock();
+                return;
+            }
+            if (stripe_span >= NUM_COUNTER_STRIPES) {
+                mask.fill(~u64{0});
+            } else {
+                for (size_t s = first_stripe; s <= last_stripe; ++s) {
+                    const size_t idx = s & (NUM_COUNTER_STRIPES - 1);
+                    mask[idx >> 6] |= u64{1} << (idx & 63);
+                }
+            }
+            for (size_t w = 0; w < 4; ++w) {
+                u64 bits = mask[w];
+                while (bits != 0) {
+                    const unsigned bit = static_cast<unsigned>(std::countr_zero(bits));
+                    stripes[(w << 6) | bit].mutex.lock();
+                    bits &= bits - 1;
+                }
+            }
+        }
+        ~ScopedCounterStripes() {
+            if (single_idx >= 0) [[likely]] {
+                stripes[static_cast<size_t>(single_idx)].mutex.unlock();
+                return;
+            }
+            for (size_t w = 4; w-- > 0;) {
+                u64 bits = mask[w];
+                while (bits != 0) {
+                    const unsigned bit = 63U - static_cast<unsigned>(std::countl_zero(bits));
+                    stripes[(w << 6) | bit].mutex.unlock();
+                    bits &= ~(u64{1} << bit);
+                }
+            }
+        }
+
+    private:
+        std::array<CounterStripe, NUM_COUNTER_STRIPES>& stripes;
+        s32 single_idx{-1};
+        std::array<u64, 4> mask{};
+    };
 
 private:
     static constexpr size_t device_virtual_bits = Traits::device_virtual_bits;
@@ -228,10 +305,56 @@ private:
     static constexpr size_t page_bits = 12;
     static constexpr size_t page_size = 1ULL << page_bits;
     static constexpr size_t page_mask = page_size - 1ULL;
+    static constexpr size_t PHYS_PAGE_BITS =
+        device_virtual_bits > page_bits ? (device_virtual_bits - page_bits) : 0;
+    static constexpr bool USE_PHYS_L1_L2 =
+        (device_virtual_bits > page_bits) && (device_virtual_bits <= 36);
+    static constexpr size_t PHYS_L2_BITS =
+        USE_PHYS_L1_L2 ? (PHYS_PAGE_BITS > 14 ? 14 : PHYS_PAGE_BITS) : 0;
+    static constexpr size_t PHYS_L2_SIZE = size_t{1} << PHYS_L2_BITS;
+    static constexpr size_t PHYS_L2_MASK = PHYS_L2_SIZE - 1;
+    static constexpr size_t PHYS_L1_COUNT =
+        USE_PHYS_L1_L2 ? (size_t{1} << (PHYS_PAGE_BITS - PHYS_L2_BITS)) : 1;
     static constexpr u32 physical_address_base = 1U << page_bits;
     static constexpr u32 MULTI_FLAG_BITS = 31;
     static constexpr u32 MULTI_FLAG = 1U << MULTI_FLAG_BITS;
     static constexpr u32 MULTI_MASK = ~MULTI_FLAG;
+
+    [[nodiscard]] u32 GetCompressedPhysicalPtr(size_t page) const noexcept {
+        if constexpr (USE_PHYS_L1_L2) {
+            const size_t l1 = page >> PHYS_L2_BITS;
+            if (l1 >= PHYS_L1_COUNT) [[unlikely]] {
+                return 0;
+            }
+            const std::atomic<u32>* const l2 = phys_l1[l1].load(std::memory_order_acquire);
+            if (l2 == nullptr) [[unlikely]] {
+                return 0;
+            }
+            return l2[page & PHYS_L2_MASK].load(std::memory_order_acquire);
+        } else {
+            return tracked_entries[page].compressed_physical_ptr;
+        }
+    }
+
+    void SetCompressedPhysicalPtrLocked(size_t page, u32 phys_addr) {
+        if constexpr (USE_PHYS_L1_L2) {
+            const size_t l1 = page >> PHYS_L2_BITS;
+            if (l1 >= PHYS_L1_COUNT) [[unlikely]] {
+                return;
+            }
+            std::atomic<u32>* l2 = phys_l1[l1].load(std::memory_order_relaxed);
+            if (l2 == nullptr) {
+                if (phys_addr == 0) {
+                    return;
+                }
+                auto block = std::make_unique<std::atomic<u32>[]>(PHYS_L2_SIZE);
+                l2 = block.get();
+                phys_l2_storage.push_back(std::move(block));
+                phys_l1[l1].store(l2, std::memory_order_release);
+            }
+            l2[page & PHYS_L2_MASK].store(phys_addr, std::memory_order_release);
+        }
+    }
 
     template <typename T>
     T* GetPointerFromRaw(PAddr addr) {
@@ -269,6 +392,11 @@ private:
     };
     Common::SparseLargeVector<u32> compressed_device_addr;
     Common::SparseLargeVector<TrackedEntry> tracked_entries;
+    /// Lock-free 2-level dense mirror of TrackedEntry::compressed_physical_ptr for GetPointer<T>:
+    /// 8 KiB L1 (1024 atomic pointers for 36-bit GPU VA) x 64 KiB L2 (16,384 u32s per 64 MiB VA).
+    /// Allocated lazily under mapping_guard; freed only in ~DeviceMemoryManager().
+    std::vector<std::unique_ptr<std::atomic<u32>[]>> phys_l2_storage{};
+    std::array<std::atomic<std::atomic<u32>*>, PHYS_L1_COUNT> phys_l1{};
     /// Asid.id + 1 of the process the last Map of each device page was attributed to; 0 when no
     /// mapping was recorded (also the value a never-committed page reads back as). Kept out of
     /// TrackedEntry so that struct's element size stays a divisor of the host page size, which
@@ -292,11 +420,19 @@ private:
     static constexpr size_t guest_mask = guest_as_size - 1ULL;
     static constexpr size_t asid_start_bit = guest_max_as_bits;
 
-    std::pair<Asid, VAddr> ExtractCPUBacking(size_t page_index) {
-        auto content = tracked_entries[page_index].cpu_backing_address;
+    static constexpr std::pair<Asid, VAddr> ExtractCPUBackingFromContent(VAddr content) noexcept {
         const VAddr address = content & guest_mask;
         const Asid asid{static_cast<size_t>(content >> asid_start_bit)};
         return std::make_pair(asid, address);
+    }
+
+    std::pair<Asid, VAddr> ExtractCPUBacking(size_t page_index) const noexcept {
+        return ExtractCPUBackingFromContent(tracked_entries[page_index].cpu_backing_address);
+    }
+
+    std::pair<Asid, VAddr> ExtractCPUBackingUnchecked(size_t page_index) const noexcept {
+        return ExtractCPUBackingFromContent(
+            tracked_entries.GetUnchecked(page_index).cpu_backing_address);
     }
 
     constexpr void InsertCPUBacking(size_t page_index, VAddr address, Asid asid) {
@@ -309,7 +445,6 @@ private:
     /// Bumped by Map and Unmap
     std::atomic<u64> translation_generation{next_generation_base.fetch_add(1ULL << 32)};
     using CounterType = u8;
-    using CounterAtomicType = std::atomic_uint8_t;
     static constexpr size_t subentries = 8 / sizeof(CounterType);
     static constexpr size_t subentries_mask = subentries - 1;
     static constexpr size_t subentries_shift =
@@ -318,16 +453,16 @@ private:
     public:
         CounterEntry() = default;
 
-        CounterAtomicType& Count(std::size_t page) {
+        CounterType& Count(std::size_t page) {
             return values[page & subentries_mask];
         }
 
-        const CounterAtomicType& Count(std::size_t page) const {
+        const CounterType& Count(std::size_t page) const {
             return values[page & subentries_mask];
         }
 
     private:
-        std::array<CounterAtomicType, subentries> values{};
+        std::array<CounterType, subentries> values{};
     };
     static_assert(sizeof(CounterEntry) == subentries * sizeof(CounterType),
                   "CounterEntry should be 8 bytes!");
@@ -336,12 +471,12 @@ private:
         (1ULL << (device_virtual_bits - page_bits)) / subentries;
     using CachedPages = std::array<CounterEntry, num_counter_entries>;
     std::unique_ptr<CachedPages> cached_pages;
-    Common::RangeMutex counter_guard;
-    std::mutex mapping_guard;
-    std::atomic<u32> deferred_cached_updates{};
+    std::array<CounterStripe, NUM_COUNTER_STRIPES> counter_stripes;
+    Common::NativeMutex mapping_guard;
+    std::array<DeferredUpdateCounter, 8> deferred_cached_updates{};
 
     /// Taken before mapping_guard. The pages KeepWrites keeps, by device page; null reads zero.
-    std::mutex kept_mutex;
+    Common::NativeMutex kept_mutex;
     std::atomic<size_t> kept_count{};
     using KeptPage = std::array<u8, size_t{1} << page_bits>;
     std::unordered_map<size_t, std::unique_ptr<KeptPage>> kept_pages;

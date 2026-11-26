@@ -6,6 +6,7 @@
 #pragma once
 
 #include <cstddef>
+#include <cstring>
 #include <optional>
 
 #include <boost/container/small_vector.hpp>
@@ -132,6 +133,172 @@ inline void WriteDescriptorBuffer(const Device& device, const DescriptorBufferLa
                                  host + binding.offset + index * binding.stride);
         }
     }
+}
+
+/// Single-pass fused change-check + incremental host-RAM mirror update for descriptor buffers.
+/// Returns true if any descriptor entry changed (and updated `prev_payload` in place for changed
+/// entries); returns false when every entry matches `prev_payload` so the caller can reuse the
+/// previously uploaded GPU descriptor block with zero ring allocation or memcpy.
+inline bool UpdateDescriptorMirrorIncremental(const Device& device,
+                                              const DescriptorBufferLayout& layout,
+                                              const DescriptorUpdateEntry* payload,
+                                              DescriptorUpdateEntry* prev_payload, bool has_prev,
+                                              bool skip_images, u8* mirror) {
+    if (!has_prev) [[unlikely]] {
+        size_t total = 0;
+        for (const DescriptorBufferBinding& binding : layout.bindings) {
+            total += binding.count;
+        }
+        WriteDescriptorBuffer(device, layout, payload, mirror);
+        if (total != 0) {
+            std::memcpy(prev_payload, payload, total * sizeof(DescriptorUpdateEntry));
+        }
+        return true;
+    }
+    const vk::Device& dev = device.GetLogical();
+    bool any_changed = false;
+    for (const DescriptorBufferBinding& binding : layout.bindings) {
+        if (skip_images && (binding.type == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER ||
+                            binding.type == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE)) {
+            payload += binding.count;
+            prev_payload += binding.count;
+            continue;
+        }
+        for (u32 index = 0; index < binding.count; ++index) {
+            const DescriptorUpdateEntry& entry = *(payload++);
+            DescriptorUpdateEntry& prev = *(prev_payload++);
+            if (DescriptorEntryEqual(entry, prev)) [[likely]] {
+                continue;
+            }
+            any_changed = true;
+            prev = entry;
+            const VkDescriptorAddressInfoEXT address_info{
+                .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_ADDRESS_INFO_EXT,
+                .pNext = nullptr,
+                .address = entry.address.address,
+                .range = entry.address.range,
+                .format = entry.address.format,
+            };
+            VkDescriptorGetInfoEXT get_info{
+                .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_GET_INFO_EXT,
+                .pNext = nullptr,
+                .type = binding.type,
+                .data{},
+            };
+            switch (binding.type) {
+            case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER:
+                get_info.data.pUniformBuffer = &address_info;
+                break;
+            case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER:
+                get_info.data.pStorageBuffer = &address_info;
+                break;
+            case VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER:
+                get_info.data.pUniformTexelBuffer = &address_info;
+                break;
+            case VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER:
+                get_info.data.pStorageTexelBuffer = &address_info;
+                break;
+            case VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER:
+                get_info.data.pCombinedImageSampler = &entry.image;
+                break;
+            case VK_DESCRIPTOR_TYPE_STORAGE_IMAGE:
+                get_info.data.pStorageImage = &entry.image;
+                break;
+            default:
+                continue;
+            }
+            dev.GetDescriptorEXT(get_info, binding.stride,
+                                 mirror + binding.offset + index * binding.stride);
+        }
+    }
+    return any_changed;
+}
+
+/// Incrementally updates a host-RAM mirror of the pipeline's descriptor block, calling
+/// vkGetDescriptorEXT only for bindings whose active payload fields changed since `prev_payload`,
+/// then copies the full block sequentially into the write-combined GPU descriptor buffer (`host`).
+inline void WriteDescriptorBufferIncremental(const Device& device,
+                                             const DescriptorBufferLayout& layout,
+                                             const DescriptorUpdateEntry* payload,
+                                             const DescriptorUpdateEntry* prev_payload,
+                                             bool has_prev, u8* mirror, u8* host) {
+    if (!has_prev) {
+        WriteDescriptorBuffer(device, layout, payload, mirror);
+        std::memcpy(host, mirror, layout.size);
+        return;
+    }
+    const vk::Device& dev = device.GetLogical();
+    for (const DescriptorBufferBinding& binding : layout.bindings) {
+        for (u32 index = 0; index < binding.count; ++index) {
+            const DescriptorUpdateEntry& entry = *(payload++);
+            const DescriptorUpdateEntry& prev = *(prev_payload++);
+            switch (binding.type) {
+            case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER:
+            case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER:
+            case VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER:
+            case VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER:
+                if (entry.address.address == prev.address.address &&
+                    entry.address.range == prev.address.range &&
+                    entry.address.format == prev.address.format) {
+                    continue;
+                }
+                break;
+            case VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER:
+                if (entry.image.sampler == prev.image.sampler &&
+                    entry.image.imageView == prev.image.imageView &&
+                    entry.image.imageLayout == prev.image.imageLayout) {
+                    continue;
+                }
+                break;
+            case VK_DESCRIPTOR_TYPE_STORAGE_IMAGE:
+                if (entry.image.imageView == prev.image.imageView &&
+                    entry.image.imageLayout == prev.image.imageLayout) {
+                    continue;
+                }
+                break;
+            default:
+                continue;
+            }
+            const VkDescriptorAddressInfoEXT address_info{
+                .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_ADDRESS_INFO_EXT,
+                .pNext = nullptr,
+                .address = entry.address.address,
+                .range = entry.address.range,
+                .format = entry.address.format,
+            };
+            VkDescriptorGetInfoEXT get_info{
+                .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_GET_INFO_EXT,
+                .pNext = nullptr,
+                .type = binding.type,
+                .data{},
+            };
+            switch (binding.type) {
+            case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER:
+                get_info.data.pUniformBuffer = &address_info;
+                break;
+            case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER:
+                get_info.data.pStorageBuffer = &address_info;
+                break;
+            case VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER:
+                get_info.data.pUniformTexelBuffer = &address_info;
+                break;
+            case VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER:
+                get_info.data.pStorageTexelBuffer = &address_info;
+                break;
+            case VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER:
+                get_info.data.pCombinedImageSampler = &entry.image;
+                break;
+            case VK_DESCRIPTOR_TYPE_STORAGE_IMAGE:
+                get_info.data.pStorageImage = &entry.image;
+                break;
+            default:
+                continue;
+            }
+            dev.GetDescriptorEXT(get_info, binding.stride,
+                                 mirror + binding.offset + index * binding.stride);
+        }
+    }
+    std::memcpy(host, mirror, layout.size);
 }
 
 [[nodiscard]] inline u32 NumDescriptorEntries(const Shader::Info& info) {
@@ -444,6 +611,9 @@ inline void PushImageDescriptors(TextureCache& texture_cache,
     const u32 num_image_buffers = Shader::NumDescriptors(info.image_buffer_descriptors);
     views += num_texture_buffers;
     views += num_image_buffers;
+    bool has_last_sampler = false;
+    VideoCommon::SamplerId last_sampler_id{};
+    Sampler* last_sampler = nullptr;
     for (const auto& desc : info.texture_descriptors) {
         bool is_rescaled{};
         for (u32 index = 0; index < desc.count; ++index) {
@@ -460,11 +630,14 @@ inline void PushImageDescriptors(TextureCache& texture_cache,
                 const VkImageView null_image_view{texture_cache.GetImageView(VideoCommon::NULL_IMAGE_VIEW_ID).Handle(desc.type)};
                 if (null_image_view != VK_NULL_HANDLE) vk_image_view = null_image_view;
             }
-            Sampler& sampler{texture_cache.GetSampler(sampler_id)};
-            guest_descriptor_queue.AddSampledImage(vk_image_view,
-                                                   sampler.HandleFor(image_view, desc.is_depth));
-            const bool element_rescaled{texture_cache.IsRescaling(image_view)};
-            is_rescaled |= element_rescaled;
+            if (!has_last_sampler || sampler_id != last_sampler_id) {
+                last_sampler_id = sampler_id;
+                last_sampler = &texture_cache.GetSamplerUnchecked(sampler_id);
+                has_last_sampler = true;
+            }
+            guest_descriptor_queue.AddSampledImage(
+                vk_image_view, last_sampler->HandleFor(image_view, desc.is_depth));
+            is_rescaled |= True(image_view.flags & VideoCommon::ImageViewFlagBits::Rescaled);
         }
         rescaling.PushTexture(is_rescaled);
     }
@@ -479,8 +652,7 @@ inline void PushImageDescriptors(TextureCache& texture_cache,
                 texture_cache.MarkStorageWrite(image_view_id);
             }
             guest_descriptor_queue.AddImage(vk_image_view);
-            const bool element_rescaled{texture_cache.IsRescaling(image_view)};
-            is_rescaled |= element_rescaled;
+            is_rescaled |= True(image_view.flags & VideoCommon::ImageViewFlagBits::Rescaled);
         }
         rescaling.PushImage(is_rescaled);
     }

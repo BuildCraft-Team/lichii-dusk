@@ -1,6 +1,8 @@
 // SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+#include "video_core/vulkan_common/streamline_build.h"
+
 #ifdef EGLANTINE_STREAMLINE
 
 #include "common/httplib.h"

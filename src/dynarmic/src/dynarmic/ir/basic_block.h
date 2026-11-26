@@ -155,6 +155,8 @@ public:
     LocationDescriptor end_location;
     /// Conditional to pass in order to execute this block
     Cond cond = Cond::AL;
+    /// True when direct-target same-page lookahead proved NZCV is overwritten before any read.
+    bool dead_nzcv_at_exit = false;
     /// Terminal instruction of this block.
     Term::Terminal terminal = std::monostate{};
     /// Number of cycles this block takes to execute if the conditional fails.

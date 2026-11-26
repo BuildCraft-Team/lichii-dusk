@@ -44,6 +44,9 @@ enum class Site : std::uint32_t {
     Unswizzle,              // texture_cache/util.cpp worker unswizzle (verify: twice, compare)
     AsyncPipelinesSpirv,    // vk_pipeline_cache.cpp worker SPIR-V (verify: GPU-thread reference)
     InlineDefer,            // vk_rasterizer.cpp inline writes: deferred invalidation (not Verify)
+    RenderFollower,         // gpu_split.cpp: ordered recording of supported direct draws
+    BackSpin,               // gpu_split.cpp: cap the busy wait before parking the back
+    CleanManagers,          // memory_tracker_base.h: skip clean managers during large uploads
     Count,
 };
 
@@ -52,7 +55,7 @@ inline constexpr std::array<std::string_view, static_cast<std::size_t>(Site::Cou
     "storage_binding_cache", "usage_tracker",    "tracker_runs",    "device_separated",
     "method_fast",   "method_cb_batch",          "state_blocks",    "mapping_runs",
     "layout_size",   "submapped_range",          "index_rebind",    "unswizzle",
-    "async_pipelines_spirv", "inline_defer",
+    "async_pipelines_spirv", "inline_defer", "render_follower", "back_spin", "clean_managers",
 };
 static_assert([] {
     for (const std::string_view name : SiteNames) {

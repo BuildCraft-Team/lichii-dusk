@@ -41,55 +41,40 @@
 
 namespace Service::HID {
 
-// Updating period for each HID device.
-// Period time is obtained by measuring the number of samples in a second on HW using a homebrew
-// Correct npad_update_ns is 4ms this is overclocked to lower input lag
-constexpr auto npad_update_ns = std::chrono::nanoseconds{1 * 1000 * 1000};    // (1ms, 1000Hz)
-constexpr auto default_update_ns = std::chrono::nanoseconds{4 * 1000 * 1000}; // (4ms, 1000Hz)
-constexpr auto mouse_keyboard_update_ns = std::chrono::nanoseconds{8 * 1000 * 1000}; // (8ms, 125Hz)
-constexpr auto motion_update_ns = std::chrono::nanoseconds{5 * 1000 * 1000};         // (5ms, 200Hz)
+// Master coalesced HID update period (4ms, 250Hz HW NPad rate; mouse/keyboard 8ms, motion ~200Hz).
+constexpr auto npad_update_ns = std::chrono::nanoseconds{4 * 1000 * 1000};
 
 ResourceManager::ResourceManager(Core::System& system_,
                                  std::shared_ptr<HidFirmwareSettings> settings)
     : firmware_settings{settings}, system{system_}, service_context{system_, "hid"} {
     applet_resource = std::make_shared<AppletResource>(system);
 
-    // Register update callbacks
-    npad_update_event = Core::Timing::CreateEvent("HID::UpdatePadCallback",
-                                                  [this](s64 time, std::chrono::nanoseconds ns_late)
-                                                      -> std::optional<std::chrono::nanoseconds> {
-                                                      UpdateNpad(ns_late);
-                                                      return std::nullopt;
-                                                  });
-    default_update_event = Core::Timing::CreateEvent(
-        "HID::UpdateDefaultCallback",
+    // Register coalesced HID update callback (4 ms = 250 Hz master tick):
+    // - NPad, default controllers, and active touch screen run every tick (4 ms, 250 Hz)
+    // - Mouse/keyboard runs every 2nd tick (8 ms, 125 Hz)
+    // - Motion runs 4 out of every 5 ticks (200 Hz average, matching 5 ms delta_time)
+    npad_update_event = Core::Timing::CreateEvent(
+        "HID::UpdatePadCallback",
         [this](s64 time,
                std::chrono::nanoseconds ns_late) -> std::optional<std::chrono::nanoseconds> {
+            const u64 tick = hid_tick_count++;
+            UpdateNpad(ns_late);
             UpdateControllers(ns_late);
-            return std::nullopt;
-        });
-    mouse_keyboard_update_event = Core::Timing::CreateEvent(
-        "HID::UpdateMouseKeyboardCallback",
-        [this](s64 time,
-               std::chrono::nanoseconds ns_late) -> std::optional<std::chrono::nanoseconds> {
-            UpdateMouseKeyboard(ns_late);
-            return std::nullopt;
-        });
-    motion_update_event = Core::Timing::CreateEvent(
-        "HID::UpdateMotionCallback",
-        [this](s64 time,
-               std::chrono::nanoseconds ns_late) -> std::optional<std::chrono::nanoseconds> {
-            UpdateMotion(ns_late);
+            if ((tick & 1U) == 0) {
+                UpdateMouseKeyboard(ns_late);
+            }
+            if ((tick % 5U) != 4U) {
+                UpdateMotion(ns_late);
+            }
+            if (touch_resource && touch_resource->IsTimerActive()) {
+                touch_resource->OnTouchUpdate(time);
+            }
             return std::nullopt;
         });
 }
 
 ResourceManager::~ResourceManager() {
     system.CoreTiming().UnscheduleEvent(npad_update_event);
-    system.CoreTiming().UnscheduleEvent(default_update_event);
-    system.CoreTiming().UnscheduleEvent(mouse_keyboard_update_event);
-    system.CoreTiming().UnscheduleEvent(motion_update_event);
-    system.CoreTiming().UnscheduleEvent(touch_update_event);
     input_event->Finalize(system.Kernel());
 };
 
@@ -251,12 +236,6 @@ void ResourceManager::InitializeHidCommonSampler() {
     capture_button->SetAppletResource(applet_resource, &shared_mutex);
 
     system.CoreTiming().ScheduleLoopingEvent(npad_update_ns, npad_update_ns, npad_update_event);
-    system.CoreTiming().ScheduleLoopingEvent(default_update_ns, default_update_ns,
-                                             default_update_event);
-    system.CoreTiming().ScheduleLoopingEvent(mouse_keyboard_update_ns, mouse_keyboard_update_ns,
-                                             mouse_keyboard_update_event);
-    system.CoreTiming().ScheduleLoopingEvent(motion_update_ns, motion_update_ns,
-                                             motion_update_event);
 }
 
 void ResourceManager::InitializeTouchScreenSampler() {
@@ -266,19 +245,10 @@ void ResourceManager::InitializeTouchScreenSampler() {
     touch_screen = std::make_shared<TouchScreen>(touch_resource);
     gesture = std::make_shared<Gesture>(touch_resource);
 
-    touch_update_event = Core::Timing::CreateEvent(
-        "HID::TouchUpdateCallback",
-        [this](s64 time,
-               std::chrono::nanoseconds ns_late) -> std::optional<std::chrono::nanoseconds> {
-            touch_resource->OnTouchUpdate(time);
-            return std::nullopt;
-        });
-
     touch_resource->SetTouchDriver(touch_driver);
     touch_resource->SetAppletResource(applet_resource, &shared_mutex);
     touch_resource->SetInputEvent(input_event, &input_mutex);
     touch_resource->SetHandheldConfig(handheld_config);
-    touch_resource->SetTimerEvent(touch_update_event);
 }
 
 void ResourceManager::InitializeConsoleSixAxisSampler() {

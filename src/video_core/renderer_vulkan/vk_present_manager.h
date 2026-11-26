@@ -11,6 +11,7 @@
 #include <mutex>
 #include <boost/container/deque.hpp>
 
+#include "video_core/vulkan_common/streamline_build.h"
 #include "common/common_types.h"
 #include "common/polyfill_thread.h"
 #include "video_core/vulkan_common/vulkan_memory_allocator.h"

@@ -105,6 +105,7 @@ A32EmitX64::BlockDescriptor A32EmitX64::Emit(IR::Block& block) {
     code.EnableWriting();
     this->reg_alloc.Reset([this] {
         std::bitset<32> gprs{any_gpr};
+        gprs.reset(size_t(HostLoc::RBP));
         if (conf.fastmem_pointer)
             gprs.reset(size_t(HostLoc::R13));
         if (conf.page_table)

@@ -5,10 +5,13 @@
 
 #pragma once
 
+#include <algorithm>
+#include <bit>
 #include <climits>
 #include <unordered_map>
 #include <vector>
 
+#include "common/alignment.h"
 #include "common/common_types.h"
 
 #include "video_core/vulkan_common/vulkan_memory_allocator.h"
@@ -32,16 +35,46 @@ struct StagingBufferRef {
 class StagingBufferPool {
 public:
     static constexpr size_t NUM_SYNCS = 16;
+    static constexpr VkDeviceSize MAX_ALIGNMENT = 256;
 
     explicit StagingBufferPool(const Device& device, MemoryAllocator& memory_allocator,
                                Scheduler& scheduler);
     ~StagingBufferPool();
 
-    StagingBufferRef Request(size_t size, MemoryUsage usage, bool deferred = false);
+    [[nodiscard]]
+#if defined(__clang__) || defined(__GNUC__)
+    [[gnu::always_inline]] inline
+#elif defined(_MSC_VER)
+    __forceinline
+#endif
+    StagingBufferRef Request(size_t size, MemoryUsage usage, bool deferred = false) {
+        if (!deferred && usage == MemoryUsage::Upload) [[likely]] {
+            const size_t next = iterator + size;
+            if (next < region_end_limit) [[likely]] {
+                const size_t offset = iterator;
+                used_iterator = offset;
+                free_iterator = (std::max)(free_iterator, next);
+                iterator = Common::AlignUp(next, static_cast<size_t>(MAX_ALIGNMENT));
+                return StagingBufferRef{
+                    .buffer = stream_buffer_handle,
+                    .device_address = stream_buffer_address,
+                    .offset = static_cast<VkDeviceSize>(offset),
+                    .mapped_span = stream_pointer.subspan(offset, size),
+                    .usage{},
+                    .log2_level{},
+                    .index{},
+                };
+            }
+            if (size <= region_size) [[likely]] {
+                return GetStreamBufferSlow(size);
+            }
+        }
+        return GetStagingBuffer(size, usage, deferred);
+    }
     void FreeDeferred(StagingBufferRef& ref);
 
     [[nodiscard]] VkBuffer StreamBuf() const noexcept {
-        return *stream_buffer;
+        return stream_buffer_handle;
     }
 
     void TickFrame();
@@ -94,7 +127,7 @@ private:
     static constexpr size_t NUM_LEVELS = sizeof(size_t) * CHAR_BIT;
     using StagingBuffersCache = std::array<StagingBuffers, NUM_LEVELS>;
 
-    StagingBufferRef GetStreamBuffer(size_t size);
+    StagingBufferRef GetStreamBufferSlow(size_t size);
 
     bool AreRegionsActive(size_t region_begin, size_t region_end) const;
 
@@ -114,7 +147,11 @@ private:
 
     void ReleaseLevel(StagingBuffersCache& cache, size_t log2);
     size_t Region(size_t iter) const noexcept {
-        return iter / region_size;
+        return region_is_pow2 ? (iter >> region_shift) : (iter / region_size);
+    }
+    void UpdateRegionEndLimit() noexcept {
+        const size_t limit = (Region(used_iterator) + 1) * static_cast<size_t>(region_size);
+        region_end_limit = (std::min)(limit, static_cast<size_t>(stream_buffer_size));
     }
 
     const Device& device;
@@ -122,10 +159,14 @@ private:
     Scheduler& scheduler;
 
     vk::Buffer stream_buffer;
+    VkBuffer stream_buffer_handle{VK_NULL_HANDLE};
     VkDeviceAddress stream_buffer_address{};
     std::span<u8> stream_pointer;
     VkDeviceSize stream_buffer_size;
     VkDeviceSize region_size;
+    size_t region_end_limit = 0;
+    u32 region_shift = 0;
+    bool region_is_pow2 = false;
 
     size_t iterator = 0;
     size_t used_iterator = 0;

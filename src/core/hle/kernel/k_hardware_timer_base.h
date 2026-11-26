@@ -5,7 +5,8 @@
 
 #pragma once
 
-#include "core/hle/kernel/k_spin_lock.h"
+#include "common/assert.h"
+#include "core/hle/kernel/k_scheduler.h"
 #include "core/hle/kernel/k_thread.h"
 #include "core/hle/kernel/k_timer_task.h"
 
@@ -16,8 +17,7 @@ public:
     explicit KHardwareTimerBase(KernelCore& kernel) : m_kernel{kernel} {}
 
     void CancelTask(KTimerTask* task) {
-        KScopedDisableDispatch dd{m_kernel};
-        KScopedSpinLock lk{m_lock};
+        DEBUG_ASSERT(KScheduler::IsSchedulerLockedByCurrentThread(m_kernel));
 
         if (const s64 task_time = task->GetTime(); task_time > 0) {
             this->RemoveTaskFromTree(task);
@@ -25,10 +25,6 @@ public:
     }
 
 protected:
-    KSpinLock& GetLock() {
-        return m_lock;
-    }
-
     s64 DoInterruptTaskImpl(s64 cur_time) {
         // We want to handle all tasks, returning the next time that a task is scheduled.
         while (true) {
@@ -86,7 +82,6 @@ protected:
 private:
     using TimerTaskTree = Common::IntrusiveRedBlackTreeBaseTraits<KTimerTask>::TreeType<KTimerTask>;
 
-    KSpinLock m_lock{};
     TimerTaskTree m_task_tree{};
     KTimerTask* m_next_task{};
 };

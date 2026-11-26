@@ -9,6 +9,7 @@
 #include <chrono>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <string>
 #include <thread>
 #include <vector>
@@ -831,6 +832,113 @@ void PinCurrentThread(PinnedRole role) {
 #endif
 }
 
+std::size_t PhysicalPerformanceCores() {
+    static const std::size_t count = [] {
+#ifdef _WIN32
+        const SmartThreadPinning smart = PlanSmartThreadPinning(WindowsProcessors());
+        if (smart.performance_cores > 0) {
+            return smart.performance_cores;
+        }
+        return PlanGpuThreadPinning(WindowsProcessors()).performance_cores;
+#elif defined(__linux__) && !defined(__ANDROID__)
+        return PlanGpuThreadPinning(LinuxProcessors()).performance_cores;
+#else
+        return std::size_t{0};
+#endif
+    }();
+    return count;
+}
+
+void ApplySmartThreadPinning(SmartPinRole role) {
+    static const int mode = [] {
+        if (const char* text = std::getenv("EDEN_NX2_SMART_PIN")) {
+            return static_cast<int>(std::strtol(text, nullptr, 10));
+        }
+        return 0; // Off by default: A/B proved reserving P1 crowds 5 remaining cores on 12400F
+    }();
+    if (mode <= 0) {
+        return;
+    }
+#ifdef _WIN32
+    struct SmartCpuSets {
+        std::vector<ULONG> core0;
+        std::vector<ULONG> shared_pool;
+        std::vector<ULONG> gpu_back;
+        std::vector<ULONG> pool_4core;
+        std::vector<std::vector<ULONG>> other_one;
+    };
+    static const SmartCpuSets sets = [] {
+        const SmartThreadPinning plan = PlanSmartThreadPinning(CpuSets().processors);
+        SmartCpuSets result;
+        if (plan.core0.empty() || plan.shared_pool.empty()) {
+            return result;
+        }
+        result.core0.assign(plan.core0.begin(), plan.core0.end());
+        result.shared_pool.assign(plan.shared_pool.begin(), plan.shared_pool.end());
+        result.gpu_back.assign(plan.gpu_back.begin(), plan.gpu_back.end());
+        result.pool_4core.assign(plan.pool_4core.begin(), plan.pool_4core.end());
+        result.other_one.reserve(plan.other_one.size());
+        for (const auto& v : plan.other_one) {
+            result.other_one.emplace_back(v.begin(), v.end());
+        }
+        LOG_INFO(Common,
+                 "Smart thread pinning (mode {}): {} P-cores -> CPUCore_0 dedicated on P1 ({} "
+                 "logical), other threads on remaining {} P-cores ({} logical)",
+                 mode, plan.performance_cores, result.core0.size(), plan.performance_cores - 1,
+                 result.shared_pool.size());
+        return result;
+    }();
+    if (sets.core0.empty()) {
+        return;
+    }
+    const std::vector<ULONG>* ids = &sets.shared_pool;
+    if (role == SmartPinRole::GuestCore0) {
+        ids = &sets.core0;
+    } else if (mode == 2 && role >= SmartPinRole::GuestCore1 && role <= SmartPinRole::GuestCore5) {
+        const std::size_t idx = static_cast<std::size_t>(role) -
+                                static_cast<std::size_t>(SmartPinRole::GuestCore1);
+        if (idx < sets.other_one.size() && !sets.other_one[idx].empty()) {
+            ids = &sets.other_one[idx];
+        }
+    } else if (mode == 3 && !sets.gpu_back.empty() && !sets.pool_4core.empty()) {
+        ids = (role == SmartPinRole::GpuBack) ? &sets.gpu_back : &sets.pool_4core;
+    }
+    if (!ids->empty()) {
+        SelectCurrentThreadCpuSets(*ids);
+    }
+#elif defined(__linux__) && !defined(__ANDROID__)
+    static const SmartThreadPinning plan = [] {
+        SmartThreadPinning p = PlanSmartThreadPinning(LinuxProcessors());
+        if (!p.core0.empty()) {
+            LOG_INFO(Common,
+                     "Smart thread pinning (mode {}): {} P-cores -> CPUCore_0 dedicated on P1",
+                     mode, p.performance_cores);
+        }
+        return p;
+    }();
+    if (plan.core0.empty()) {
+        return;
+    }
+    const std::vector<u32>* cpus = &plan.shared_pool;
+    if (role == SmartPinRole::GuestCore0) {
+        cpus = &plan.core0;
+    } else if (mode == 2 && role >= SmartPinRole::GuestCore1 && role <= SmartPinRole::GuestCore5) {
+        const std::size_t idx = static_cast<std::size_t>(role) -
+                                static_cast<std::size_t>(SmartPinRole::GuestCore1);
+        if (idx < plan.other_one.size() && !plan.other_one[idx].empty()) {
+            cpus = &plan.other_one[idx];
+        }
+    } else if (mode == 3 && !plan.gpu_back.empty() && !plan.pool_4core.empty()) {
+        cpus = (role == SmartPinRole::GpuBack) ? &plan.gpu_back : &plan.pool_4core;
+    }
+    if (!cpus->empty()) {
+        SetCurrentThreadAffinity(*cpus);
+    }
+#else
+    (void)role;
+#endif
+}
+
 void SetCurrentThreadToEfficiencyCores() {
 #if defined(__ANDROID__)
     if (ADPF::AddCurrentThread(ADPF::Session::Background)) {
@@ -923,6 +1031,73 @@ void PollThreadPolicies() {
 #endif
 }
 
+#ifdef _WIN32
+static_assert(sizeof(SRWLOCK) == sizeof(void*) && alignof(SRWLOCK) == alignof(void*));
+static_assert(sizeof(CONDITION_VARIABLE) == sizeof(void*) &&
+              alignof(CONDITION_VARIABLE) == alignof(void*));
+
+void Event::Set() {
+    AcquireSRWLockExclusive(reinterpret_cast<PSRWLOCK>(&srwlock));
+    if (!is_set.load(std::memory_order_relaxed)) {
+        is_set.store(true, std::memory_order_release);
+        if (sleepers != 0) {
+            WakeSleeper();
+        }
+        if (cv_waiters != 0) {
+            WakeConditionVariable(reinterpret_cast<PCONDITION_VARIABLE>(&condvar));
+        }
+    }
+    ReleaseSRWLockExclusive(reinterpret_cast<PSRWLOCK>(&srwlock));
+}
+
+void Event::Wait() {
+    AcquireSRWLockExclusive(reinterpret_cast<PSRWLOCK>(&srwlock));
+    ++cv_waiters;
+    while (!is_set.load(std::memory_order_acquire)) {
+        SleepConditionVariableSRW(reinterpret_cast<PCONDITION_VARIABLE>(&condvar),
+                                  reinterpret_cast<PSRWLOCK>(&srwlock), INFINITE, 0);
+    }
+    --cv_waiters;
+    is_set.store(false, std::memory_order_release);
+    ReleaseSRWLockExclusive(reinterpret_cast<PSRWLOCK>(&srwlock));
+}
+
+void Event::Reset() {
+    AcquireSRWLockExclusive(reinterpret_cast<PSRWLOCK>(&srwlock));
+    is_set.store(false, std::memory_order_release);
+    ReleaseSRWLockExclusive(reinterpret_cast<PSRWLOCK>(&srwlock));
+}
+
+bool Event::TryConsume() {
+    AcquireSRWLockExclusive(reinterpret_cast<PSRWLOCK>(&srwlock));
+    const bool was_set = is_set.load(std::memory_order_acquire);
+    if (was_set) {
+        is_set.store(false, std::memory_order_release);
+    }
+    ReleaseSRWLockExclusive(reinterpret_cast<PSRWLOCK>(&srwlock));
+    return was_set;
+}
+
+bool Event::WaitForCvMs(u32 timeout_ms) {
+    AcquireSRWLockExclusive(reinterpret_cast<PSRWLOCK>(&srwlock));
+    if (is_set.load(std::memory_order_acquire)) {
+        is_set.store(false, std::memory_order_release);
+        ReleaseSRWLockExclusive(reinterpret_cast<PSRWLOCK>(&srwlock));
+        return true;
+    }
+    ++cv_waiters;
+    SleepConditionVariableSRW(reinterpret_cast<PCONDITION_VARIABLE>(&condvar),
+                              reinterpret_cast<PSRWLOCK>(&srwlock), timeout_ms, 0);
+    --cv_waiters;
+    const bool was_set = is_set.load(std::memory_order_acquire);
+    if (was_set) {
+        is_set.store(false, std::memory_order_release);
+    }
+    ReleaseSRWLockExclusive(reinterpret_cast<PSRWLOCK>(&srwlock));
+    return was_set;
+}
+#endif
+
 #ifdef ARCHITECTURE_x86_64
 // On Linux and UNIX systems, a futex would nominally be used to cover the costs
 // the idea is that it's intuitivelly cheaper to use a direct instruction as opposed to a full futex call
@@ -941,6 +1116,15 @@ __attribute__((target("waitpkg,mwaitx")))
 bool Event::WaitFor(const std::chrono::nanoseconds time) {
 #ifdef _WIN32
     auto const& caps = Common::g_cpu_caps;
+    if (caps.monitorx || caps.waitpkg) {
+        if (WaitForFlag(is_set, time)) {
+            bool expected = true;
+            if (is_set.compare_exchange_strong(expected, false, std::memory_order_acq_rel)) {
+                return true;
+            }
+        }
+        return false;
+    }
     const auto deadline = EventWaitDeadline(
         std::chrono::duration_cast<std::chrono::nanoseconds>(
             std::chrono::steady_clock::now().time_since_epoch()), time);
@@ -948,53 +1132,10 @@ bool Event::WaitFor(const std::chrono::nanoseconds time) {
         return deadline - std::chrono::duration_cast<std::chrono::nanoseconds>(
                               std::chrono::steady_clock::now().time_since_epoch());
     };
-    const u64 ticks_per_second = Common::g_wall_clock.NsToTicks(std::chrono::seconds{1});
-    if (caps.monitorx) {
-        while (true) {
-            // Armed monitor, as per manual, MWAITX must be conditional if the condition isn't satisfied
-            // to prevent a race condition.
-            _mm_monitorx(reinterpret_cast<u64*>(std::addressof(is_set)), 0, 0);
-            if (!is_set.load()) {
-                const u32 cycles = MwaitxTimeoutCycles(remaining(), ticks_per_second);
-                if (cycles != 0) {
-                    // See here: https://github.com/torvalds/linux/blob/948a64995aca6820abefd17f1a4258f5835c5ad9/arch/x86/lib/delay.c#L93
-                    // MWAITX accepts a 32-bit input timer which determines the total number of cycles to wait for
-                    // NOT THE TOTAL ABSOLUTE TSC VALUE, it's just a delta
-                    // BIT[1] = use a timer
-                    // Hint = 0: Use C1 state when sleepy (means slower wakeup but better savings)
-                    _mm_mwaitx(1 << 1, 0u, cycles);
-                    continue;
-                } else
-                    return false; //timeout
-            }
-            bool expected = true;
-            if (is_set.compare_exchange_weak(expected, false, std::memory_order_release))
-                return true;
-        }
-    }
-    if (caps.waitpkg) {
-        // #UD If CPUID.7.0:ECX.WAITPKG[bit 5]=0.
-        while (true) {
-            _umonitor(std::addressof(is_set));
-            if (!is_set.load()) {
-                // UMWAIT also wakes early on interrupts, and its result (CF) only reports the OS
-                // limit (IA32_UMWAIT_CONTROL). Wait again until the deadline, as for MWAITX. The
-                // bounded budget keeps the absolute TSC deadline from wrapping.
-                const u32 cycles = MwaitxTimeoutCycles(remaining(), ticks_per_second);
-                if (cycles == 0)
-                    return false; // timeout
-                _umwait(0, Common::X64::FencedRDTSC() + cycles); // umwait is absolute time!!!
-                continue;
-            }
-            bool expected = true;
-            if (is_set.compare_exchange_weak(expected, false, std::memory_order_release))
-                return true;
-        }
-    }
-    while (!is_set.load() && remaining() > std::chrono::nanoseconds::zero())
+    while (!is_set.load(std::memory_order_acquire) && remaining() > std::chrono::nanoseconds::zero())
         Common::Windows::SleepForOneTick();
     bool expected = true;
-    return is_set.compare_exchange_strong(expected, false, std::memory_order_release);
+    return is_set.compare_exchange_strong(expected, false, std::memory_order_acq_rel);
 #else
     std::unique_lock lk{mutex};
     const auto now = std::chrono::steady_clock::now();
@@ -1028,12 +1169,75 @@ bool Event::WaitFor(const std::chrono::nanoseconds time) {
 }
 #endif
 
-#if defined(ARCHITECTURE_x86_64) && defined(__clang__)
+#if defined(ARCHITECTURE_x86_64) && (defined(__clang__) || defined(__GNUC__))
+__attribute__((target("waitpkg,mwaitx")))
+#endif
+bool WaitForFlag(const std::atomic<bool>& flag, std::chrono::nanoseconds duration) {
+    if (flag.load(std::memory_order_acquire)) {
+        return true;
+    }
+    if (duration <= std::chrono::nanoseconds::zero()) {
+        return false;
+    }
+#ifdef ARCHITECTURE_x86_64
+    if (const auto& caps = Common::g_cpu_caps;
+        (caps.monitorx || caps.waitpkg) && Common::g_wall_clock.IsNative()) {
+        auto* const line = const_cast<std::atomic<bool>*>(std::addressof(flag));
+        // Pure-TSC deadline loop: zero steady_clock::now() / QueryPerformanceCounter calls.
+        // Chunk durations > 60 s so NsToTicks never overflows u64.
+        constexpr std::chrono::nanoseconds MaxChunk = std::chrono::seconds{60};
+        std::chrono::nanoseconds remaining = duration;
+        while (remaining > std::chrono::nanoseconds::zero()) {
+            const auto chunk = (std::min)(remaining, MaxChunk);
+            remaining -= chunk;
+            const u64 wait_ticks = Common::g_wall_clock.NsToTicks(chunk);
+            const u64 deadline_tsc = Common::X64::FencedRDTSC() + wait_ticks;
+            while (true) {
+                if (caps.monitorx) {
+                    _mm_monitorx(line, 0, 0);
+                } else {
+                    _umonitor(line);
+                }
+                if (flag.load(std::memory_order_acquire)) {
+                    return true;
+                }
+                const u64 now_tsc = Common::X64::FencedRDTSC();
+                if (static_cast<s64>(deadline_tsc - now_tsc) <= 0) {
+                    break;
+                }
+                const u64 rem_ticks = deadline_tsc - now_tsc;
+                const u32 cycles = static_cast<u32>(
+                    (std::min<u64>)(rem_ticks, (std::numeric_limits<u32>::max)()));
+                if (caps.monitorx) {
+                    _mm_mwaitx(1 << 1, 0u, cycles);
+                } else {
+                    _umwait(0, now_tsc + cycles);
+                }
+            }
+        }
+        return flag.load(std::memory_order_acquire);
+    }
+#endif
+    const auto now = std::chrono::steady_clock::now();
+    const auto deadline = std::chrono::steady_clock::time_point{EventWaitDeadline(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(now.time_since_epoch()), duration)};
+    return WaitForFlag(flag, deadline);
+}
+
+#if defined(ARCHITECTURE_x86_64) && (defined(__clang__) || defined(__GNUC__))
 __attribute__((target("waitpkg,mwaitx")))
 #endif
 bool WaitForFlag(const std::atomic<bool>& flag, std::chrono::steady_clock::time_point deadline) {
+    if (flag.load(std::memory_order_acquire)) {
+        return true;
+    }
 #ifdef ARCHITECTURE_x86_64
     if (const auto& caps = Common::g_cpu_caps; caps.monitorx || caps.waitpkg) {
+        if (Common::g_wall_clock.IsNative()) {
+            const auto remaining = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                deadline - std::chrono::steady_clock::now());
+            return WaitForFlag(flag, remaining);
+        }
         auto* const line = const_cast<std::atomic<bool>*>(std::addressof(flag));
         const u64 ticks_per_second = Common::g_wall_clock.NsToTicks(std::chrono::seconds{1});
         while (true) {
@@ -1068,7 +1272,175 @@ bool WaitForFlag(const std::atomic<bool>& flag, std::chrono::steady_clock::time_
     return flag.load(std::memory_order_acquire);
 }
 
+#if defined(ARCHITECTURE_x86_64) && (defined(__clang__) || defined(__GNUC__))
+__attribute__((target("waitpkg,mwaitx")))
+#endif
+bool WaitForFlagEquals(const std::atomic<u32>& word, u32 target, std::chrono::nanoseconds duration,
+                       u64* out_start_tsc, u64* out_end_tsc) {
+    if (word.load(std::memory_order_acquire) == target) {
+        if (out_start_tsc != nullptr) {
+            *out_start_tsc = 0;
+        }
+        if (out_end_tsc != nullptr) {
+            *out_end_tsc = 0;
+        }
+        return true;
+    }
+    if (duration <= std::chrono::nanoseconds::zero()) {
+        if (out_start_tsc != nullptr) {
+            *out_start_tsc = 0;
+        }
+        if (out_end_tsc != nullptr) {
+            *out_end_tsc = 0;
+        }
+        return false;
+    }
+#ifdef ARCHITECTURE_x86_64
+    if (const auto& caps = Common::g_cpu_caps;
+        (caps.monitorx || caps.waitpkg) && Common::g_wall_clock.IsNative()) {
+        auto* const line = const_cast<std::atomic<u32>*>(std::addressof(word));
+        const u64 initial_tsc = Common::X64::FencedRDTSC();
+        if (out_start_tsc != nullptr) {
+            *out_start_tsc = initial_tsc;
+        }
+        u64 last_tsc = initial_tsc;
+        constexpr std::chrono::nanoseconds MaxChunk = std::chrono::seconds{60};
+        std::chrono::nanoseconds remaining = duration;
+        bool first_iter = true;
+        while (remaining > std::chrono::nanoseconds::zero()) {
+            const auto chunk = (std::min)(remaining, MaxChunk);
+            remaining -= chunk;
+            const u64 wait_ticks = Common::g_wall_clock.NsToTicks(chunk);
+            const u64 deadline_tsc = last_tsc + wait_ticks;
+            while (true) {
+                if (caps.monitorx) {
+                    _mm_monitorx(line, 0, 0);
+                } else {
+                    _umonitor(line);
+                }
+                if (word.load(std::memory_order_acquire) == target) {
+                    if (out_end_tsc != nullptr) {
+                        *out_end_tsc = first_iter ? initial_tsc : Common::X64::UnfencedRDTSC();
+                    }
+                    return true;
+                }
+                const u64 now_tsc = first_iter ? last_tsc : Common::X64::UnfencedRDTSC();
+                first_iter = false;
+                last_tsc = now_tsc;
+                if (static_cast<s64>(deadline_tsc - now_tsc) <= 0) {
+                    break;
+                }
+                const u64 rem_ticks = deadline_tsc - now_tsc;
+                const u32 cycles = static_cast<u32>(
+                    (std::min<u64>)(rem_ticks, (std::numeric_limits<u32>::max)()));
+                if (caps.monitorx) {
+                    _mm_mwaitx(1 << 1, 0u, cycles);
+                } else {
+                    _umwait(0, now_tsc + cycles);
+                }
+            }
+        }
+        if (out_end_tsc != nullptr) {
+            *out_end_tsc = last_tsc;
+        }
+        return word.load(std::memory_order_acquire) == target;
+    }
+    if (out_start_tsc != nullptr && Common::g_wall_clock.IsNative()) {
+        *out_start_tsc = Common::X64::FencedRDTSC();
+    }
+#endif
+    const auto now = std::chrono::steady_clock::now();
+    const auto deadline = std::chrono::steady_clock::time_point{EventWaitDeadline(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(now.time_since_epoch()), duration)};
+    const bool matched = WaitForFlagEquals(word, target, deadline);
+#ifdef ARCHITECTURE_x86_64
+    if (out_end_tsc != nullptr && Common::g_wall_clock.IsNative()) {
+        *out_end_tsc = Common::X64::UnfencedRDTSC();
+    }
+#else
+    if (out_start_tsc != nullptr) {
+        *out_start_tsc = 0;
+    }
+    if (out_end_tsc != nullptr) {
+        *out_end_tsc = 0;
+    }
+#endif
+    return matched;
+}
+
+#if defined(ARCHITECTURE_x86_64) && (defined(__clang__) || defined(__GNUC__))
+__attribute__((target("waitpkg,mwaitx")))
+#endif
+bool WaitForFlagEquals(const std::atomic<u32>& word, u32 target,
+                       std::chrono::steady_clock::time_point deadline) {
+    if (word.load(std::memory_order_acquire) == target) {
+        return true;
+    }
+#ifdef ARCHITECTURE_x86_64
+    if (const auto& caps = Common::g_cpu_caps; caps.monitorx || caps.waitpkg) {
+        if (Common::g_wall_clock.IsNative()) {
+            const auto remaining = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                deadline - std::chrono::steady_clock::now());
+            return WaitForFlagEquals(word, target, remaining);
+        }
+        auto* const line = const_cast<std::atomic<u32>*>(std::addressof(word));
+        const u64 ticks_per_second = Common::g_wall_clock.NsToTicks(std::chrono::seconds{1});
+        while (true) {
+            if (caps.monitorx) {
+                _mm_monitorx(line, 0, 0);
+            } else {
+                _umonitor(line);
+            }
+            if (word.load(std::memory_order_acquire) == target) {
+                return true;
+            }
+            const u32 cycles = MwaitxTimeoutCycles(
+                std::chrono::duration_cast<std::chrono::nanoseconds>(
+                    deadline - std::chrono::steady_clock::now()),
+                ticks_per_second);
+            if (cycles == 0) {
+                return false;
+            }
+            if (caps.monitorx) {
+                _mm_mwaitx(1 << 1, 0u, cycles);
+            } else {
+                _umwait(0, Common::X64::FencedRDTSC() + cycles);
+            }
+        }
+    }
+#endif
+    while (word.load(std::memory_order_acquire) != target &&
+           std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::yield();
+    }
+    return word.load(std::memory_order_acquire) == target;
+}
+
 bool Event::SpinFor(const std::chrono::nanoseconds time) {
+    if (time <= std::chrono::nanoseconds::zero()) {
+        bool expected = true;
+        return is_set.compare_exchange_strong(expected, false, std::memory_order_acq_rel);
+    }
+    const bool use_tsc =
+#ifdef ARCHITECTURE_x86_64
+        Common::g_wall_clock.IsNative();
+#else
+        false;
+#endif
+    if (use_tsc) {
+        const auto start_ns = Common::g_wall_clock.GetTimeNS();
+        const auto deadline_ns = EventWaitDeadline(start_ns, time);
+        while (true) {
+            const auto rem = deadline_ns - Common::g_wall_clock.GetTimeNS();
+            if (!WaitForFlag(is_set, rem)) {
+                return false;
+            }
+            bool expected = true;
+            if (is_set.compare_exchange_strong(expected, false, std::memory_order_acquire)) {
+                return true;
+            }
+        }
+    }
     const auto deadline = std::chrono::steady_clock::now() + time;
     while (WaitForFlag(is_set, deadline)) {
         bool expected = true;
@@ -1112,17 +1484,41 @@ bool Event::SleepFor(const std::chrono::nanoseconds time) {
         }
         HANDLE handle;
     };
+    struct SrwGuard {
+        PSRWLOCK lock;
+        bool locked{true};
+        explicit SrwGuard(void** raw) : lock{reinterpret_cast<PSRWLOCK>(raw)} {
+            AcquireSRWLockExclusive(lock);
+        }
+        ~SrwGuard() {
+            if (locked) {
+                ReleaseSRWLockExclusive(lock);
+            }
+        }
+        void Unlock() {
+            ReleaseSRWLockExclusive(lock);
+            locked = false;
+        }
+        void Lock() {
+            AcquireSRWLockExclusive(lock);
+            locked = true;
+        }
+    };
     static thread_local Timer timer;
     using TimerTicks = std::chrono::duration<s64, std::ratio<1, 10'000'000>>;
 
-    std::unique_lock lk{mutex};
+    SrwGuard lk{&srwlock};
+    if (is_set.load(std::memory_order_acquire)) {
+        is_set.store(false, std::memory_order_release);
+        return true;
+    }
     const auto deadline = std::chrono::steady_clock::time_point{EventWaitDeadline(
         std::chrono::duration_cast<std::chrono::nanoseconds>(
             std::chrono::steady_clock::now().time_since_epoch()), time)};
     if (!sleep_wake) {
         sleep_wake = CreateEventW(nullptr, FALSE, FALSE, nullptr);
     }
-    while (!is_set.load()) {
+    while (!is_set.load(std::memory_order_acquire)) {
         const auto remaining = deadline - std::chrono::steady_clock::now();
         if (remaining <= std::chrono::nanoseconds::zero()) {
             return false;
@@ -1131,23 +1527,38 @@ bool Event::SleepFor(const std::chrono::nanoseconds time) {
         due.QuadPart = -std::chrono::ceil<TimerTicks>(remaining).count();
         if (!sleep_wake || !timer.handle ||
             !SetWaitableTimerEx(timer.handle, &due, 0, nullptr, nullptr, nullptr, 0)) {
-            condvar.wait_until(lk, deadline, [this] { return is_set.load(); });
+            const auto ms = std::chrono::ceil<std::chrono::milliseconds>(remaining).count();
+            ++cv_waiters;
+            SleepConditionVariableSRW(
+                reinterpret_cast<PCONDITION_VARIABLE>(&condvar),
+                reinterpret_cast<PSRWLOCK>(&srwlock),
+                static_cast<DWORD>((std::min<s64>)(ms, 0x7FFFFFFFLL)), 0);
+            --cv_waiters;
             continue;
         }
         // Set() signals sleep_wake while a sleeper waits; the timeout only backs up the timer.
         ++sleepers;
-        lk.unlock();
+        lk.Unlock();
         const HANDLE handles[]{static_cast<HANDLE>(sleep_wake), timer.handle};
         const auto backstop = std::chrono::ceil<std::chrono::milliseconds>(remaining).count() + 1;
         const DWORD result = WaitForMultipleObjects(
             2, handles, FALSE, static_cast<DWORD>((std::min<s64>)(backstop, INFINITE - 1)));
-        lk.lock();
+        lk.Lock();
         --sleepers;
         if (result == WAIT_FAILED) {
-            condvar.wait_until(lk, deadline, [this] { return is_set.load(); });
+            const auto rem = deadline - std::chrono::steady_clock::now();
+            if (rem > std::chrono::nanoseconds::zero()) {
+                const auto ms = std::chrono::ceil<std::chrono::milliseconds>(rem).count();
+                ++cv_waiters;
+                SleepConditionVariableSRW(
+                    reinterpret_cast<PCONDITION_VARIABLE>(&condvar),
+                    reinterpret_cast<PSRWLOCK>(&srwlock),
+                    static_cast<DWORD>((std::min<s64>)(ms, 0x7FFFFFFFLL)), 0);
+                --cv_waiters;
+            }
         }
     }
-    is_set = false;
+    is_set.store(false, std::memory_order_release);
     return true;
 }
 #else

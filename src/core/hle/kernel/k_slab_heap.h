@@ -11,6 +11,7 @@
 #include "common/atomic_ops.h"
 #include "common/common_funcs.h"
 #include "common/common_types.h"
+#include "core/hle/kernel/k_spin_lock.h"
 
 namespace Kernel {
 
@@ -41,32 +42,46 @@ public:
     void* Allocate() {
         // KScopedInterruptDisable di;
 
-        m_lock.lock();
+        m_lock.Lock();
 
-        Node* ret = m_head;
+        Node* ret = m_head.load(std::memory_order_relaxed);
         if (ret != nullptr) [[likely]] {
-            m_head = ret->next;
+            m_head.store(ret->next, std::memory_order_relaxed);
         }
 
-        m_lock.unlock();
+        m_lock.Unlock();
         return ret;
     }
 
     void Free(void* obj) {
         // KScopedInterruptDisable di;
 
-        m_lock.lock();
+        m_lock.Lock();
 
         Node* node = static_cast<Node*>(obj);
-        node->next = m_head;
-        m_head = node;
+        node->next = m_head.load(std::memory_order_relaxed);
+        m_head.store(node, std::memory_order_relaxed);
 
-        m_lock.unlock();
+        m_lock.Unlock();
+    }
+
+    void* AllocateUnlocked() {
+        Node* ret = m_head.load(std::memory_order_relaxed);
+        if (ret != nullptr) [[likely]] {
+            m_head.store(ret->next, std::memory_order_relaxed);
+        }
+        return ret;
+    }
+
+    void FreeUnlocked(void* obj) {
+        Node* node = static_cast<Node*>(obj);
+        node->next = m_head.load(std::memory_order_relaxed);
+        m_head.store(node, std::memory_order_relaxed);
     }
 
 private:
     std::atomic<Node*> m_head{};
-    std::mutex m_lock;
+    KSpinLock m_lock{};
 };
 
 } // namespace impl
@@ -147,6 +162,16 @@ public:
         KSlabHeapImpl::Free(obj);
     }
 
+    void* AllocateUnlocked() {
+        return KSlabHeapImpl::AllocateUnlocked();
+    }
+
+    void FreeUnlocked(void* obj) {
+        const bool contained = this->Contains(reinterpret_cast<uintptr_t>(obj));
+        ASSERT(contained);
+        KSlabHeapImpl::FreeUnlocked(obj);
+    }
+
     size_t GetObjectIndex(const void* obj) const {
         if constexpr (SupportDynamicExpansion) {
             if (!this->Contains(reinterpret_cast<uintptr_t>(obj))) {
@@ -203,6 +228,28 @@ public:
 
     void Free(T* obj) {
         BaseHeap::Free(obj);
+    }
+
+    T* AllocateUnlocked() {
+        T* obj = static_cast<T*>(BaseHeap::AllocateUnlocked());
+
+        if (obj != nullptr) [[likely]] {
+            std::construct_at(obj);
+        }
+        return obj;
+    }
+
+    T* AllocateUnlocked(KernelCore& kernel) {
+        T* obj = static_cast<T*>(BaseHeap::AllocateUnlocked());
+
+        if (obj != nullptr) [[likely]] {
+            std::construct_at(obj, kernel);
+        }
+        return obj;
+    }
+
+    void FreeUnlocked(T* obj) {
+        BaseHeap::FreeUnlocked(obj);
     }
 
     size_t GetObjectIndex(const T* obj) const {

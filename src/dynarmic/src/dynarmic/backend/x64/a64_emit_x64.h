@@ -14,6 +14,7 @@
 #include <tuple>
 #include "common/container/unordered_map.h"
 #include "common/container/unordered_set.h"
+#include <boost/container/small_vector.hpp>
 #include <boost/container/static_vector.hpp>
 
 #include "dynarmic/backend/block_range_information.h"
@@ -69,11 +70,42 @@ public:
     static constexpr size_t default_fast_dispatch_table_bits = 20;
     /// Entries per set when conf.fast_dispatch_set_associative (one 64-byte cache line).
     static constexpr size_t fast_dispatch_ways = 4;
+    struct alignas(64) FastDispatchCacheLine {
+        std::array<FastDispatchEntry, fast_dispatch_ways> entries;
+    };
+    static_assert(sizeof(FastDispatchCacheLine) == 64 && alignof(FastDispatchCacheLine) == 64);
 
+    /// Per-callsite monomorphic inline cache slot (RW data within ±2 GiB of code for RIP-relative access).
+    struct InlineCacheEntry {
+        u64 pc = 0xFFFF'FFFF'FFFF'FFFFull;
+        const void* code_ptr = nullptr;
+    };
+    static_assert(sizeof(InlineCacheEntry) == 16);
+
+    const void* FastDispatchTableData() const noexcept {
+        return fast_dispatch_table.empty() ? nullptr : static_cast<const void*>(fast_dispatch_table.data());
+    }
     void ClearFastDispatchTable();
+    CodePtr LookupFastDispatch(u64 location_descriptor) const;
+    void InsertFastDispatch(u64 location_descriptor, CodePtr code_ptr);
+    void InitInlineCachePool();
+    void ClearInlineCachePool();
+    InlineCacheEntry* AllocInlineCacheSlot();
+    Xbyak::Label* AddPendingIcMiss(InlineCacheEntry* slot);
     void GenMemory128Accessors();
     void GenFastmemFallbacks();
     void GenTerminalHandlers();
+
+    void (*GetReadFallback(bool ordered, size_t bitsize, int vaddr_idx, int value_idx))();
+    void (*GetWriteFallback(bool ordered, size_t bitsize, int vaddr_idx, int value_idx))();
+    void (*GetReadFallbackXmm(size_t bitsize, int vaddr_idx, int value_idx))();
+    void (*GetWriteFallbackXmm(size_t bitsize, int vaddr_idx, int value_idx))();
+    void (*GetExclusiveWriteFallback(bool ordered, size_t bitsize, int vaddr_idx, int value_idx))();
+    void (*EmitReadFallbackStub(bool ordered, size_t bitsize, int vaddr_idx, int value_idx))();
+    void (*EmitWriteFallbackStub(bool ordered, size_t bitsize, int vaddr_idx, int value_idx))();
+    void (*EmitReadFallbackXmmStub(size_t bitsize, int vaddr_idx, int value_idx))();
+    void (*EmitWriteFallbackXmmStub(size_t bitsize, int vaddr_idx, int value_idx))();
+    void (*EmitExclusiveWriteFallbackStub(bool ordered, size_t bitsize, int vaddr_idx, int value_idx))();
 
     // Microinstruction emitters
     void EmitPushRSB(EmitContext& ctx, IR::Inst* inst);
@@ -95,7 +127,8 @@ public:
         u32 rip;
         u32 resume_rip;
         u32 callback;
-        u32 inst_name : 31;
+        u32 inst_name : 23;
+        u32 fault_count : 8;
         u32 recompile : 1;
         IR::LocationDescriptor location;
     };
@@ -104,6 +137,41 @@ public:
     std::optional<FakeCall> FastmemCallback(u64 rip);
 
     // Memory access helpers
+    enum class AtomicOp : u8 {
+        Add,
+        Swap,
+        Clear,
+        Set,
+        Eor,
+        CompareAndSwap,
+    };
+    struct CoalescedWriteEntry {
+        IR::Inst* inst = nullptr;
+        IR::Inst* add_inst = nullptr;
+        s32 offset = 0;
+        u8 bitsize = 0;
+    };
+    struct CoalescedWriteBurst {
+        IR::Inst* end_inst = nullptr;
+        s32 d_min = 0;
+        s32 anchor_offset = 0;
+        u32 span = 0;
+        boost::container::small_vector<CoalescedWriteEntry, 8> writes;
+    };
+    struct CoalescedReadEntry {
+        IR::Inst* inst = nullptr;
+        IR::Inst* add_inst = nullptr;
+        s32 offset = 0;
+        u8 bitsize = 0;
+        bool use_xmm = false;
+    };
+    struct CoalescedReadBurst {
+        IR::Inst* end_inst = nullptr;
+        s32 d_min = 0;
+        s32 anchor_offset = 0;
+        u32 span = 0;
+        boost::container::small_vector<CoalescedReadEntry, 8> reads;
+    };
     void EmitCheckMemoryAbort(A64EmitContext& ctx, IR::Inst* inst, Xbyak::Label* end = nullptr);
     template<std::size_t bitsize, auto callback>
     void EmitMemoryRead(A64EmitContext& ctx, IR::Inst* inst);
@@ -117,6 +185,10 @@ public:
     void EmitExclusiveReadMemoryInline(A64EmitContext& ctx, IR::Inst* inst);
     template<std::size_t bitsize, auto callback>
     void EmitExclusiveWriteMemoryInline(A64EmitContext& ctx, IR::Inst* inst);
+    template<std::size_t bitsize, AtomicOp op>
+    void EmitAtomicMemoryOp(A64EmitContext& ctx, IR::Inst* inst);
+    void EmitCoalescedWriteBurst(A64EmitContext& ctx, const CoalescedWriteBurst& burst);
+    void EmitCoalescedReadBurst(A64EmitContext& ctx, const CoalescedReadBurst& burst);
 
     // Terminal instruction emitters
     bool EmitLeafTerminal(IR::Term::LeafTerminal const& terminal, IR::LocationDescriptor initial_location, bool is_single_step) noexcept override;
@@ -133,12 +205,21 @@ public:
     const A64::UserConfig conf;
     RegAlloc reg_alloc; //reusable reg alloc
     BlockRangeInformation<u64> block_ranges;
-    std::vector<FastDispatchEntry> fast_dispatch_table;
+    std::vector<FastDispatchCacheLine> fast_dispatch_table;
     /// Byte offset mask of a set (or entry) in fast_dispatch_table.
     u32 fast_dispatch_table_mask = 0;
     size_t fast_dispatch_set_size = 1;
-    /// EmitA64SetCheckBit left the check bit in ZF for the CheckBit terminal.
-    bool check_bit_in_zf = false;
+    /// Condition under which CheckBit fails (jumps to else_) using live host flags left by
+    /// EmitA64SetCheckBit (None means load CheckBitAddress() and cmp with 0).
+    enum class CheckBitFailCC : u8 { None, Jz, Jnz, Jnc };
+    CheckBitFailCC check_bit_fail_cc = CheckBitFailCC::None;
+    /// Single-use IsZero32/IsZero64/TestBit folded into the block's final A64SetCheckBit.
+    const IR::Inst* folded_check_bit_src = nullptr;
+    /// True immediately after an inline SVC 0x1E (GetSystemTick) marker so EmitA64GetCNTPCT
+    /// emits the lean no-pause path.
+    bool svc_0x1e_cntpct_pending = false;
+    /// Final EmitA64SetPC left the next guest PC in RAX right before PopRSBHint/FastDispatchHint.
+    const void* pc_in_rax_pos = nullptr;
     /// host_call_return: the guest return address of the block's BL/BLR, pushed as a host call
     /// frame right before the terminal.
     std::optional<IR::LocationDescriptor> call_return_target;
@@ -150,6 +231,15 @@ public:
     // descriptor, created while a block that links to it is emitted, and kept until ClearCache.
     ::Common::unordered_map<u64, CodePtr> exit_stubs;
     std::vector<std::pair<u64, Xbyak::Label*>> pending_exit_stubs;
+    struct PendingIcMiss {
+        Xbyak::Label* label;
+        InlineCacheEntry* slot;
+    };
+    std::vector<PendingIcMiss> pending_ic_misses;
+    InlineCacheEntry* ic_pool = nullptr;
+    size_t ic_pool_capacity = 0;
+    size_t ic_pool_used = 0;
+    bool block_has_set_fpcr = false;
     bool emitting_block = false;
     Xbyak::Label* PendingExitStub(const IR::LocationDescriptor& target);
     void EnsureExitStub(const IR::LocationDescriptor& target);
@@ -159,11 +249,20 @@ public:
     std::vector<FastmemPatchInfo> fastmem_patch_info;  // sorted by rip
     ::Common::unordered_map<std::tuple<bool, size_t, int, int>, void (*)()> read_fallbacks;
     ::Common::unordered_map<std::tuple<bool, size_t, int, int>, void (*)()> write_fallbacks;
+    ::Common::unordered_map<std::tuple<size_t, int, int>, void (*)()> read_fallbacks_xmm;
+    ::Common::unordered_map<std::tuple<size_t, int, int>, void (*)()> write_fallbacks_xmm;
     ::Common::unordered_map<std::tuple<bool, size_t, int, int>, void (*)()> exclusive_write_fallbacks;
     ::Common::unordered_set<DoNotFastmemMarker> do_not_fastmem;
+    std::vector<CoalescedWriteBurst> write_bursts;
+    std::vector<const IR::Inst*> deferred_burst_writes;
+    std::vector<CoalescedReadBurst> read_bursts;
+    std::vector<const IR::Inst*> deferred_burst_reads;
     boost::container::stable_vector<Xbyak::Label> shared_labels;
     const void* terminal_handler_pop_rsb_hint = nullptr;
     const void* terminal_handler_fast_dispatch_hint = nullptr;
+    const void* terminal_handler_fast_dispatch_hint_rax = nullptr;
+    const void* terminal_handler_fast_dispatch_hint_rbx = nullptr;
+    const void* terminal_handler_fast_dispatch_ic_miss = nullptr;
     FastDispatchEntry& (*fast_dispatch_table_lookup)(u64) = nullptr;
     A64::Jit* jit_interface = nullptr;
     void (*memory_read_128)() = nullptr;

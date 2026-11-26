@@ -2502,6 +2502,49 @@ static void Call64(Core::System& system, u32 imm, std::span<uint64_t, 8> args) {
 void Call(Core::System& system, u32 imm) {
     auto& kernel = system.Kernel();
     auto& process = GetCurrentProcess(kernel);
+    // Set EDEN_NX2_SVC_TRACE=1 to log every SVC with its arguments and results, or
+    // EDEN_NX2_SVC_TRACE=<first>:<last> for presents first..last only (a frame-time profile).
+    static const bool has_svc_trace = std::getenv("EDEN_NX2_SVC_TRACE") != nullptr;
+
+    // Zero-copy direct register dispatch for the hottest 64-bit SVCs (0x1C, 0x1A, 0x21).
+    if (!has_svc_trace && process.Is64Bit()) [[likely]] {
+        if (u64* const regs = kernel.CurrentPhysicalCore().GetSvcRegistersPtr(process);
+            regs != nullptr) [[likely]] {
+            switch (imm) {
+            case static_cast<u32>(SvcId::WaitProcessWideKeyAtomic): {
+                const u64 address = regs[0];
+                const u64 cv_key = regs[1];
+                const u32 tag = static_cast<u32>(regs[2]);
+                const s64 timeout_ns = static_cast<s64>(regs[3]);
+                GetCurrentThread(kernel).SetEnteredKernel();
+                const Result ret =
+                    WaitProcessWideKeyAtomic(system, address, cv_key, tag, timeout_ns);
+                // Re-query CurrentPhysicalCore() in case the thread migrated while waiting.
+                kernel.CurrentPhysicalCore().SetSvcReturn0(process, static_cast<u64>(ret.raw));
+                return;
+            }
+            case static_cast<u32>(SvcId::ArbitrateLock): {
+                const Handle handle = static_cast<Handle>(regs[0]);
+                const u64 address = regs[1];
+                const u32 tag = static_cast<u32>(regs[2]);
+                GetCurrentThread(kernel).SetEnteredKernel();
+                const Result ret = ArbitrateLock(system, handle, address, tag);
+                kernel.CurrentPhysicalCore().SetSvcReturn0(process, static_cast<u64>(ret.raw));
+                return;
+            }
+            case static_cast<u32>(SvcId::SendSyncRequest): {
+                const Handle handle = static_cast<Handle>(regs[0]);
+                GetCurrentThread(kernel).SetEnteredKernel();
+                const Result ret = SendSyncRequest(system, handle);
+                kernel.CurrentPhysicalCore().SetSvcReturn0(process, static_cast<u64>(ret.raw));
+                return;
+            }
+            default:
+                break;
+            }
+        }
+    }
+
     std::array<uint64_t, 8> args;
     kernel.CurrentPhysicalCore().SaveSvcArguments(process, args);
     GetCurrentThread(kernel).SetEnteredKernel();
@@ -2509,18 +2552,19 @@ void Call(Core::System& system, u32 imm) {
     LOG_TRACE(Kernel_SVC, "{} [0]={:#x} [1]={:#x} [2]={:#x} [3]={:#x} [4]={:#x} [5]={:#x} [6]={:#x}",
         imm, GetArg64(args, 0), GetArg64(args, 1), GetArg64(args, 2),
         GetArg64(args, 3), GetArg64(args, 4), GetArg64(args, 5), GetArg64(args, 6));
-    // Set EDEN_NX2_SVC_TRACE=1 to log every SVC with its arguments and results, or
-    // EDEN_NX2_SVC_TRACE=<first>:<last> for presents first..last only (a frame-time profile).
-    static const std::pair<u64, u64> trace_range = [] {
-        const char* text = std::getenv("EDEN_NX2_SVC_TRACE");
-        if (text == nullptr) return std::pair<u64, u64>{1, 0};
-        const char* colon = std::strchr(text, ':');
-        if (colon == nullptr) return std::pair<u64, u64>{0, ~u64{}};
-        return std::pair<u64, u64>{std::strtoull(text, nullptr, 10), std::strtoull(colon + 1, nullptr, 10)};
-    }();
-    const u64 presents = Core::g_nx2_present_count.load(std::memory_order_relaxed);
-    const bool svc_trace = presents >= trace_range.first && presents <= trace_range.second;
-    if (svc_trace) {
+    bool svc_trace = false;
+    if (has_svc_trace) [[unlikely]] {
+        static const std::pair<u64, u64> trace_range = [] {
+            const char* text = std::getenv("EDEN_NX2_SVC_TRACE");
+            if (text == nullptr) return std::pair<u64, u64>{1, 0};
+            const char* colon = std::strchr(text, ':');
+            if (colon == nullptr) return std::pair<u64, u64>{0, ~u64{}};
+            return std::pair<u64, u64>{std::strtoull(text, nullptr, 10), std::strtoull(colon + 1, nullptr, 10)};
+        }();
+        const u64 presents = Core::g_nx2_present_count.load(std::memory_order_relaxed);
+        svc_trace = presents >= trace_range.first && presents <= trace_range.second;
+    }
+    if (svc_trace) [[unlikely]] {
         LOG_INFO(Kernel_SVC, "svc {:#04x} in  t{} [0]={:#x} [1]={:#x} [2]={:#x} [3]={:#x}", imm,
                  GetCurrentThread(kernel).GetThreadId(),
                  GetArg64(args, 0), GetArg64(args, 1), GetArg64(args, 2), GetArg64(args, 3));

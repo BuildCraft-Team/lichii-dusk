@@ -18,6 +18,7 @@
 #include "common/math_util.h"
 #include "common/scope_exit.h"
 #include "common/settings.h"
+#include "common/spin_recursive_mutex.h"
 #include "shader_recompiler/exception.h"
 #include "video_core/buffer_cache/indirect_buffer.h"
 #include "video_core/control/channel_state.h"
@@ -252,7 +253,7 @@ void RasterizerOpenGL::PrepareDraw(bool is_indexed, Func&& draw_func) {
 
     gpu.TickWork();
 
-    std::scoped_lock lock{buffer_cache.mutex, texture_cache.mutex};
+    Common::OrderedDualLock lock{buffer_cache.mutex, texture_cache.mutex};
     if (pipeline->UsesLocalMemory()) {
         program_manager.LocalMemoryWarmup();
     }
@@ -1446,7 +1447,7 @@ void RasterizerOpenGL::EndTransformFeedback() {
 void RasterizerOpenGL::InitializeChannel(Tegra::Control::ChannelState& channel) {
     CreateChannel(channel);
     {
-        std::scoped_lock lock{buffer_cache.mutex, texture_cache.mutex};
+        Common::OrderedDualLock lock{buffer_cache.mutex, texture_cache.mutex};
         texture_cache.CreateChannel(channel);
         buffer_cache.CreateChannel(channel);
     }
@@ -1459,7 +1460,7 @@ void RasterizerOpenGL::BindChannel(Tegra::Control::ChannelState& channel) {
     const s32 channel_id = channel.bind_id;
     BindToChannel(channel_id);
     {
-        std::scoped_lock lock{buffer_cache.mutex, texture_cache.mutex};
+        Common::OrderedDualLock lock{buffer_cache.mutex, texture_cache.mutex};
         texture_cache.BindToChannel(channel_id);
         buffer_cache.BindToChannel(channel_id);
     }
@@ -1472,7 +1473,7 @@ void RasterizerOpenGL::BindChannel(Tegra::Control::ChannelState& channel) {
 void RasterizerOpenGL::ReleaseChannel(s32 channel_id) {
     EraseChannel(channel_id);
     {
-        std::scoped_lock lock{buffer_cache.mutex, texture_cache.mutex};
+        Common::OrderedDualLock lock{buffer_cache.mutex, texture_cache.mutex};
         texture_cache.EraseChannel(channel_id);
         buffer_cache.EraseChannel(channel_id);
     }
@@ -1488,7 +1489,7 @@ AccelerateDMA::AccelerateDMA(BufferCache& buffer_cache_, TextureCache& texture_c
     : buffer_cache{buffer_cache_}, texture_cache{texture_cache_} {}
 
 bool AccelerateDMA::BufferCopy(GPUVAddr src_address, GPUVAddr dest_address, u64 amount) {
-    std::scoped_lock lock{buffer_cache.mutex, texture_cache.mutex};
+    Common::OrderedDualLock lock{buffer_cache.mutex, texture_cache.mutex};
     // DMACopy copies guest memory without telling the texture cache (see the Vulkan rasterizer).
     boost::container::small_vector<std::pair<DAddr, size_t>, 4> gpu_written;
     if (!buffer_cache.DMACopy(src_address, dest_address, amount, &gpu_written)) {
@@ -1507,7 +1508,7 @@ template <bool IS_IMAGE_UPLOAD>
 bool AccelerateDMA::DmaBufferImageCopy(const Tegra::DMA::ImageCopy& copy_info,
                                        const Tegra::DMA::BufferOperand& buffer_operand,
                                        const Tegra::DMA::ImageOperand& image_operand) {
-    std::scoped_lock lock{buffer_cache.mutex, texture_cache.mutex};
+    Common::OrderedDualLock lock{buffer_cache.mutex, texture_cache.mutex};
     const auto image_id = texture_cache.DmaImageId(image_operand, IS_IMAGE_UPLOAD);
     if (image_id == VideoCommon::NULL_IMAGE_ID) {
         return false;

@@ -17,6 +17,7 @@
 #include "core/hle/kernel/k_server_session.h"
 #include "core/hle/kernel/k_session.h"
 #include "core/hle/kernel/k_synchronization_object.h"
+#include "core/hle/kernel/k_thread.h"
 #include "core/hle/kernel/svc_results.h"
 #include "core/hle/service/hle_ipc.h"
 #include "core/hle/service/ipc_helpers.h"
@@ -149,7 +150,7 @@ Result ServerManager::RegisterSession(Kernel::KServerSession* server_session,
     }
 
     // Register to wait on the session.
-    this->LinkToDeferredList(session);
+    this->LinkToDeferredList(session, true);
 
     R_SUCCEED();
 }
@@ -264,7 +265,14 @@ void ServerManager::StartAdditionalHostThreads(const char* name, size_t num_thre
 }
 
 Result ServerManager::LoopProcess() {
+    const bool single_threaded = m_threads.empty();
+    if (single_threaded) {
+        m_single_thread_owner.store(Kernel::GetCurrentThreadPointer(m_system.Kernel()),
+                                    std::memory_order_relaxed);
+    }
+
     SCOPE_EXIT {
+        m_single_thread_owner.store(nullptr, std::memory_order_relaxed);
         // Join the additional host threads before returning, so the state the caller keeps on its
         // stack for the services (AM's WindowSystem) outlives any request they are still handling.
         m_threads.clear();
@@ -281,35 +289,69 @@ void ServerManager::SkipLoop() {
     m_loop_skipped = true;
 }
 
-void ServerManager::LinkToDeferredList(MultiWaitHolder* holder) {
+void ServerManager::LinkToDeferredList(MultiWaitHolder* holder, bool prioritize) {
+    // Fast path for single-threaded servers re-arming a holder on their own loop thread:
+    // m_multi_wait is exclusively owned by this thread and we are not inside WaitAny().
+    Kernel::KThread* const owner = m_single_thread_owner.load(std::memory_order_relaxed);
+    if (owner != nullptr && owner == Kernel::GetCurrentThreadPointer(m_system.Kernel())) [[likely]] {
+        if (prioritize) {
+            holder->LinkToMultiWaitFront(std::addressof(m_multi_wait));
+        } else {
+            holder->LinkToMultiWait(std::addressof(m_multi_wait));
+        }
+        return;
+    }
+
+    bool should_signal = false;
+
     // Link.
     {
         std::scoped_lock lk{m_deferred_list_mutex};
-        holder->LinkToMultiWait(std::addressof(m_deferred_list));
+        if (prioritize) {
+            holder->LinkToMultiWaitFront(std::addressof(m_deferred_list));
+        } else {
+            holder->LinkToMultiWait(std::addressof(m_deferred_list));
+        }
+        should_signal = m_waiting_in_wait_any;
     }
 
-    // Signal the wakeup event.
-    m_wakeup_event->Signal(m_system.Kernel());
-}
-
-void ServerManager::LinkDeferred() {
-    std::scoped_lock lk{m_deferred_list_mutex};
-    m_multi_wait.MoveAll(std::addressof(m_deferred_list));
+    // Only signal the wakeup event if a thread is currently blocked in WaitAny.
+    if (should_signal) {
+        m_wakeup_event->Signal(m_system.Kernel());
+    }
 }
 
 MultiWaitHolder* ServerManager::WaitSignaled() {
-    // Ensure we are the only thread waiting for this server.
-    std::scoped_lock lk{m_selection_mutex};
+    // Ensure we are the only thread waiting for this server. Single-threaded servers have no
+    // competing worker threads, so bypass the guest kernel selection mutex on their loop thread.
+    Kernel::KThread* const owner = m_single_thread_owner.load(std::memory_order_relaxed);
+    const bool is_single_thread =
+        owner != nullptr && owner == Kernel::GetCurrentThreadPointer(m_system.Kernel());
+    std::unique_lock<Mutex> lk{m_selection_mutex, std::defer_lock};
+    if (!is_single_thread) {
+        lk.lock();
+    }
 
     while (true) {
-        this->LinkDeferred();
+        {
+            std::scoped_lock dlk{m_deferred_list_mutex};
+            m_multi_wait.MoveAll(std::addressof(m_deferred_list));
 
-        // If we're done, return before we start waiting.
-        if (m_stop_source.stop_requested()) {
-            return nullptr;
+            // If we're done, return before we start waiting.
+            if (m_stop_source.stop_requested()) {
+                return nullptr;
+            }
+
+            m_waiting_in_wait_any = true;
         }
 
         auto* selected = m_multi_wait.WaitAny(m_system.Kernel());
+
+        {
+            std::scoped_lock dlk{m_deferred_list_mutex};
+            m_waiting_in_wait_any = false;
+        }
+
         if (selected == std::addressof(*m_wakeup_holder)) {
             // Clear and restart if we were woken up.
             m_wakeup_event->Clear(m_system.Kernel());
@@ -402,10 +444,7 @@ Result ServerManager::CompleteSyncRequest(Session* session) {
 
         // A deferral event handled while the request runs takes the deferred list before this
         // session can join it; the epoch tells whether that happened.
-        const u64 deferral_epoch = [this] {
-            std::scoped_lock ll{m_deferred_list_mutex};
-            return m_deferral_epoch;
-        }();
+        const u64 deferral_epoch = m_deferral_epoch.load(std::memory_order_acquire);
 
         service_res =
             session->GetManager()->CompleteSyncRequest(server_session, *session->GetContext());
@@ -431,7 +470,7 @@ Result ServerManager::CompleteSyncRequest(Session* session) {
         {
             std::scoped_lock ll{m_deferred_list_mutex};
             retire = server_session->GetParent()->IsClientClosed();
-            run_again = !retire && m_deferral_epoch != deferral_epoch;
+            run_again = !retire && m_deferral_epoch.load(std::memory_order_relaxed) != deferral_epoch;
             if (!retire && !run_again) {
                 m_deferred_sessions.push_back(session);
             }
@@ -448,9 +487,15 @@ Result ServerManager::CompleteSyncRequest(Session* session) {
     // Send the reply.
     res = server_session->SendReplyHLE(m_system.Kernel(), service_res == IPC::ResultSessionClosed);
 
-    // The reply is written: release the context, and with it the client thread, before another
-    // thread may receive the next request on this session.
-    session->GetContext().reset();
+    // The reply is written: release the context's client thread and descriptors before another
+    // thread may receive the next request on this session, keeping the context allocation for reuse.
+    if (auto& ctx = session->GetContext(); ctx) {
+        if (ctx.use_count() == 1) {
+            ctx->ReleaseRequest();
+        } else {
+            ctx.reset();
+        }
+    }
 
     // If the session has been closed, we're done.
     if (res == Kernel::ResultSessionClosed || service_res == IPC::ResultSessionClosed) {
@@ -462,7 +507,7 @@ Result ServerManager::CompleteSyncRequest(Session* session) {
     R_ASSERT(service_res);
 
     // We succeeded, so we can process future messages on this session.
-    this->LinkToDeferredList(session);
+    this->LinkToDeferredList(session, true);
 
     R_SUCCEED();
 }
@@ -474,7 +519,7 @@ Result ServerManager::OnDeferralEvent() {
     // Get and clear list, counting the event handled.
     const auto deferrals = [&] {
         std::scoped_lock lk{m_deferred_list_mutex};
-        ++m_deferral_epoch;
+        m_deferral_epoch.fetch_add(1, std::memory_order_release);
         return std::exchange(m_deferred_sessions, {});
     }();
 

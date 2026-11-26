@@ -44,6 +44,8 @@ enum : u8 {
     // Special entries
     DepthBiasGlobal,
 
+    PipelineKeyCore,
+
     LastCommonEntry,
 };
 
@@ -129,3 +131,15 @@ void FillBlock(Tegra::Engines::Maxwell3D::DirtyState::Tables& tables, std::size_
 void SetupDirtyFlags(Tegra::Engines::Maxwell3D::DirtyState::Tables& tables);
 
 } // namespace VideoCommon::Dirty
+
+namespace VideoCommon::PipeDirty {
+
+inline constexpr u8 Core = 1u << 0;
+inline constexpr u8 ColorFormats = 1u << 1;
+inline constexpr u8 Blend = 1u << 2;
+inline constexpr u8 VertexInput = 1u << 3;
+inline constexpr u8 ViewportSwizzles = 1u << 4;
+inline constexpr u8 DynState = 1u << 5;
+inline constexpr u8 All = 0x3Fu;
+
+} // namespace VideoCommon::PipeDirty

@@ -27,14 +27,14 @@ MultiWaitHolder* MultiWait::TimedWaitAny(Kernel::KernelCore& kernel, s64 timeout
 }
 
 MultiWaitHolder* MultiWait::TimedWaitImpl(Kernel::KernelCore& kernel, s64 timeout_tick) {
-    std::array<MultiWaitHolder*, Kernel::Svc::ArgumentHandleCountMax> holders{};
-    std::array<Kernel::KSynchronizationObject*, Kernel::Svc::ArgumentHandleCountMax> objects{};
+    std::array<MultiWaitHolder*, Kernel::Svc::ArgumentHandleCountMax> holders;
+    std::array<Kernel::KSynchronizationObject*, Kernel::Svc::ArgumentHandleCountMax> objects;
 
     s32 out_index = -1;
     s32 num_objects = 0;
 
     for (auto it = m_wait_list.begin(); it != m_wait_list.end(); it++) {
-        ASSERT(num_objects < Kernel::Svc::ArgumentHandleCountMax);
+        DEBUG_ASSERT(num_objects < Kernel::Svc::ArgumentHandleCountMax);
         holders[num_objects] = std::addressof(*it);
         objects[num_objects] = it->GetNativeHandle();
         num_objects++;

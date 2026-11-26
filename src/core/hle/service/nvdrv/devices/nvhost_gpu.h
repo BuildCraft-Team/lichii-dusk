@@ -13,6 +13,7 @@
 #include "common/common_funcs.h"
 #include "common/common_types.h"
 #include "common/swap.h"
+#include "common/thread.h"
 #include "core/hle/service/nvdrv/devices/nvdevice.h"
 #include "core/hle/service/nvdrv/nvdata.h"
 #include "video_core/dma_pusher.h"
@@ -199,6 +200,9 @@ private:
     s32_le GetObjectContextClassNumberIndex(CtxClasses class_number);
     NvResult AllocateObjectContext(IoctlAllocObjCtx& params);
 
+    void LogGPFIFOSubmit(DeviceFD fd, Ioctl command, unsigned int ioctl_version,
+                         std::span<const u8> input, size_t inline_size,
+                         std::span<const u8> output, NvResult result) const;
     NvResult SubmitGPFIFOImpl(IoctlSubmitGpfifo& params, Tegra::CommandList&& entries);
 
     Core::Memory::Memory& GetSessionMemory(DeviceFD fd);
@@ -220,7 +224,7 @@ private:
     std::shared_ptr<Tegra::Control::ChannelState> channel_state;
     ::Common::unordered_map<DeviceFD, NvCore::SessionId> sessions;
     u32 channel_syncpoint;
-    std::mutex channel_mutex;
+    Common::NativeMutex channel_mutex;
     // Fences of submits not yet waited for (EDEN_NX2_SYNC_SUBMIT_LAG), under channel_mutex.
     std::deque<NvFence> sync_lag_fences;
 

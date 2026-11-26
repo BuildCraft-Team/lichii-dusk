@@ -58,8 +58,16 @@ struct RecorderStatus {
 };
 [[nodiscard]] RecorderStatus GetRecorderStatus();
 
+/// Out-of-line slow path for NoteCpuWrite when GPU trace recording is active.
+void NoteCpuWriteImpl(const u8* pointer, size_t size);
+
 /// The guest CPU wrote [pointer, pointer + size) of guest physical memory. Call after the store.
-void NoteCpuWrite(const u8* pointer, size_t size);
+inline void NoteCpuWrite(const u8* pointer, size_t size) noexcept {
+    if (!g_recording.load(std::memory_order_relaxed) || size == 0) [[likely]] {
+        return;
+    }
+    NoteCpuWriteImpl(pointer, size);
+}
 /// The same, by device address, after a service wrote the range (GPU::InvalidateRegion).
 void NoteDeviceWrite(DAddr address, u64 size);
 

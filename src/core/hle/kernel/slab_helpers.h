@@ -33,6 +33,18 @@ public:
         kernel.SlabHeap<Derived>().Free(obj);
     }
 
+    template <typename Scheduler = KScheduler>
+    static Derived* AllocateLockedByScheduler(KernelCore& kernel) {
+        DEBUG_ASSERT(Scheduler::IsSchedulerLockedByCurrentThread(kernel));
+        return kernel.SlabHeap<Derived>().AllocateUnlocked(kernel);
+    }
+
+    template <typename Scheduler = KScheduler>
+    static void FreeLockedByScheduler(KernelCore& kernel, Derived* obj) {
+        DEBUG_ASSERT(Scheduler::IsSchedulerLockedByCurrentThread(kernel));
+        kernel.SlabHeap<Derived>().FreeUnlocked(obj);
+    }
+
     static size_t GetObjectSize(KernelCore& kernel) {
         return kernel.SlabHeap<Derived>().GetObjectSize();
     }

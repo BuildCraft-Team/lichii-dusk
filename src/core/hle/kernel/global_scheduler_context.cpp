@@ -49,7 +49,7 @@ void GlobalSchedulerContext::PreemptThreads(KernelCore& kernel) noexcept {
         59,
         59,
     };
-    ASSERT(KScheduler::IsSchedulerLockedByCurrentThread(kernel));
+    DEBUG_ASSERT(KScheduler::IsSchedulerLockedByCurrentThread(kernel));
     for (u32 core_id = 0; core_id < per_core.size(); core_id++)
         KScheduler::RotateScheduledQueue(kernel, core_id, per_core[core_id]);
 }
@@ -60,25 +60,45 @@ bool GlobalSchedulerContext::IsLocked() const noexcept {
 }
 
 void GlobalSchedulerContext::RegisterDummyThreadForWakeup(KThread* thread) noexcept {
-    ASSERT(this->IsLocked());
+    DEBUG_ASSERT(this->IsLocked());
     m_woken_dummy_threads.push_back(thread);
 }
 
 void GlobalSchedulerContext::UnregisterDummyThreadForWakeup(KThread* thread) noexcept {
-    ASSERT(this->IsLocked());
+    DEBUG_ASSERT(this->IsLocked());
     if(auto it = std::ranges::find(m_woken_dummy_threads, thread); it != m_woken_dummy_threads.end()) {
         *it = m_woken_dummy_threads.back();
         m_woken_dummy_threads.pop_back();
     }
 }
 
-void GlobalSchedulerContext::WakeupWaitingDummyThreads(KernelCore& kernel) noexcept {
-    ASSERT(this->IsLocked());
-    if (m_woken_dummy_threads.size() > 0) {
-        for (auto* thread : m_woken_dummy_threads)
-            thread->DummyThreadEndWait(kernel);
+namespace {
+thread_local boost::container::small_vector<KThread*, 16> t_deferred_dummy_wakes;
+}
+
+bool GlobalSchedulerContext::WakeupWaitingDummyThreads(KernelCore& kernel) noexcept {
+    DEBUG_ASSERT(this->IsLocked());
+    bool needs_notify = false;
+    if (!m_woken_dummy_threads.empty()) {
+        for (auto* thread : m_woken_dummy_threads) {
+            if (thread->DummyThreadMarkRunnableLocked(kernel)) {
+                t_deferred_dummy_wakes.push_back(thread);
+                needs_notify = true;
+            }
+        }
         m_woken_dummy_threads.clear();
     }
+    return needs_notify;
+}
+
+void GlobalSchedulerContext::NotifyDeferredDummyThreads() noexcept {
+    if (t_deferred_dummy_wakes.empty()) [[likely]] {
+        return;
+    }
+    for (auto* thread : t_deferred_dummy_wakes) {
+        thread->DummyThreadNotifyWake();
+    }
+    t_deferred_dummy_wakes.clear();
 }
 
 } // namespace Kernel

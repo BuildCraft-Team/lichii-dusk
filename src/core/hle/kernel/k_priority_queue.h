@@ -152,132 +152,291 @@ public:
 
     class KPriorityQueueImpl {
     public:
-        constexpr KPriorityQueueImpl() = default;
+        constexpr KPriorityQueueImpl() {
+            for (auto& core_queues : m_queues) {
+                for (auto& root : core_queues) {
+                    root.Initialize();
+                }
+            }
+        }
 
         constexpr void PushBack(s32 priority, s32 core, Member* member) {
-            ASSERT(IsValidCore(core));
-            ASSERT(IsValidPriority(priority));
+            DEBUG_ASSERT(IsValidCore(core));
+            DEBUG_ASSERT(IsValidPriority(priority));
 
             if (priority > LowestPriority) {
                 return;
             }
 
-            if (m_queues[priority].PushBack(core, member)) {
-                m_available_priorities[core].set(std::size_t(priority));
-            }
+            PushBackUnchecked(priority, core, member);
         }
 
         constexpr void PushFront(s32 priority, s32 core, Member* member) {
-            ASSERT(IsValidCore(core));
-            ASSERT(IsValidPriority(priority));
+            DEBUG_ASSERT(IsValidCore(core));
+            DEBUG_ASSERT(IsValidPriority(priority));
 
             if (priority > LowestPriority) {
                 return;
             }
 
-            if (m_queues[priority].PushFront(core, member)) {
-                m_available_priorities[core].set(std::size_t(priority));
-            }
+            PushFrontUnchecked(priority, core, member);
         }
 
         constexpr void Remove(s32 priority, s32 core, Member* member) {
-            ASSERT(IsValidCore(core));
-            ASSERT(IsValidPriority(priority));
+            DEBUG_ASSERT(IsValidCore(core));
+            DEBUG_ASSERT(IsValidPriority(priority));
 
             if (priority > LowestPriority) {
                 return;
             }
 
-            if (m_queues[priority].Remove(core, member)) {
-                m_available_priorities[core].reset(std::size_t(priority));
+            RemoveUnchecked(priority, core, member);
+        }
+
+#if defined(__GNUC__) || defined(__clang__)
+        __attribute__((always_inline))
+#elif defined(_MSC_VER)
+        __forceinline
+#endif
+        constexpr void PushBackUnchecked(s32 priority, s32 core, Member* member) {
+            DEBUG_ASSERT(IsValidCore(core));
+            DEBUG_ASSERT(HighestPriority <= priority && priority <= LowestPriority);
+
+            if (PushBackEntry(m_queues[core][priority], core, member)) [[likely]] {
+                SetPriorityBit(m_available_priorities[core], static_cast<size_t>(priority));
+            }
+        }
+
+#if defined(__GNUC__) || defined(__clang__)
+        __attribute__((always_inline))
+#elif defined(_MSC_VER)
+        __forceinline
+#endif
+        constexpr void PushFrontUnchecked(s32 priority, s32 core, Member* member) {
+            DEBUG_ASSERT(IsValidCore(core));
+            DEBUG_ASSERT(HighestPriority <= priority && priority <= LowestPriority);
+
+            if (PushFrontEntry(m_queues[core][priority], core, member)) [[likely]] {
+                SetPriorityBit(m_available_priorities[core], static_cast<size_t>(priority));
+            }
+        }
+
+#if defined(__GNUC__) || defined(__clang__)
+        __attribute__((always_inline))
+#elif defined(_MSC_VER)
+        __forceinline
+#endif
+        constexpr void RemoveUnchecked(s32 priority, s32 core, Member* member) {
+            DEBUG_ASSERT(IsValidCore(core));
+            DEBUG_ASSERT(HighestPriority <= priority && priority <= LowestPriority);
+
+            if (RemoveEntry(m_queues[core][priority], core, member)) [[likely]] {
+                ResetPriorityBit(m_available_priorities[core], static_cast<size_t>(priority));
             }
         }
 
         constexpr Member* GetFront(s32 core) const {
-            ASSERT(IsValidCore(core));
+            DEBUG_ASSERT(IsValidCore(core));
 
-            const s32 priority = s32(GetNextSet(m_available_priorities[core], size_t(-1)));
+            const s32 priority = static_cast<s32>(GetFirstSet(m_available_priorities[core]));
             if (priority <= LowestPriority) {
-                return m_queues[priority].GetFront(core);
+                return m_queues[core][priority].GetNext();
             } else {
                 return nullptr;
             }
         }
 
         constexpr Member* GetFront(s32 priority, s32 core) const {
-            ASSERT(IsValidCore(core));
-            ASSERT(IsValidPriority(priority));
+            DEBUG_ASSERT(IsValidCore(core));
+            DEBUG_ASSERT(IsValidPriority(priority));
 
             if (priority <= LowestPriority) {
-                return m_queues[priority].GetFront(core);
+                return m_queues[core][priority].GetNext();
             } else {
                 return nullptr;
             }
         }
 
-        template<size_t N>
-        constexpr size_t GetNextSet(std::bitset<N> const& bit, size_t n) const {
-            const size_t first = n + 1;
-            if (first >= bit.size()) {
-                return bit.size();
-            }
-            if constexpr (N <= 64) {
-                if (!std::is_constant_evaluated()) {
-                    const u64 remaining = bit.to_ullong() >> first;
-                    return remaining != 0 ? first + size_t(std::countr_zero(remaining)) : bit.size();
-                }
-            }
-            for (size_t i = first; i < bit.size(); i++)
-                if (bit[i])
-                    return i;
-            return bit.size();
-        }
-
         constexpr Member* GetNext(s32 core, const Member* member) const {
-            ASSERT(IsValidCore(core));
+            DEBUG_ASSERT(IsValidCore(core));
 
             Member* next = member->GetPriorityQueueEntry(core).GetNext();
             if (next == nullptr) {
-                s32 priority = s32(GetNextSet(m_available_priorities[core], member->GetPriority()));
-                if (priority <= LowestPriority)
-                    next = m_queues[priority].GetFront(core);
+                const s32 priority = static_cast<s32>(
+                    GetNextSet(m_available_priorities[core], static_cast<size_t>(member->GetPriority())));
+                if (priority <= LowestPriority) {
+                    next = m_queues[core][priority].GetNext();
+                }
             }
             return next;
         }
 
         constexpr void MoveToFront(s32 priority, s32 core, Member* member) {
-            ASSERT(IsValidCore(core));
-            ASSERT(IsValidPriority(priority));
+            DEBUG_ASSERT(IsValidCore(core));
+            DEBUG_ASSERT(IsValidPriority(priority));
 
             if (priority <= LowestPriority) {
-                m_queues[priority].Remove(core, member);
-                m_queues[priority].PushFront(core, member);
+                Entry& root = m_queues[core][priority];
+                RemoveEntry(root, core, member);
+                PushFrontEntry(root, core, member);
             }
         }
 
         constexpr Member* MoveToBack(s32 priority, s32 core, Member* member) {
-            ASSERT(IsValidCore(core));
-            ASSERT(IsValidPriority(priority));
+            DEBUG_ASSERT(IsValidCore(core));
+            DEBUG_ASSERT(IsValidPriority(priority));
 
             if (priority <= LowestPriority) {
-                m_queues[priority].Remove(core, member);
-                m_queues[priority].PushBack(core, member);
-                return m_queues[priority].GetFront(core);
+                Entry& root = m_queues[core][priority];
+                RemoveEntry(root, core, member);
+                PushBackEntry(root, core, member);
+                return root.GetNext();
             } else {
                 return nullptr;
             }
         }
 
     private:
-        std::array<KPerCoreQueue, NumPriority> m_queues{};
-        std::array<std::bitset<NumPriority>, NumCores> m_available_priorities{};
+        static constexpr bool PushBackEntry(Entry& root, s32 core, Member* member) {
+            Entry& member_entry = member->GetPriorityQueueEntry(core);
+            Member* const tail = root.GetPrev();
+            if (tail == nullptr) [[likely]] {
+                member_entry.Initialize();
+                root.SetNext(member);
+                root.SetPrev(member);
+                return true;
+            }
+
+            member_entry.SetPrev(tail);
+            member_entry.SetNext(nullptr);
+            tail->GetPriorityQueueEntry(core).SetNext(member);
+            root.SetPrev(member);
+
+            return false;
+        }
+
+        static constexpr bool PushFrontEntry(Entry& root, s32 core, Member* member) {
+            Entry& member_entry = member->GetPriorityQueueEntry(core);
+            Member* const head = root.GetNext();
+            if (head == nullptr) [[likely]] {
+                member_entry.Initialize();
+                root.SetPrev(member);
+                root.SetNext(member);
+                return true;
+            }
+
+            member_entry.SetPrev(nullptr);
+            member_entry.SetNext(head);
+            head->GetPriorityQueueEntry(core).SetPrev(member);
+            root.SetNext(member);
+
+            return false;
+        }
+
+        static constexpr bool RemoveEntry(Entry& root, s32 core, Member* member) {
+            Entry& member_entry = member->GetPriorityQueueEntry(core);
+            Member* const prev = member_entry.GetPrev();
+            Member* const next = member_entry.GetNext();
+            if (prev == nullptr && next == nullptr) [[likely]] {
+                root.Initialize();
+                return true;
+            }
+            Entry& prev_entry = (prev != nullptr) ? prev->GetPriorityQueueEntry(core) : root;
+            Entry& next_entry = (next != nullptr) ? next->GetPriorityQueueEntry(core) : root;
+
+            prev_entry.SetNext(next);
+            next_entry.SetPrev(prev);
+
+            return root.GetNext() == nullptr;
+        }
+
+        static constexpr bool UseFastMask = NumPriority <= 64;
+        using PriorityMaskType = std::conditional_t<UseFastMask, u64, std::bitset<NumPriority>>;
+
+        static constexpr void SetPriorityBit(PriorityMaskType& mask, size_t priority) noexcept {
+            if constexpr (UseFastMask) {
+                mask |= (UINT64_C(1) << priority);
+            } else {
+                mask.set(priority);
+            }
+        }
+
+        static constexpr void ResetPriorityBit(PriorityMaskType& mask, size_t priority) noexcept {
+            if constexpr (UseFastMask) {
+                mask &= ~(UINT64_C(1) << priority);
+            } else {
+                mask.reset(priority);
+            }
+        }
+
+        static constexpr size_t GetFirstSet(const PriorityMaskType& mask) noexcept {
+            if constexpr (UseFastMask) {
+                return mask != 0 ? static_cast<size_t>(std::countr_zero(mask)) : NumPriority;
+            } else {
+                for (size_t i = 0; i < mask.size(); i++) {
+                    if (mask[i]) {
+                        return i;
+                    }
+                }
+                return mask.size();
+            }
+        }
+
+        static constexpr size_t GetNextSet(const PriorityMaskType& mask, size_t n) noexcept {
+            const size_t first = n + 1;
+            if (first >= NumPriority) {
+                return NumPriority;
+            }
+            if constexpr (UseFastMask) {
+                const u64 remaining = mask >> first;
+                return remaining != 0 ? first + static_cast<size_t>(std::countr_zero(remaining))
+                                      : NumPriority;
+            } else {
+                for (size_t i = first; i < mask.size(); i++) {
+                    if (mask[i]) {
+                        return i;
+                    }
+                }
+                return mask.size();
+            }
+        }
+
+        std::array<PriorityMaskType, NumCores> m_available_priorities{};
+        std::array<std::array<Entry, NumPriority>, NumCores> m_queues{};
     };
 
 private:
     KPriorityQueueImpl m_scheduled_queue;
     KPriorityQueueImpl m_suggested_queue;
+    std::array<u32, NumCores> m_scheduled_counts{};
+    u64 m_multi_runnable_mask{0};
+    u32 m_unassigned_count{0};
 
 private:
+    constexpr void IncrementScheduledCount(s32 core) noexcept {
+        if (core >= 0) [[likely]] {
+            DEBUG_ASSERT(IsValidCore(core));
+            if (++m_scheduled_counts[static_cast<size_t>(core)] == 2) {
+                m_multi_runnable_mask |= (UINT64_C(1) << core);
+            }
+        } else {
+            ++m_unassigned_count;
+        }
+    }
+
+    constexpr void DecrementScheduledCount(s32 core) noexcept {
+        if (core >= 0) [[likely]] {
+            DEBUG_ASSERT(IsValidCore(core));
+            DEBUG_ASSERT(m_scheduled_counts[static_cast<size_t>(core)] > 0);
+            if (--m_scheduled_counts[static_cast<size_t>(core)] == 1) {
+                m_multi_runnable_mask &= ~(UINT64_C(1) << core);
+            }
+        } else {
+            DEBUG_ASSERT(m_unassigned_count > 0);
+            --m_unassigned_count;
+        }
+    }
+
     static constexpr void ClearAffinityBit(u64& affinity, s32 core) {
         affinity &= ~(UINT64_C(1) << core);
     }
@@ -289,56 +448,85 @@ private:
     }
 
     constexpr void PushBack(s32 priority, Member* member) {
-        ASSERT(IsValidPriority(priority));
+        DEBUG_ASSERT(IsValidPriority(priority));
+        if (priority > LowestPriority) [[unlikely]] {
+            return;
+        }
 
         // Push onto the scheduled queue for its core, if we can.
         u64 affinity = member->GetAffinityMask().GetAffinityMask();
-        if (const s32 core = member->GetActiveCore(); core >= 0) {
-            m_scheduled_queue.PushBack(priority, core, member);
+        const s32 core = member->GetActiveCore();
+        if (core >= 0) [[likely]] {
+            m_scheduled_queue.PushBackUnchecked(priority, core, member);
             ClearAffinityBit(affinity, core);
         }
+        IncrementScheduledCount(core);
 
         // And suggest the thread for all other cores.
         while (affinity) {
-            m_suggested_queue.PushBack(priority, GetNextCore(affinity), member);
+            m_suggested_queue.PushBackUnchecked(priority, GetNextCore(affinity), member);
         }
     }
 
     constexpr void PushFront(s32 priority, Member* member) {
-        ASSERT(IsValidPriority(priority));
+        DEBUG_ASSERT(IsValidPriority(priority));
+        if (priority > LowestPriority) [[unlikely]] {
+            return;
+        }
 
         // Push onto the scheduled queue for its core, if we can.
         u64 affinity = member->GetAffinityMask().GetAffinityMask();
-        if (const s32 core = member->GetActiveCore(); core >= 0) {
-            m_scheduled_queue.PushFront(priority, core, member);
+        const s32 core = member->GetActiveCore();
+        if (core >= 0) [[likely]] {
+            m_scheduled_queue.PushFrontUnchecked(priority, core, member);
             ClearAffinityBit(affinity, core);
         }
+        IncrementScheduledCount(core);
 
         // And suggest the thread for all other cores.
         // Note: Nintendo pushes onto the back of the suggested queue, not the front.
         while (affinity) {
-            m_suggested_queue.PushBack(priority, GetNextCore(affinity), member);
+            m_suggested_queue.PushBackUnchecked(priority, GetNextCore(affinity), member);
         }
     }
 
     constexpr void Remove(s32 priority, Member* member) {
-        ASSERT(IsValidPriority(priority));
+        DEBUG_ASSERT(IsValidPriority(priority));
+        if (priority > LowestPriority) [[unlikely]] {
+            return;
+        }
 
         // Remove from the scheduled queue for its core.
         u64 affinity = member->GetAffinityMask().GetAffinityMask();
-        if (const s32 core = member->GetActiveCore(); core >= 0) {
-            m_scheduled_queue.Remove(priority, core, member);
+        const s32 core = member->GetActiveCore();
+        if (core >= 0) [[likely]] {
+            m_scheduled_queue.RemoveUnchecked(priority, core, member);
             ClearAffinityBit(affinity, core);
         }
+        DecrementScheduledCount(core);
 
         // Remove from the suggested queue for all other cores.
         while (affinity) {
-            m_suggested_queue.Remove(priority, GetNextCore(affinity), member);
+            m_suggested_queue.RemoveUnchecked(priority, GetNextCore(affinity), member);
         }
     }
 
 public:
     constexpr KPriorityQueue() = default;
+
+    // Runnable-count getters for O(1) Pass-2 migration short-circuiting.
+    constexpr u64 GetMultiRunnableMask() const noexcept {
+        return m_multi_runnable_mask;
+    }
+
+    constexpr u32 GetUnassignedCount() const noexcept {
+        return m_unassigned_count;
+    }
+
+    constexpr u32 GetScheduledCount(s32 core) const noexcept {
+        DEBUG_ASSERT(IsValidCore(core));
+        return m_scheduled_counts[static_cast<size_t>(core)];
+    }
 
     // Getters.
     constexpr Member* GetScheduledFront(s32 core) const {
@@ -413,7 +601,7 @@ public:
             return;
         }
 
-        ASSERT(IsValidPriority(prev_priority));
+        DEBUG_ASSERT(IsValidPriority(prev_priority));
 
         // Remove the member from the queues.
         const s32 new_priority = member->GetPriority();
@@ -436,6 +624,9 @@ public:
 
         // Get the new information.
         const s32 priority = member->GetPriority();
+        if (priority > LowestPriority) [[unlikely]] {
+            return;
+        }
         const AffinityMaskType& new_affinity = member->GetAffinityMask();
         const s32 new_core = member->GetActiveCore();
 
@@ -443,9 +634,9 @@ public:
         for (s32 core = 0; core < static_cast<s32>(NumCores); core++) {
             if (prev_affinity.GetAffinity(core)) {
                 if (core == prev_core) {
-                    m_scheduled_queue.Remove(priority, core, member);
+                    m_scheduled_queue.RemoveUnchecked(priority, core, member);
                 } else {
-                    m_suggested_queue.Remove(priority, core, member);
+                    m_suggested_queue.RemoveUnchecked(priority, core, member);
                 }
             }
         }
@@ -454,11 +645,16 @@ public:
         for (s32 core = 0; core < static_cast<s32>(NumCores); core++) {
             if (new_affinity.GetAffinity(core)) {
                 if (core == new_core) {
-                    m_scheduled_queue.PushBack(priority, core, member);
+                    m_scheduled_queue.PushBackUnchecked(priority, core, member);
                 } else {
-                    m_suggested_queue.PushBack(priority, core, member);
+                    m_suggested_queue.PushBackUnchecked(priority, core, member);
                 }
             }
+        }
+
+        if (prev_core != new_core) {
+            DecrementScheduledCount(prev_core);
+            IncrementScheduledCount(new_core);
         }
     }
 
@@ -471,27 +667,32 @@ public:
         // Get the new information.
         const s32 new_core = member->GetActiveCore();
         const s32 priority = member->GetPriority();
+        if (priority > LowestPriority) [[unlikely]] {
+            return;
+        }
 
         // We don't need to do anything if the core is the same.
         if (prev_core != new_core) {
             // Remove from the scheduled queue for the previous core.
             if (prev_core >= 0) {
-                m_scheduled_queue.Remove(priority, prev_core, member);
+                m_scheduled_queue.RemoveUnchecked(priority, prev_core, member);
             }
+            DecrementScheduledCount(prev_core);
 
             // Remove from the suggested queue and add to the scheduled queue for the new core.
             if (new_core >= 0) {
-                m_suggested_queue.Remove(priority, new_core, member);
+                m_suggested_queue.RemoveUnchecked(priority, new_core, member);
                 if (to_front) {
-                    m_scheduled_queue.PushFront(priority, new_core, member);
+                    m_scheduled_queue.PushFrontUnchecked(priority, new_core, member);
                 } else {
-                    m_scheduled_queue.PushBack(priority, new_core, member);
+                    m_scheduled_queue.PushBackUnchecked(priority, new_core, member);
                 }
             }
+            IncrementScheduledCount(new_core);
 
             // Add to the suggested queue for the previous core.
             if (prev_core >= 0) {
-                m_suggested_queue.PushBack(priority, prev_core, member);
+                m_suggested_queue.PushBackUnchecked(priority, prev_core, member);
             }
         }
     }

@@ -21,7 +21,8 @@ namespace Kernel::Nx2ThreadStats {
 namespace {
 
 constexpr u64 ReportSeconds = 10;
-constexpr size_t ReportThreads = 8;
+constexpr size_t ReportThreads = 28;
+constexpr size_t TrackedSvcs = 144;
 
 // A thread's totals: guest counter ticks, except the counts and HeldNs.
 enum ThreadField : size_t {
@@ -82,6 +83,7 @@ struct Counters {
     std::atomic<u8> wait_kind{};
     std::atomic<u32> svc{}; ///< The thread's last SVC: what it waits in
     Totals<ThreadFields> totals{};
+    Totals<TrackedSvcs> svc_counts{};
 };
 
 namespace {
@@ -89,6 +91,7 @@ namespace {
 struct Entry {
     std::unique_ptr<Counters> counters;
     Snapshot<ThreadFields> previous{};
+    Snapshot<TrackedSvcs> previous_svcs{};
 };
 
 std::mutex g_registry_mutex;
@@ -173,14 +176,16 @@ void Report(u64 now) {
     struct Row {
         const Counters* counters;
         Snapshot<ThreadFields> delta;
+        Snapshot<TrackedSvcs> svc_delta;
     };
     std::vector<Row> rows;
     {
         std::scoped_lock lk{g_registry_mutex};
         for (auto& entry : g_registry) {
             const auto delta = Delta(entry.counters->totals, entry.previous);
+            const auto svc_delta = Delta(entry.counters->svc_counts, entry.previous_svcs);
             if (delta[OnCore] != 0 || delta[Jit] != 0) {
-                rows.push_back({entry.counters.get(), delta});
+                rows.push_back({entry.counters.get(), delta, svc_delta});
             }
         }
     }
@@ -191,7 +196,7 @@ void Report(u64 now) {
              seconds, presents, rows.size());
     for (size_t i = 0; i < rows.size(); ++i) {
         const auto& d = rows[i].delta;
-        if (i >= ReportThreads && d[Presents] == 0) {
+        if (i >= ReportThreads && d[Presents] == 0 && ms(d[OnCore]) < 0.15) {
             continue;
         }
         const Counters& c = *rows[i].counters;
@@ -209,6 +214,22 @@ void Report(u64 now) {
             waits += fmt::format(", {} {:.2f} in {:.1f}", WaitNames[kind],
                                  ms(d[WaitTicks + kind]), per_frame(d[WaitCounts + kind]));
         }
+        std::string top_svcs;
+        if (d[Svcs] != 0) {
+            std::vector<std::pair<u64, u32>> svcs;
+            for (u32 id = 0; id < TrackedSvcs; ++id) {
+                if (rows[i].svc_delta[id] != 0) {
+                    svcs.emplace_back(rows[i].svc_delta[id], id);
+                }
+            }
+            std::sort(svcs.begin(), svcs.end(),
+                      [](const auto& a, const auto& b) { return a.first > b.first; });
+            top_svcs = " [SVCs:";
+            for (size_t k = 0; k < std::min<size_t>(svcs.size(), 6); ++k) {
+                top_svcs += fmt::format(" {:#x}={:.1f}", svcs[k].second, per_frame(svcs[k].first));
+            }
+            top_svcs += "]";
+        }
         const std::string presenter =
             d[Presents] != 0 ? fmt::format(" (presents {:.2f} a frame)", per_frame(d[Presents]))
                              : std::string{};
@@ -216,11 +237,11 @@ void Report(u64 now) {
                  "  t{}{} {} prio {} mask {:#x}: on core {:.2f} (JIT {:.2f}: game code {:.2f}, "
                  "counter polling {:.2f} of it {:.2f} tight, hint spin {:.2f}, cached memory {:.2f} "
                  "in {:.1f} calls with read-back {:.2f} in {:.1f}; outside the JIT {:.2f} with "
-                 "{:.1f} SVCs), ready {:.2f}, waiting {:.2f} ({})",
+                 "{:.1f} SVCs{}), ready {:.2f}, waiting {:.2f} ({})",
                  c.thread_id, presenter, c.process, c.priority.load(std::memory_order_relaxed),
                  c.affinity, ms(d[OnCore]), ms(d[Jit]), ms(game), ms(d[Poll]), ms(d[TightPoll]),
                  ms(d[HintSpin]), ms(d[Memory]), per_frame(d[MemoryCalls]), ms(d[ReadBack]),
-                 per_frame(d[ReadBacks]), ms(outside), per_frame(d[Svcs]), ms(d[Ready]),
+                 per_frame(d[ReadBacks]), ms(outside), per_frame(d[Svcs]), top_svcs, ms(d[Ready]),
                  ms(waited), waits);
     }
 
@@ -308,6 +329,9 @@ void EndRun(KThread* thread, size_t core, u64 start, u64 end, Exit exit, u32 svc
         Add(t[ReadBacks], run.read_backs);
         if (exit == Exit::Svc) {
             Add(t[Svcs], 1);
+            if (svc < TrackedSvcs) {
+                Add(counters->svc_counts[svc], 1);
+            }
             counters->svc.store(svc, std::memory_order_relaxed);
         }
     }

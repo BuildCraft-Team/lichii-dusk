@@ -6,6 +6,7 @@
 #pragma once
 
 #include <array>
+#include <atomic>
 #include <functional>
 #include <list>
 #include <memory>
@@ -75,6 +76,34 @@ class KWorkerTaskManager;
 class KCodeMemory;
 class PhysicalCore;
 
+/// Trivial hot thread-local kernel pointers.
+/// IMPORTANT: Guest KThread fibers migrate across OS core threads via Common::Fiber::YieldTo()
+/// (SwitchToFiber). Standard C++ `thread_local` address calculation (`@llvm.threadlocal.address`)
+/// is `readnone` and gets hoisted/CSE'd by LLVM across `YieldTo()`, causing a migrated fiber to
+/// access the previous OS thread's TLS! On Windows x64 we instead bind `&g_hot_tls` into a
+/// verified TEB `TlsSlots[]` entry and load it via `asm volatile("movq %%gs:(%1), %0", ...)` so
+/// every hot lookup is a single unhoistable 1-cycle TEB read with zero function call overhead.
+struct HotThreadLocalData {
+    KThread* current_thread{};
+    KScheduler* current_scheduler{};
+    PhysicalCore* current_physical_core{};
+    u32 host_thread_id{0xFFFFFFFFU};
+    bool is_phantom_mode_for_singlecore{false};
+};
+
+#if defined(_WIN32) && defined(__x86_64__) && !defined(_MSC_VER)
+extern u32 g_hot_tls_teb_offset;
+
+[[nodiscard]] inline HotThreadLocalData* TryGetHotTls() noexcept {
+    if (const u32 off = g_hot_tls_teb_offset; off != 0) [[likely]] {
+        HotThreadLocalData* ptr;
+        asm volatile("movq %%gs:(%1), %0" : "=r"(ptr) : "r"(static_cast<u64>(off)));
+        return ptr;
+    }
+    return nullptr;
+}
+#endif
+
 namespace Init {
 struct KSlabResourceCounts;
 }
@@ -139,34 +168,87 @@ public:
     std::list<KScopedAutoObject<KProcess>> GetProcessList();
 
     /// Gets the sole instance of the global scheduler
-    Kernel::GlobalSchedulerContext& GlobalSchedulerContext();
+    Kernel::GlobalSchedulerContext& GlobalSchedulerContext() {
+        return *m_global_scheduler_context;
+    }
 
     /// Gets the sole instance of the global scheduler
-    const Kernel::GlobalSchedulerContext& GlobalSchedulerContext() const;
+    const Kernel::GlobalSchedulerContext& GlobalSchedulerContext() const {
+        return *m_global_scheduler_context;
+    }
 
     /// Gets the sole instance of the Scheduler assoviated with cpu core 'id'
-    Kernel::KScheduler& Scheduler(std::size_t id);
+    Kernel::KScheduler& Scheduler(std::size_t id) {
+        return *m_schedulers_ptr[id];
+    }
 
     /// Gets the sole instance of the Scheduler assoviated with cpu core 'id'
-    const Kernel::KScheduler& Scheduler(std::size_t id) const;
+    const Kernel::KScheduler& Scheduler(std::size_t id) const {
+        return *m_schedulers_ptr[id];
+    }
 
     /// Gets the an instance of the respective physical CPU core.
-    Kernel::PhysicalCore& PhysicalCore(std::size_t id);
+    Kernel::PhysicalCore& PhysicalCore(std::size_t id) {
+        return *m_cores_ptr[id];
+    }
 
     /// Gets the an instance of the respective physical CPU core.
-    const Kernel::PhysicalCore& PhysicalCore(std::size_t id) const;
+    const Kernel::PhysicalCore& PhysicalCore(std::size_t id) const {
+        return *m_cores_ptr[id];
+    }
 
     /// Gets the current physical core index for the running host thread.
-    std::size_t CurrentPhysicalCoreIndex() const;
+    [[nodiscard]] inline std::size_t CurrentPhysicalCoreIndex() const noexcept {
+#if defined(_WIN32) && defined(__x86_64__) && !defined(_MSC_VER)
+        if (m_is_multicore) [[likely]] {
+            if (const u32 off = g_hot_tls_teb_offset; off != 0) [[likely]] {
+                HotThreadLocalData* tls;
+                asm volatile("movq %%gs:(%1), %0" : "=r"(tls) : "r"(static_cast<u64>(off)));
+                const u32 core_id = tls != nullptr ? tls->host_thread_id : 0xFFFFFFFFU;
+                return core_id < Core::Hardware::NUM_CPU_CORES
+                           ? core_id
+                           : (Core::Hardware::NUM_CPU_CORES - 1);
+            }
+        }
+#endif
+        return CurrentPhysicalCoreIndexSlow();
+    }
 
     /// Gets the sole instance of the Scheduler at the current running core.
-    Kernel::KScheduler* CurrentScheduler();
+    [[nodiscard]] inline Kernel::KScheduler* CurrentScheduler() noexcept {
+#if defined(_WIN32) && defined(__x86_64__) && !defined(_MSC_VER)
+        if (m_is_multicore) [[likely]] {
+            if (const u32 off = g_hot_tls_teb_offset; off != 0) [[likely]] {
+                HotThreadLocalData* tls;
+                asm volatile("movq %%gs:(%1), %0" : "=r"(tls) : "r"(static_cast<u64>(off)));
+                return tls != nullptr ? tls->current_scheduler : nullptr;
+            }
+        }
+#endif
+        return CurrentSchedulerSlow();
+    }
 
     /// Gets the an instance of the current physical CPU core.
-    Kernel::PhysicalCore& CurrentPhysicalCore();
+    [[nodiscard]] inline Kernel::PhysicalCore& CurrentPhysicalCore() noexcept {
+#if defined(_WIN32) && defined(__x86_64__) && !defined(_MSC_VER)
+        if (auto* const tls = TryGetHotTls();
+            tls != nullptr && tls->current_physical_core != nullptr) [[likely]] {
+            return *tls->current_physical_core;
+        }
+#endif
+        return CurrentPhysicalCoreSlow();
+    }
 
     /// Gets the an instance of the current physical CPU core.
-    const Kernel::PhysicalCore& CurrentPhysicalCore() const;
+    [[nodiscard]] inline const Kernel::PhysicalCore& CurrentPhysicalCore() const noexcept {
+#if defined(_WIN32) && defined(__x86_64__) && !defined(_MSC_VER)
+        if (const auto* const tls = TryGetHotTls();
+            tls != nullptr && tls->current_physical_core != nullptr) [[likely]] {
+            return *tls->current_physical_core;
+        }
+#endif
+        return CurrentPhysicalCoreSlow();
+    }
 
     /// Gets the an instance of the hardware timer.
     Kernel::KHardwareTimer& HardwareTimer();
@@ -198,13 +280,40 @@ public:
     void RunServer(std::unique_ptr<Service::ServerManager>&& server_manager);
 
     /// Gets the current host_thread/guest_thread pointer.
-    KThread* GetCurrentEmuThread() const;
+    [[nodiscard]] inline KThread* GetCurrentEmuThread() const noexcept {
+#if defined(_WIN32) && defined(__x86_64__) && !defined(_MSC_VER)
+        if (auto* const tls = TryGetHotTls(); tls != nullptr && tls->current_thread != nullptr)
+            [[likely]] {
+            return tls->current_thread;
+        }
+#endif
+        return GetCurrentEmuThreadSlow();
+    }
 
     /// Sets the current guest_thread pointer.
-    void SetCurrentEmuThread(KThread* thread);
+    inline void SetCurrentEmuThread(KThread* thread) noexcept {
+#if defined(_WIN32) && defined(__x86_64__) && !defined(_MSC_VER)
+        if (auto* const tls = TryGetHotTls(); tls != nullptr) [[likely]] {
+            tls->current_thread = thread;
+            return;
+        }
+#endif
+        SetCurrentEmuThreadSlow(thread);
+    }
 
     /// Gets the current host_thread handle.
-    u32 GetCurrentHostThreadID() const;
+    [[nodiscard]] inline u32 GetCurrentHostThreadID() const noexcept {
+#if defined(_WIN32) && defined(__x86_64__) && !defined(_MSC_VER)
+        if (m_is_multicore) [[likely]] {
+            if (const u32 off = g_hot_tls_teb_offset; off != 0) [[likely]] {
+                HotThreadLocalData* tls;
+                asm volatile("movq %%gs:(%1), %0" : "=r"(tls) : "r"(static_cast<u64>(off)));
+                return tls != nullptr ? tls->host_thread_id : 0xFFFFFFFFU;
+            }
+        }
+#endif
+        return GetCurrentHostThreadIDSlow();
+    }
 
     /// Register the current thread as a CPU Core Thread.
     void RegisterCoreThread(std::size_t core_id);
@@ -275,16 +384,29 @@ public:
     /// Notify emulated CPU cores to shut down.
     void ShutdownCores();
 
-    bool IsMulticore() const;
+    bool IsMulticore() const {
+        return m_is_multicore;
+    }
 
-    bool IsShuttingDown() const;
+    bool IsShuttingDown() const {
+        return m_is_shutting_down.load(std::memory_order_relaxed);
+    }
 
     /// Workaround for single-core mode when preempting threads while idle.
-    bool IsPhantomModeForSingleCore() const;
+    bool IsPhantomModeForSingleCore() const {
+        if (m_is_multicore) [[likely]] {
+            return false;
+        }
+        return IsPhantomModeForSingleCoreSlow();
+    }
     void SetIsPhantomModeForSingleCore(bool value);
 
-    Core::System& System();
-    const Core::System& System() const;
+    Core::System& System() {
+        return *m_system_ptr;
+    }
+    const Core::System& System() const {
+        return *m_system_ptr;
+    }
 
     /// Gets the slab heap for the specified kernel object type.
     template <typename T>
@@ -327,8 +449,24 @@ private:
     /// Provides a const reference to the global handle table.
     const KHandleTable& GlobalHandleTable() const;
 
+    bool IsPhantomModeForSingleCoreSlow() const;
+    size_t CurrentPhysicalCoreIndexSlow() const noexcept;
+    Kernel::KScheduler* CurrentSchedulerSlow() noexcept;
+    Kernel::PhysicalCore& CurrentPhysicalCoreSlow() noexcept;
+    const Kernel::PhysicalCore& CurrentPhysicalCoreSlow() const noexcept;
+    KThread* GetCurrentEmuThreadSlow() const noexcept;
+    void SetCurrentEmuThreadSlow(KThread* thread) noexcept;
+    u32 GetCurrentHostThreadIDSlow() const noexcept;
+
     struct Impl;
     std::unique_ptr<Impl> impl;
+
+    Core::System* m_system_ptr{};
+    Kernel::GlobalSchedulerContext* m_global_scheduler_context{};
+    std::array<Kernel::KScheduler*, Core::Hardware::NUM_CPU_CORES> m_schedulers_ptr{};
+    std::array<Kernel::PhysicalCore*, Core::Hardware::NUM_CPU_CORES> m_cores_ptr{};
+    bool m_is_multicore{};
+    std::atomic_bool m_is_shutting_down{};
 
     bool exception_exited{};
 

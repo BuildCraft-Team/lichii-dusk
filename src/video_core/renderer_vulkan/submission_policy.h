@@ -31,14 +31,17 @@ inline std::optional<u32> ParseBudget(std::string_view value) {
 }
 
 constexpr Action Advance(u32& counter, bool native, bool android,
-                         u32 native_budget = DefaultNativeBudget, u32 legacy_budget = 4096) {
+                         u32 native_budget = DefaultNativeBudget, u32 legacy_budget = 4096,
+                         u32 native_dispatch_interval = 32) {
     ++counter;
     if (native && !android) {
         if (counter >= native_budget) {
             counter = 0;
             return Action::Flush;
         }
-        return counter % 32 == 0 ? Action::Dispatch : Action::None;
+        return native_dispatch_interval != 0 && counter % native_dispatch_interval == 0
+                   ? Action::Dispatch
+                   : Action::None;
     }
     const u32 check_mask = android ? 3 : 31;
     if ((counter & check_mask) != check_mask) {

@@ -50,6 +50,9 @@ static_assert(Nx2GpuAddressSpaceSize == (1ULL << 40));
 // reads the command list. One bit per 4 KiB of the 36-bit device address space (2 MiB).
 inline constexpr u64 Nx2WrittenPageBits = 12;
 inline std::array<std::atomic<u64>, (u64{1} << (36 - Nx2WrittenPageBits)) / 64> g_nx2_gpu_written_pages{};
+/// Monotonic epoch bumped whenever any page transitions 0->1 in g_nx2_gpu_written_pages or
+/// g_nx2_command_list_pages (or when they are cleared), used by constant-buffer cache validation.
+inline std::atomic<u64> g_nx2_written_or_list_epoch{1};
 
 inline void Nx2MarkGpuWritten(u64 device_address, u64 size) {
     if (size == 0) {
@@ -57,6 +60,7 @@ inline void Nx2MarkGpuWritten(u64 device_address, u64 size) {
     }
     const u64 last = std::min<u64>((device_address + size - 1) >> Nx2WrittenPageBits,
                                    g_nx2_gpu_written_pages.size() * 64 - 1);
+    bool any_new = false;
     // A word at a time: storage buffers of several MiB are marked on every draw that binds them.
     for (u64 page = device_address >> Nx2WrittenPageBits; page <= last;) {
         const u64 first_bit = page % 64;
@@ -64,9 +68,13 @@ inline void Nx2MarkGpuWritten(u64 device_address, u64 size) {
         const u64 mask = (bits == 64 ? ~u64{0} : (u64{1} << bits) - 1) << first_bit;
         auto& word = g_nx2_gpu_written_pages[page / 64];
         if ((word.load(std::memory_order_relaxed) & mask) != mask) {
-            word.fetch_or(mask, std::memory_order_relaxed);
+            const u64 prev = word.fetch_or(mask, std::memory_order_relaxed);
+            any_new |= (prev & mask) != mask;
         }
         page += bits;
+    }
+    if (any_new) [[unlikely]] {
+        g_nx2_written_or_list_epoch.fetch_add(1, std::memory_order_release);
     }
 }
 
@@ -85,8 +93,11 @@ inline void Nx2MarkCommandListPage(u64 device_address) {
     auto& word = g_nx2_command_list_pages[page / 64];
     const u64 bit = u64{1} << (page % 64);
     if ((word.load(std::memory_order_relaxed) & bit) == 0) {
-        word.fetch_or(bit, std::memory_order_relaxed);
+        const u64 prev = word.fetch_or(bit, std::memory_order_relaxed);
         g_nx2_has_command_list_pages.store(true, std::memory_order_relaxed);
+        if ((prev & bit) == 0) {
+            g_nx2_written_or_list_epoch.fetch_add(1, std::memory_order_release);
+        }
     }
 }
 
@@ -107,6 +118,7 @@ inline void Nx2ClearGpuWrittenPages() {
         word.store(0, std::memory_order_relaxed);
     }
     g_nx2_has_command_list_pages.store(false, std::memory_order_relaxed);
+    g_nx2_written_or_list_epoch.fetch_add(1, std::memory_order_release);
 }
 
 [[nodiscard]] inline bool Nx2IsGpuWritten(u64 device_address) {

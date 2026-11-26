@@ -26,7 +26,8 @@ UpdateDescriptorQueue::UpdateDescriptorQueue(const Device& device_, size_t frame
       payload(std::make_unique_for_overwrite<DescriptorUpdateEntry[]>(frame_payload_size_ * FRAMES_IN_FLIGHT))
 {
     payload_start = payload.get();
-    payload_cursor = payload.get();
+    payload_cursor = payload_start;
+    payload_end = payload_start + frame_payload_size;
 }
 
 UpdateDescriptorQueue::~UpdateDescriptorQueue() = default;
@@ -37,14 +38,11 @@ void UpdateDescriptorQueue::TickFrame() {
     }
     payload_start = payload.get() + frame_index * frame_payload_size;
     payload_cursor = payload_start;
+    payload_end = payload_start + frame_payload_size;
 }
 
 /// Reserve one batch, growing drained host storage when possible, otherwise reusing it safely.
-void UpdateDescriptorQueue::Acquire(Scheduler& scheduler, size_t required_entries,
-                                    bool use_descriptor_buffer_) {
-    use_descriptor_buffer = supports_descriptor_buffer && use_descriptor_buffer_;
-    static constexpr size_t DEFAULT_REQUIRED_ENTRIES = 0x400;
-    const size_t reserve = required_entries > 0 ? required_entries : DEFAULT_REQUIRED_ENTRIES;
+void UpdateDescriptorQueue::AcquireSlow(Scheduler& scheduler, size_t reserve) {
     if (reserve > maximum_frame_payload_size) {
         throw std::length_error("Descriptor reservation exceeds the bounded staging capacity");
     }
@@ -82,6 +80,7 @@ void UpdateDescriptorQueue::Acquire(Scheduler& scheduler, size_t required_entrie
         }
         payload_start = payload.get() + frame_index * frame_payload_size;
         payload_cursor = payload_start;
+        payload_end = payload_start + frame_payload_size;
     }
     upload_start = payload_cursor;
 }

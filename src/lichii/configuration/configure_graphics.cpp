@@ -26,6 +26,7 @@
 #include <qgridlayout.h>
 #include <vulkan/vulkan_core.h>
 
+#include "video_core/vulkan_common/streamline_build.h"
 #include "common/common_types.h"
 #include "common/settings.h"
 #include "common/settings_enums.h"
