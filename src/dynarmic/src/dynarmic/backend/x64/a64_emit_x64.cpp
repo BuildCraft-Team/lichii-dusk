@@ -2502,21 +2502,23 @@ void A64EmitX64::EmitA64GetCNTPCT(A64EmitContext& ctx, IR::Inst* inst) {
             code.sub(rax, qword[code.ABI_JIT_PTR + A64JitState::JitOff(offsetof(A64JitState, last_cntpct))]);
             code.mov(qword[code.ABI_JIT_PTR + A64JitState::JitOff(offsetof(A64JitState, last_cntpct))], rdx);
             if (conf.inline_cntpct_pause_streak > 1) {
+                // Pause once every inline_cntpct_pause_streak consecutive tight reads, then start over.
                 SharedLabel far_reset_streak = ctx.GenSharedLabel();
                 SharedLabel far_do_pause = ctx.GenSharedLabel();
                 code.cmp(rax, u32(conf.inline_cntpct_spin_ticks));
                 code.jae(*far_reset_streak, code.T_NEAR);
                 code.mov(eax, dword[code.ABI_JIT_PTR + A64JitState::JitOff(offsetof(A64JitState, cntpct_tight_streak))]);
                 code.inc(eax);
+                code.cmp(eax, conf.inline_cntpct_pause_streak);
+                code.jae(*far_do_pause, code.T_NEAR);
                 code.mov(dword[code.ABI_JIT_PTR + A64JitState::JitOff(offsetof(A64JitState, cntpct_tight_streak))], eax);
-                code.test(code.al, u8(7));
-                code.jz(*far_do_pause, code.T_NEAR);
                 code.L(*done);
                 cold_emits.emplace_back([this, far_reset_streak, far_do_pause, done] {
                     code.L(*far_reset_streak);
                     code.mov(dword[code.ABI_JIT_PTR + A64JitState::JitOff(offsetof(A64JitState, cntpct_tight_streak))], u32(0));
                     code.jmp(*done, code.T_NEAR);
                     code.L(*far_do_pause);
+                    code.mov(dword[code.ABI_JIT_PTR + A64JitState::JitOff(offsetof(A64JitState, cntpct_tight_streak))], u32(0));
                     for (u8 i = 0; i < conf.inline_cntpct_pause_count; ++i) {
                         code.pause();
                     }

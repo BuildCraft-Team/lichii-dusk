@@ -674,7 +674,8 @@ void ArmDynarmic64::MakeJit(Common::PageTable* page_table, std::size_t address_s
                     return static_cast<std::uint32_t>(n);
                 }
             }
-            return 4;
+            // Pause on every 8th consecutive tight read (the cadence measured so far).
+            return 8;
         }();
         static const bool pause_core0 = [] {
             const char* v = std::getenv("EDEN_NX2_CNTPCT_PAUSE_CORE0");

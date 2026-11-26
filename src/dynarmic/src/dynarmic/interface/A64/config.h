@@ -374,7 +374,7 @@ struct UserConfig {
     const std::uint64_t* inline_cntpct_rdtsc_factor = nullptr;
     std::uint64_t* inline_cntpct_last = nullptr;
     std::uint64_t inline_cntpct_spin_ticks = 0;
-    std::uint32_t inline_cntpct_pause_streak = 4;
+    std::uint32_t inline_cntpct_pause_streak = 8;
     std::uint8_t inline_cntpct_pause_count = 1;
 
     /// x64 only. When true, inline pure read-only SVCs (0x10 GetCurrentProcessorNumber,
