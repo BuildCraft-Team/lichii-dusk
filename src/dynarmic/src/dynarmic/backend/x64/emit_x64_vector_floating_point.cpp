@@ -1064,13 +1064,22 @@ static void EmitFPVectorMinMax(BlockOfCode& code, EmitContext& ctx, IR::Inst* in
                                      ? ctx.reg_alloc.UseScratchXmm(code, args[1])
                                      : ctx.reg_alloc.UseXmm(code, args[1]);
         const Xbyak::Xmm result = ctx.reg_alloc.ScratchXmm(code);
+        const Xbyak::Xmm eq = ctx.reg_alloc.ScratchXmm(code);
         MaybeStandardFPSCRValue(code, ctx, fpcr_controlled, [&] {
             DenormalsAreZero<fsize>(code, ctx.FPCR(fpcr_controlled), {xmm_a, xmm_b}, xmm0);
             FCODE(vcmpunordp)(xmm0, xmm_a, xmm_a);
+            // x86 returns b when the lanes compare equal; ARM wants max(+0,-0)=+0 and
+            // min(+0,-0)=-0, so AND (max) / OR (min) a into the result on equal lanes.
             if constexpr (is_max) {
                 FCODE(vmaxp)(result, xmm_a, xmm_b);
+                FCODE(vcmpp)(eq, xmm_a, xmm_b, Cmp::NotEqual_UQ);
+                code.vorps(eq, eq, xmm_a);
+                code.vandps(result, result, eq);
             } else {
                 FCODE(vminp)(result, xmm_a, xmm_b);
+                FCODE(vcmpp)(eq, xmm_a, xmm_b, Cmp::Equal_OQ);
+                code.vandps(eq, eq, xmm_a);
+                code.vorps(result, result, eq);
             }
             FCODE(vblendvp)(result, result, xmm_a, xmm0);
         });
@@ -1199,13 +1208,22 @@ static void EmitFPVectorMinMaxNumeric(BlockOfCode& code, EmitContext& ctx, IR::I
                                      ? ctx.reg_alloc.UseScratchXmm(code, args[1])
                                      : ctx.reg_alloc.UseXmm(code, args[1]);
         const Xbyak::Xmm result = ctx.reg_alloc.ScratchXmm(code);
+        const Xbyak::Xmm eq = ctx.reg_alloc.ScratchXmm(code);
         MaybeStandardFPSCRValue(code, ctx, fpcr_controlled, [&] {
             DenormalsAreZero<fsize>(code, ctx.FPCR(fpcr_controlled), {xmm_a, xmm_b}, xmm0);
             FCODE(vcmpunordp)(xmm0, xmm_b, xmm_b);
+            // x86 returns b when the lanes compare equal; ARM wants max(+0,-0)=+0 and
+            // min(+0,-0)=-0, so AND (max) / OR (min) a into the result on equal lanes.
             if constexpr (is_max) {
                 FCODE(vmaxp)(result, xmm_a, xmm_b);
+                FCODE(vcmpp)(eq, xmm_a, xmm_b, Cmp::NotEqual_UQ);
+                code.vorps(eq, eq, xmm_a);
+                code.vandps(result, result, eq);
             } else {
                 FCODE(vminp)(result, xmm_a, xmm_b);
+                FCODE(vcmpp)(eq, xmm_a, xmm_b, Cmp::Equal_OQ);
+                code.vandps(eq, eq, xmm_a);
+                code.vorps(result, result, eq);
             }
             FCODE(vblendvp)(result, result, xmm_a, xmm0);
         });

@@ -504,12 +504,21 @@ static void EmitFPMinMax(BlockOfCode& code, EmitContext& ctx, IR::Inst* inst, bo
         const Xbyak::Xmm op2 = ctx.FPCR().FZ() ? ctx.reg_alloc.UseScratchXmm(code, args[1])
                                                : ctx.reg_alloc.UseXmm(code, args[1]);
         const Xbyak::Xmm result = ctx.reg_alloc.ScratchXmm(code);
+        const Xbyak::Xmm eq = ctx.reg_alloc.ScratchXmm(code);
         DenormalsAreZero<fsize>(code, ctx, {op1, op2});
         FCODE(vcmpunords)(xmm0, op1, op1);
+        // x86 returns op2 when the inputs compare equal; ARM wants max(+0,-0)=+0 and
+        // min(+0,-0)=-0, so AND (max) / OR (min) op1 into the result on equal inputs.
         if (is_max) {
             FCODE(vmaxs)(result, op1, op2);
+            FCODE(vcmps)(eq, op1, op2, Cmp::NotEqual_UQ);
+            code.vorps(eq, eq, op1);
+            code.vandps(result, result, eq);
         } else {
             FCODE(vmins)(result, op1, op2);
+            FCODE(vcmps)(eq, op1, op2, Cmp::Equal_OQ);
+            code.vandps(eq, eq, op1);
+            code.vorps(result, result, eq);
         }
         FCODE(vblendvp)(result, result, op1, xmm0);
         ctx.reg_alloc.DefineValue(code, inst, result);
@@ -584,12 +593,21 @@ static inline void EmitFPMinMaxNumeric(BlockOfCode& code, EmitContext& ctx, IR::
         const Xbyak::Xmm op2 = ctx.FPCR().FZ() ? ctx.reg_alloc.UseScratchXmm(code, args[1])
                                                : ctx.reg_alloc.UseXmm(code, args[1]);
         const Xbyak::Xmm result = ctx.reg_alloc.ScratchXmm(code);
+        const Xbyak::Xmm eq = ctx.reg_alloc.ScratchXmm(code);
         DenormalsAreZero<fsize>(code, ctx, {op1, op2});
         FCODE(vcmpunords)(xmm0, op2, op2);
+        // x86 returns op2 when the inputs compare equal; ARM wants max(+0,-0)=+0 and
+        // min(+0,-0)=-0, so AND (max) / OR (min) op1 into the result on equal inputs.
         if (is_max) {
             FCODE(vmaxs)(result, op1, op2);
+            FCODE(vcmps)(eq, op1, op2, Cmp::NotEqual_UQ);
+            code.vorps(eq, eq, op1);
+            code.vandps(result, result, eq);
         } else {
             FCODE(vmins)(result, op1, op2);
+            FCODE(vcmps)(eq, op1, op2, Cmp::Equal_OQ);
+            code.vandps(eq, eq, op1);
+            code.vorps(result, result, eq);
         }
         FCODE(vblendvp)(result, result, op1, xmm0);
         ctx.reg_alloc.DefineValue(code, inst, result);
