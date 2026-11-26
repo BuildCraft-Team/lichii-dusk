@@ -93,7 +93,7 @@ void Joycons::ScanThread(std::stop_token stop_token) {
     Common::SetCurrentThreadName("JoyconScanThread");
 
     auto interval = std::chrono::seconds{5};
-    constexpr auto max_interval = std::chrono::seconds{60};
+    constexpr auto max_interval = std::chrono::seconds{10};
     while (!stop_token.stop_requested()) {
         SDL_hid_device_info* devs = SDL_hid_enumerate(nintendo_vendor_id, 0x0);
         SDL_hid_device_info* cur_dev = devs;

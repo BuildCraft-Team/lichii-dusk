@@ -231,10 +231,10 @@ void GCAdapter::AdapterScanThread(std::stop_token stop_token) {
     Common::SetCurrentThreadName("ScanGCAdapter");
     usb_adapter_handle = nullptr;
     pads = {};
-    // Back off exponentially when no GameCube adapter is attached (2s -> 60s) to avoid
+    // Back off exponentially when no GameCube adapter is attached (2s -> 10s) to avoid
     // enumerating the host USB bus every 2 s during gameplay; configuration UI wakes immediately.
     auto interval = std::chrono::seconds{2};
-    constexpr auto max_interval = std::chrono::seconds{60};
+    constexpr auto max_interval = std::chrono::seconds{10};
     while (!stop_token.stop_requested() && !Setup()) {
         std::unique_lock lock{scan_wake_mutex};
         if (scan_wake_cv.wait_for(lock, stop_token, interval,
