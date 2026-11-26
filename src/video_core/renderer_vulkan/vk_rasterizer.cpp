@@ -209,7 +209,7 @@ struct PendingBindReplay {
 };
 
 PendingBindReplay PrepareStaleBindReplay(Scheduler& scheduler,
-                                         const GraphicsPipeline::PendingDescriptorBind& bind) {
+                                         GraphicsPipeline::PendingDescriptorBind& bind) {
     using BindKind = GraphicsPipeline::PendingDescriptorBind::Kind;
     static std::atomic<u64> replays{};
     const u64 count = replays.fetch_add(1, std::memory_order_relaxed) + 1;
@@ -226,6 +226,14 @@ PendingBindReplay PrepareStaleBindReplay(Scheduler& scheduler,
         replay.rebind_chunk = true;
         replay.chunk_info = bind.descriptor_buffer_ring->BindingInfo(bind.descriptor_buffer_chunk);
     }
+    // Push constants from the old command buffer do not carry over: push the rescaling words and
+    // down factor again (the tail pushes render-area words after them), and drop the scheduler's
+    // cached values so later draws push theirs too.
+    if (bind.has_replay_push) {
+        bind.has_rescaling_words = true;
+        bind.has_scale_down = true;
+    }
+    scheduler.InvalidateRescalingPushConstants();
     return replay;
 }
 
@@ -5954,7 +5962,7 @@ bool AccelerateDMA::BufferToImage(const Tegra::DMA::ImageCopy& copy_info,
 }
 
 void RasterizerVulkan::FlushPendingDescriptorBind() {
-    const auto bind = std::exchange(pending_descriptor_bind, {});
+    auto bind = std::exchange(pending_descriptor_bind, {});
     const auto index_bind = std::exchange(pending_index_bind, {});
     const auto draw_state = std::exchange(pending_draw_state, {});
     if (!bind && !index_bind.active && !draw_state) {

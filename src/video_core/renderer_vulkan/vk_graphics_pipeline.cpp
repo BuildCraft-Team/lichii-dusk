@@ -1907,11 +1907,21 @@ void GraphicsPipeline::RecordBinding(const PreparedBinding& binding,
     }
 
     // What RecordDirectDraw needs to rebind when the recording epoch changed before the draw:
-    // the pipeline and descriptor-buffer chunk, even when this command buffer already had them.
+    // the pipeline, descriptor-buffer chunk and rescaling push constants, even when this command
+    // buffer already had them. Render-area words are always in the bind when the draw uses them.
     const auto stamp_replay = [&](PendingDescriptorBind& bind) {
         bind.replay_pipeline = built_ready ? *pipeline : VK_NULL_HANDLE;
         bind.descriptor_buffer_ring = &descriptor_buffer_ring;
         bind.descriptor_buffer_chunk = binding.descriptor_buffer_chunk;
+        if (built_ready) {
+            const f32 config_down_factor =
+                binding.down_factor.value_or(Settings::values.resolution_info.down_factor);
+            bind.layout = pipeline_layout;
+            bind.push_stages = push_stages;
+            bind.rescaling_words = binding.rescaling;
+            bind.scale_down_factor = binding.is_rescaling ? config_down_factor : 1.0f;
+            bind.has_replay_push = true;
+        }
     };
 
     bool update_descriptors = true;

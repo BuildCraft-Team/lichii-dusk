@@ -311,6 +311,9 @@ public:
         bool has_rescaling_words{false};
         bool has_scale_down{false};
         bool has_render_area{false};
+        /// layout, push_stages, rescaling_words and scale_down_factor are valid even when the
+        /// has_* flags are false: a stale-epoch replay pushes them again.
+        bool has_replay_push{false};
 
         [[nodiscard]] bool HasPushConstants() const noexcept {
             return has_rescaling_words || has_scale_down || has_render_area;
