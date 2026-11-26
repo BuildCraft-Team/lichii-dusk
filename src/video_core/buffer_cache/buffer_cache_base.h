@@ -1404,6 +1404,9 @@ private:
         std::atomic<u32> count{0};
     };
     std::array<OcwStripe, 16> ocw_in_flight{};
+    /// Threads inside TryAsyncOnCPUWrite (any path). A writer unprotects its pages before it
+    /// publishes them in pending_ocw, so DrainPendingCpuWrites waits for this to reach zero.
+    OcwStripe ocw_writers{};
     std::vector<std::pair<VAddr, size_t>> drain_untrack_scratch;
     Common::RangeSet<DAddr> uncommitted_gpu_modified_ranges;
     std::atomic<bool> has_uncommitted_gpu_writes{false};

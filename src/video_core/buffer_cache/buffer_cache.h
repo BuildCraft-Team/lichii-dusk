@@ -16,6 +16,7 @@
 #include <numeric>
 #include <stdexcept>
 #include <string_view>
+#include <thread>
 #include <utility>
 #include <vector>
 #include <fmt/ranges.h>
@@ -382,6 +383,12 @@ bool BufferCache<P>::TryAsyncOnCPUWrite(DAddr device_addr, u64 size) {
     if (size == 0) {
         return true;
     }
+    // Counted before any page is unprotected; DrainPendingCpuWrites waits for zero so it never
+    // misses a page that is already writable but not yet marked in pending_ocw.
+    ocw_writers.count.fetch_add(1, std::memory_order_seq_cst);
+    SCOPE_EXIT {
+        ocw_writers.count.fetch_sub(1, std::memory_order_release);
+    };
     const DAddr first_page = Common::AlignDown(device_addr, Core::DEVICE_PAGESIZE);
     const DAddr end_page = Common::AlignUp(device_addr + size, Core::DEVICE_PAGESIZE);
     if (first_page + Core::DEVICE_PAGESIZE == end_page) [[likely]] {
@@ -449,6 +456,17 @@ bool BufferCache<P>::TryAsyncOnCPUWrite(DAddr device_addr, u64 size) {
 
 template <class P>
 void BufferCache<P>::DrainPendingCpuWrites() {
+    // Writers do not take buffer_cache.mutex, so waiting here cannot deadlock. The wait only
+    // spans a writer's VirtualProtect (a few us), longer only if that writer is preempted.
+    if (ocw_writers.count.load(std::memory_order_acquire) != 0) [[unlikely]] {
+        for (u32 spins = 0; ocw_writers.count.load(std::memory_order_acquire) != 0; ++spins) {
+            if (spins < 64) {
+                Common::SpinPause();
+            } else {
+                std::this_thread::yield();
+            }
+        }
+    }
     if (pending_ocw->Empty()) [[likely]] {
         return;
     }
