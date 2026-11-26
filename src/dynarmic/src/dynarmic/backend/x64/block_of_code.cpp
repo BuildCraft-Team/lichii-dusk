@@ -58,7 +58,7 @@ const std::array<Xbyak::Reg64, ABI_PARAM_COUNT> BlockOfCode::ABI_PARAMS = {Block
 
 namespace {
 
-constexpr size_t CONSTANT_POOL_SIZE = 512 * 1024;
+constexpr size_t CONSTANT_POOL_SIZE = 2 * 1024 * 1024;
 constexpr size_t PRELUDE_COMMIT_SIZE = 2 * 1024 * 1024;
 #ifdef _WIN32
 constexpr size_t COMMIT_STEP = 1 * 1024 * 1024;
