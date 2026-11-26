@@ -174,7 +174,8 @@ public:
         bool committed_new = false;
         // Commit at least 64 bytes from fault_offset so wide unaligned accesses spanning a 2 MiB
         // granule boundary commit both granules atomically.
-        const bool ok = matched_impl->EnsureCommitted(fault_offset, 64, &committed_new);
+        const bool ok =
+            matched_impl->EnsureCommitted(fault_offset, 64, &committed_new, /*allow_wait=*/false);
         ReleaseSRWLockShared(&g_backing_regions_lock);
         if (!ok) {
             return EXCEPTION_CONTINUE_SEARCH;
@@ -217,7 +218,41 @@ public:
         , kernelbase_dll("Kernelbase")
     {}
 
-    bool EnsureCommitted(size_t offset, size_t length, bool* out_committed_new = nullptr) {
+    // Commits [ptr, ptr + len). MEM_COMMIT does not wait for a system-managed page file to grow,
+    // so on failure nudge it with a private commit probe (as Init does) and retry. The fault
+    // handler passes allow_wait = false: it runs on the faulting thread and must not sleep.
+    static bool CommitWithRetry(void* ptr, size_t len, bool allow_wait, const char* what) {
+        const int attempts = allow_wait ? BackingAttempts : 1;
+        DWORD error = 0;
+        for (int attempt = 1; attempt <= attempts; ++attempt) {
+            if (VirtualAlloc(ptr, len, MEM_COMMIT, PAGE_READWRITE)) {
+                if (attempt > 1) {
+                    LOG_INFO(HW_Memory, "Committed {} on attempt {}", what, attempt);
+                }
+                return true;
+            }
+            error = GetLastError();
+            if (attempt < attempts) {
+                if (void* const probe =
+                        VirtualAlloc(nullptr, len, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE)) {
+                    VirtualFree(probe, 0, MEM_RELEASE);
+                }
+                Sleep(20);
+            }
+        }
+        MEMORYSTATUSEX status{};
+        status.dwLength = sizeof(status);
+        GlobalMemoryStatusEx(&status);
+        LOG_CRITICAL(HW_Memory,
+                     "Commit limit reached: failed to commit {} ({} KiB) after {} attempt(s), "
+                     "error {}, {} MiB of commit free. Enlarge the page file or set "
+                     "EDEN_SEC_RESERVE=0",
+                     what, len >> 10, attempts, error, status.ullAvailPageFile >> 20);
+        return false;
+    }
+
+    bool EnsureCommitted(size_t offset, size_t length, bool* out_committed_new = nullptr,
+                         bool allow_wait = true) {
         if (out_committed_new != nullptr) {
             *out_committed_new = false;
         }
@@ -256,9 +291,7 @@ public:
             const size_t run_off = g << CommitGranuleShift;
             const size_t run_len =
                 (std::min)(run_end << CommitGranuleShift, backing_size) - run_off;
-            if (!VirtualAlloc(backing_base + run_off, run_len, MEM_COMMIT, PAGE_READWRITE)) {
-                LOG_CRITICAL(HW_Memory, "Failed to commit backing [{:#x}, +{:#x}): err {}", run_off,
-                             run_len, GetLastError());
+            if (!CommitWithRetry(backing_base + run_off, run_len, allow_wait, "backing memory")) {
                 return false;
             }
             for (size_t k = g; k < run_end; ++k) {
@@ -606,10 +639,7 @@ private:
         if (sec_reserve) {
             // Mark the newly mapped view's VAD PTEs committed so VirtualProtect succeeds without
             // ERROR_INVALID_ADDRESS; Windows shares section commit with the backing prototype PTEs.
-            if (!VirtualAlloc(virtual_base + virtual_offset, length, MEM_COMMIT, PAGE_READWRITE)) {
-                LOG_CRITICAL(HW_Memory, "Failed to commit mapped view [{:#x}, +{:#x}): err {}",
-                             virtual_offset, length, GetLastError());
-            }
+            CommitWithRetry(virtual_base + virtual_offset, length, true, "mapped view");
         }
     }
 
