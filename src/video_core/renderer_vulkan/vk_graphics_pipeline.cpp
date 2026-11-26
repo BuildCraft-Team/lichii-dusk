@@ -1906,6 +1906,14 @@ void GraphicsPipeline::RecordBinding(const PreparedBinding& binding,
         GPU::Logging::GPULogger::GetInstance().LogPipelineBind(false, pipeline_info);
     }
 
+    // What RecordDirectDraw needs to rebind when the recording epoch changed before the draw:
+    // the pipeline and descriptor-buffer chunk, even when this command buffer already had them.
+    const auto stamp_replay = [&](PendingDescriptorBind& bind) {
+        bind.replay_pipeline = built_ready ? *pipeline : VK_NULL_HANDLE;
+        bind.descriptor_buffer_ring = &descriptor_buffer_ring;
+        bind.descriptor_buffer_chunk = binding.descriptor_buffer_chunk;
+    };
+
     bool update_descriptors = true;
     if (descriptor_set_layout && !uses_descriptor_buffer) {
         const auto* const entries = static_cast<const DescriptorUpdateEntry*>(descriptor_data);
@@ -1962,6 +1970,7 @@ void GraphicsPipeline::RecordBinding(const PreparedBinding& binding,
                     PendingDescriptorBind bind{};
                     bind.layout = pipeline_layout;
                     bind.offset = binding.descriptor_buffer_offset;
+                    stamp_replay(bind);
                     bind.epoch = scheduler.RecordingEpoch();
                     bind.kind = PendingDescriptorBind::Kind::DescriptorBuffer;
                     *pending_bind = bind;
@@ -1984,6 +1993,7 @@ void GraphicsPipeline::RecordBinding(const PreparedBinding& binding,
                     bind.layout = layout;
                     bind.update_template = tmpl;
                     bind.descriptor_data = descriptor_data;
+                    stamp_replay(bind);
                     bind.epoch = scheduler.RecordingEpoch();
                     bind.kind = PendingDescriptorBind::Kind::PushDescriptor;
                     *pending_bind = bind;
@@ -2004,6 +2014,7 @@ void GraphicsPipeline::RecordBinding(const PreparedBinding& binding,
                     bind.offset = binding.descriptor_buffer_offset;
                     bind.kind = PendingDescriptorBind::Kind::DescriptorBuffer;
                 }
+                stamp_replay(bind);
                 bind.epoch = scheduler.RecordingEpoch();
                 *pending_bind = bind;
                 return;
@@ -2040,6 +2051,7 @@ void GraphicsPipeline::RecordBinding(const PreparedBinding& binding,
                     bind.descriptor_data = descriptor_data;
                     bind.kind = PendingDescriptorBind::Kind::PushDescriptor;
                 }
+                stamp_replay(bind);
                 bind.epoch = scheduler.RecordingEpoch();
                 *pending_bind = bind;
                 return;
@@ -2094,6 +2106,7 @@ void GraphicsPipeline::RecordBinding(const PreparedBinding& binding,
             bind.descriptor_data = descriptor_data;
             bind.kind = PendingDescriptorBind::Kind::PushDescriptor;
         }
+        stamp_replay(bind);
         bind.epoch = scheduler.RecordingEpoch();
         *pending_bind = bind;
         return;

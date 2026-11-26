@@ -291,6 +291,9 @@ public:
         };
 
         VkPipeline pipeline{VK_NULL_HANDLE};
+        /// Bound only when the epoch changed before the draw (pipeline may be null then).
+        VkPipeline replay_pipeline{VK_NULL_HANDLE};
+        const DescriptorBufferRing* descriptor_buffer_ring{};
         VkPipelineLayout layout{};
         VkDescriptorUpdateTemplate update_template{};
         union {
@@ -303,6 +306,7 @@ public:
         VkShaderStageFlags push_stages{};
         f32 scale_down_factor{1.0f};
         u64 epoch{};
+        u32 descriptor_buffer_chunk{};
         Kind kind{Kind::None};
         bool has_rescaling_words{false};
         bool has_scale_down{false};

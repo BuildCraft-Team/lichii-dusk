@@ -200,6 +200,46 @@ void ExecutePendingDescriptorTail(vk::CommandBuffer cmdbuf,
     }
 }
 
+/// Rebind state for a pending bind recorded after the recording epoch changed (possibly into a
+/// new command buffer, which has no descriptor buffer or pipeline bound yet).
+struct PendingBindReplay {
+    VkDescriptorBufferBindingInfoEXT chunk_info{};
+    VkPipeline pipeline{VK_NULL_HANDLE};
+    bool rebind_chunk{false};
+};
+
+PendingBindReplay PrepareStaleBindReplay(Scheduler& scheduler,
+                                         const GraphicsPipeline::PendingDescriptorBind& bind) {
+    using BindKind = GraphicsPipeline::PendingDescriptorBind::Kind;
+    static std::atomic<u64> replays{};
+    const u64 count = replays.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (count == 1 || count % 1000 == 0) {
+        LOG_WARNING(Render_Vulkan,
+                    "Pending descriptor bind replayed after a recording epoch change ({} times)",
+                    count);
+    }
+    PendingBindReplay replay{};
+    replay.pipeline = bind.pipeline != VK_NULL_HANDLE ? bind.pipeline : bind.replay_pipeline;
+    // AMD: BindDescriptorBuffersEXT must precede SetDescriptorBufferOffsetsEXT (in the tail).
+    if (bind.kind == BindKind::DescriptorBuffer && bind.descriptor_buffer_ring != nullptr &&
+        scheduler.UpdateDescriptorBufferChunk(bind.descriptor_buffer_chunk)) {
+        replay.rebind_chunk = true;
+        replay.chunk_info = bind.descriptor_buffer_ring->BindingInfo(bind.descriptor_buffer_chunk);
+    }
+    return replay;
+}
+
+void ExecuteStaleBindReplay(Scheduler& scheduler, vk::CommandBuffer cmdbuf,
+                            const PendingBindReplay& replay) {
+    if (replay.rebind_chunk) {
+        cmdbuf.BindDescriptorBuffersEXT(replay.chunk_info);
+    }
+    if (replay.pipeline != VK_NULL_HANDLE) {
+        scheduler.SetGraphicsPipelineMissing(false);
+        cmdbuf.BindPipeline(VK_PIPELINE_BIND_POINT_GRAPHICS, replay.pipeline);
+    }
+}
+
 VkViewport GetViewportState(const Device& device, const Maxwell& regs, size_t index, float scale) {
     const auto& src = regs.viewport_transform[index];
     const auto conv = [scale](float value) {
@@ -513,11 +553,10 @@ void RasterizerVulkan::RecordDirectDraw(Scheduler& scheduler, DrawParams params,
         static_cast<bool>(pending_state) && cur_epoch == pending_state.epoch;
 
     if (pending_bind && !bind_same_epoch) {
-        scheduler.Record([&scheduler, pending_bind](vk::CommandBuffer cmdbuf) {
-            if (pending_bind.pipeline != VK_NULL_HANDLE) {
-                scheduler.SetGraphicsPipelineMissing(false);
-                cmdbuf.BindPipeline(VK_PIPELINE_BIND_POINT_GRAPHICS, pending_bind.pipeline);
-            } else if (scheduler.GraphicsPipelineMissing()) {
+        const PendingBindReplay replay = PrepareStaleBindReplay(scheduler, pending_bind);
+        scheduler.Record([&scheduler, pending_bind, replay](vk::CommandBuffer cmdbuf) {
+            ExecuteStaleBindReplay(scheduler, cmdbuf, replay);
+            if (replay.pipeline == VK_NULL_HANDLE && scheduler.GraphicsPipelineMissing()) {
                 return;
             }
             ExecutePendingDescriptorTail(cmdbuf, pending_bind);
@@ -5921,11 +5960,14 @@ void RasterizerVulkan::FlushPendingDescriptorBind() {
     if (!bind && !index_bind.active && !draw_state) {
         return;
     }
-    auto cmd = [&sched = scheduler, bind, index_bind, draw_state](vk::CommandBuffer cmdbuf) {
-        if (bind.pipeline != VK_NULL_HANDLE) {
-            sched.SetGraphicsPipelineMissing(false);
-            cmdbuf.BindPipeline(VK_PIPELINE_BIND_POINT_GRAPHICS, bind.pipeline);
-        }
+    PendingBindReplay replay{};
+    replay.pipeline = bind.pipeline;
+    if (bind && bind.epoch != scheduler.RecordingEpoch()) [[unlikely]] {
+        replay = PrepareStaleBindReplay(scheduler, bind);
+    }
+    auto cmd = [&sched = scheduler, bind, index_bind, draw_state,
+                replay](vk::CommandBuffer cmdbuf) {
+        ExecuteStaleBindReplay(sched, cmdbuf, replay);
         if (draw_state) {
             ExecutePendingDrawState(cmdbuf, draw_state);
         }
