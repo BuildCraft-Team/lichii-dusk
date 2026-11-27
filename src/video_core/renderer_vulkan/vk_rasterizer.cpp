@@ -4415,7 +4415,8 @@ bool RasterizerVulkan::OnCPUWrite(DAddr addr, u64 size) {
     DEBUG_ASSERT(addr != 0 || size != 0);
     static const bool opt_async_ocw = [] {
         const char* value = std::getenv("EDEN_NX2_OPT_ASYNC_OCW");
-        return value == nullptr || value[0] != '0';
+        // Off by default in v5 (more stutter in fights); EDEN_NX2_OPT_ASYNC_OCW=1 turns it on.
+        return value != nullptr && value[0] == '1';
     }();
     bool buffer_handled = false;
     if (opt_async_ocw && !VideoCommon::GpuSplit::OwnsScheduler() &&

@@ -67,7 +67,9 @@ static inline bool AddressSpaceContains(const Common::PageTable& table, const Co
 struct Memory::Impl {
     explicit Impl(Core::System& system_) : system{system_} {
         const char* selective = std::getenv("EDEN_NX2_SELECTIVE_READ_TRAPS");
-        env_selective_read_traps = selective == nullptr || selective[0] != '0';
+        // Off by default in v5: skipping the reactive flush lets the CPU read stale GPU data
+        // (flicker in Duskbloods). EDEN_NX2_SELECTIVE_READ_TRAPS=1 turns it back on.
+        env_selective_read_traps = selective != nullptr && selective[0] == '1';
         const char* no_reactive = std::getenv("EDEN_NX2_NO_REACTIVE");
         env_nx2_no_reactive = no_reactive != nullptr && no_reactive[0] == '1';
         const char* sticky_ro = std::getenv("EDEN_NX2_STICKY_RO");
@@ -2000,7 +2002,7 @@ struct Memory::Impl {
     Common::HostMemory* host_buffer{};
 #endif
     std::atomic<u64> block_count = 0;
-    bool env_selective_read_traps{true};
+    bool env_selective_read_traps{false};
     bool env_nx2_no_reactive{false};
     bool env_sticky_ro_enabled{true};
     bool env_read_traps_disabled{false};
