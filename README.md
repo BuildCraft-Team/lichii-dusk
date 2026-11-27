@@ -25,14 +25,34 @@ It pairs with the [playDB-CNT](https://github.com/sikoGD/playDB-CNT) launcher, w
 
 Put `Play.Duskbloods.exe` in the same folder as `lichii.exe`, then follow [Launcher setup](#launcher-setup).
 
+## What's new in v4.5
+
+v4.5 is v4.2 plus **[NKrN2](https://github.com/NKrN2)'s performance rounds 1–9B**, with 18 fixes of our own on top.
+
+- **Faster matches:** on an RTX 3060 at 1.5x with DLSS Quality, matches run at **about 56 fps** (median) instead of about 43 in v4.2. That is the speed of NKrN2's own build, but **without its flicker**. No crashes in our tests.
+- **Much less RAM:** the game's memory is now taken from Windows only when it is used, so Lichii uses about 6 GB instead of reserving everything up front. Out of memory mid-match? See [Troubleshooting](#troubleshooting).
+- **No added input lag:** controllers are still read every 1 ms and feel the same as in v4.2.
+- **AVX-512 CPU fix** (Ryzen 7000/9000, some Intel CPUs): one CPU instruction gave wrong results. This should fix the enemies snapping back and the Guard Counter slide seen on a Ryzen 7 7800X3D (not confirmed yet).
+- **Our fixes on NKrN2's code:** wrong texture scaling on some draws above 1x, rare broken geometry and missed CPU writes, wrong signs in some float math, the guest clock ignoring the CPU clock settings, an atomic memory race, a safer JIT code buffer, retries when Windows is short of memory, and a faster rescan for newly plugged Joy-Cons and GameCube adapters (at most 10 s).
+- **Runs on every x86-64 CPU** (no AVX2 needed).
+- **On v4.1 or v4.2, Lichii offers v4.5 by itself:** see [Updating through the launcher](#updating-through-the-launcher).
+
+### Two of NKrN2's features are off by default
+
+They made textures flicker or fights stutter in our tests. To try one, add its line to `nx2_switches.txt` (next to `lichii.exe`) with Notepad and start the game again. Delete the line to turn it off.
+
+| Line | What it does | Why it is off |
+|---|---|---|
+| `EDEN_NX2_SELECTIVE_READ_TRAPS=1` | Watches fewer memory pages for GPU reads (`EDEN_NX2_STICKY_RO=1` works only together with it) | Floor lighting, shadows and grass flicker |
+| `EDEN_NX2_OPT_ASYNC_OCW=1` | Handles the game's CPU writes off the main GPU thread | Stutter in fights and when turning the camera |
+
 ## What's new in v4.2
 
 - **Faster, smoother matches:** the game used to wait for the emulator after each of its ~24 GPU submits per frame. Now it waits only when the emulator falls more than 8 submits behind, so the GPU stays busy and the game runs a frame ahead again. On an RTX 3060 at 1.5x the game waits 6 ms instead of 13 ms per frame; faster GPUs that were held back by this wait gain the most.
 - **Less overhead:** the stutter trace and per-pass GPU timing (diagnostics) are off by default.
 - **Upstream fixes:** a 512 MiB cap on the game's graphics table buffer, CPU writes that raced the GPU's page tracking are no longer lost, the fog/brightness readback fix, retired textures kept until the GPU is done with them, invalid shader IDs no longer reach the driver, and a JIT rounding fix from Fritchii.
-- **On v4.1, Lichii offers v4.2 by itself:** see [Updating through the launcher](#updating-through-the-launcher).
 
-## Tune v4.2 for your GPU: `EDEN_NX2_SYNC_SUBMIT_LAG` in `nx2_switches.txt`
+## Tune for your GPU: `EDEN_NX2_SYNC_SUBMIT_LAG` in `nx2_switches.txt`
 
 **Where:** it is a line in the file **`nx2_switches.txt`**, in your Lichii folder next to `lichii.exe` (the same folder as `Play.Duskbloods.exe`).
 
@@ -70,6 +90,7 @@ Measured by the maintainer in actual play (hub, heaviest area and matches):
 | CPU | Intel Core i5-12400F |
 | GPU | NVIDIA GeForce RTX 3060 (12 GB) |
 | RAM | 16 GB |
+| v4.5 at **1.5x**, DLSS Quality | **~56 fps** match median (v4.2: ~43 fps) |
 | v4 at **2x**, DLSS Quality | **~43 fps** in game (1% low ~22 fps) |
 | Same PC and settings before v4's fixes | ~30 fps |
 | v3 at 1x with FSR 3.1 (for reference) | ~47 fps match median |
@@ -101,12 +122,14 @@ AMD and Intel cards use FSR 3.1: same guidance, a bit softer. Avoid 2x on mid-ra
 | v2: upstream build 117 | The game's neural-network (HMMA) shaders run on the GPU's matrix units, NaN-safe float math, and 100+ other upstream fixes |
 | v3: upstream build 177 | FSR 3.1 in place of the game's DLSS pass, optional NVIDIA DLSS with live switching, fixes for the save freeze (2153-0002), crackling sound, Bot Match crashes, hub laser lines and flicker, and pixelated HUD above 1x |
 | v4: newest upstream | Direct light-data reads in the lighting shader (+30% fps at 2x), one waited texture write-back per frame (+10%), the IPv6 online fix |
+| v4.2 | The game waits for the emulator only when it falls 8 GPU submits behind |
+| v4.5 | NKrN2's performance rounds 1–9B plus 18 of our fixes, memory taken on demand |
 
 **Tested on:** an **NVIDIA RTX 3060** GPU with an **Intel Core i5-12400F** CPU. Other NVIDIA GPUs should behave the same. AMD was tested on an RX 9070 XT; Intel GPUs are untested. Use a current GPU driver.
 
 ## Download
 
-**[Download v4.2 (Lichii-Duskbloods.zip)](https://github.com/Mr-Tb/lichii-dusk/releases/tag/duskbloods-v4.2)**
+**[Download v4.5 (Lichii-Duskbloods.zip)](https://github.com/Mr-Tb/lichii-dusk/releases/tag/duskbloods-v4.5)**
 
 Older builds: [all releases](https://github.com/Mr-Tb/lichii-dusk/releases).
 
@@ -204,21 +227,22 @@ If DLSS cannot start, the emulator falls back to FSR 3.1.
 - **Textures blinking on and off:** remove the `#` before `EDEN_NX2_SYNC_SUBMIT_LAG=4` in `nx2_switches.txt` and restart (a little slower).
 - **Flickering or broken geometry:** remove the `#` before `EDEN_NX2_FRAMES_AHEAD=0` in `nx2_switches.txt` and restart.
 - **Lights look wrong (black, flashing or missing):** remove the `#` before `EDEN_NX2_DUSK_LOADED_REBASE=0` in `nx2_switches.txt` (the old, slower light loading) and report it.
+- **Out of memory or a crash mid-match ("Commit limit reached" in the log):** make the Windows page file bigger, or go back to the old memory behaviour: add a Windows user environment variable `EDEN_SEC_RESERVE` with the value `0` (Start > *Edit environment variables for your account* > **New**), then restart the launcher. This one does not work from `nx2_switches.txt`.
 - **No DLSS option or button:** it needs an RTX GPU and the four NVIDIA files in `user\streamline\`.
 - **Missing DLL errors:** extract the whole zip. Do not run `lichii.exe` from inside the archive.
 - **Reporting a problem:** close the game, then send `user\log\eden_log.txt` (check it for anything private first).
 
 ## Building from source
 
-Branch [`dusk-v4`](https://github.com/Mr-Tb/lichii-dusk/tree/dusk-v4) (v3: [`dusk-v3r`](https://github.com/Mr-Tb/lichii-dusk/tree/dusk-v3r), v2: [`dusk-v2`](https://github.com/Mr-Tb/lichii-dusk/tree/dusk-v2), v1: [`dusk-frizti`](https://github.com/Mr-Tb/lichii-dusk/tree/dusk-frizti)). Build with MSYS2 UCRT64 + clang, exactly as upstream Lichii.
+Branch [`dusk-v4.5`](https://github.com/Mr-Tb/lichii-dusk/tree/dusk-v4.5) (v4.2: [`dusk-v4`](https://github.com/Mr-Tb/lichii-dusk/tree/dusk-v4), v3: [`dusk-v3r`](https://github.com/Mr-Tb/lichii-dusk/tree/dusk-v3r), v2: [`dusk-v2`](https://github.com/Mr-Tb/lichii-dusk/tree/dusk-v2), v1: [`dusk-frizti`](https://github.com/Mr-Tb/lichii-dusk/tree/dusk-frizti)). Build with MSYS2 UCRT64 + clang, exactly as upstream Lichii.
 
 ## Credits and license
 
 Built on [zortos293/Lichii](https://github.com/zortos293/Lichii), [Frizti/Lichii](https://github.com/Frizti/Lichii). Licensed under GPL-3.0-or-later (see [LICENSE.txt](LICENSE.txt)). NVIDIA DLSS runs through NVIDIA Streamline (MIT license); NVIDIA's files are downloaded by the user, not shipped.
 
-**v4.2 exists thanks to two community builds that showed how much speed was left:**
+**v4.2 and v4.5 exist thanks to two community builds that showed how much speed was left:**
 
-- **[NKrN2](https://github.com/NKrN2)**: the Round 7 performance build. It proved the no-wait, frame-ahead setup on our own RTX 3060 (matches 31–42 → 49–59 fps) and pinned down where the texture blinking comes from.
+- **[NKrN2](https://github.com/NKrN2)**: the performance rounds 1–9B that v4.5 is built on, and before that the Round 7 performance build behind v4.2. It proved the no-wait, frame-ahead setup on our own RTX 3060 (matches 31–42 → 49–59 fps) and pinned down where the texture blinking comes from.
 - **[Nameless-p1q8](https://github.com/Nameless-p1q8)** (Discord: p1q8): the AMD build that found the per-submit wait was the bottleneck (RX 9070 XT ~40 → ~90 fps), and the v4.1 AMD match-crash fix.
 
 </details>
@@ -247,14 +271,34 @@ Built on [zortos293/Lichii](https://github.com/zortos293/Lichii), [Frizti/Lichii
 - **لماذا نحن متأكدون أنه إنذار كاذب:** كل إصدارات المشغّل التي فحصناها (1.3.2 و1.4.0 و1.5.0) تحصل على نفس التخمين، وفي بعض الأيام ينجح فحص الملف نفسه دون أي تحذير. الكود المصدري للمشغّل منشور في [مستودعه](https://github.com/sikoGD/playDB-CNT). الملف `lichii.exe` وباقي محتويات ملفنا المضغوط نظيفة في الفحص، ولهذا لم نعد نضع المشغّل داخله: كان يجعل الملف المضغوط كله يبدو مصابًا.
 - **كيف تحتفظ به:** افتح **Windows Security > Virus & threat protection > Protection history**، واختر سجل المشغّل، ثم **Actions > Allow** (أو **Restore**). افعل ذلك فقط للملف الذي حمّلته من صفحة إصدارات playDB-CNT الرسمية.
 
+## الجديد في الإصدار 4.5
+
+الإصدار 4.5 هو الإصدار 4.2 مضافًا إليه **جولات تحسين الأداء 1–9B من [NKrN2](https://github.com/NKrN2)**، ومعها 18 إصلاحًا خاصًا بنا.
+
+- **مباريات أسرع:** على RTX 3060 بدقة 1.5x مع DLSS Quality تعمل المباريات بـ **حوالي 56 إطار/ثانية** (الوسيط) بدل حوالي 43 في الإصدار 4.2. هذه نفس سرعة نسخة NKrN2 نفسها، لكن **بدون الوميض** الذي كان فيها. لم يحدث أي انهيار في تجاربنا.
+- **استهلاك أقل بكثير للرام:** ذاكرة اللعبة صارت تُحجز من Windows فقط عند استخدامها، فيستهلك Lichii حوالي 6 GB بدل حجز كل شيء من البداية. نفدت الذاكرة أثناء المباراة؟ راجع قسم [حل المشاكل](#حل-المشاكل).
+- **بدون تأخير إضافي في التحكم:** ما زالت يدات التحكم تُقرأ كل 1 ميلي ثانية، والإحساس بها مثل الإصدار 4.2 تمامًا.
+- **إصلاح لمعالجات AVX-512** (Ryzen 7000/9000 وبعض معالجات Intel): كانت إحدى تعليمات المعالج تعطي نتيجة خاطئة. يُتوقّع أن يصلح هذا رجوع الأعداء المفاجئ إلى الخلف وانزلاق الـ Guard Counter اللذين ظهرا على Ryzen 7 7800X3D (لم يتأكد ذلك بعد).
+- **إصلاحاتنا على كود NKrN2:** خطأ في تحجيم الصور لبعض الرسومات فوق 1x، وأشكال مشوّهة نادرة، وكتابات من المعالج كانت تضيع، وخطأ في إشارة بعض العمليات العشرية، وساعة اللعبة التي كانت تتجاهل إعدادات سرعة المعالج، وتعارض في عمليات الذاكرة الذرّية، وذاكرة أكثر أمانًا لكود الـ JIT، وإعادة المحاولة عندما تقلّ ذاكرة Windows، وبحث أسرع عن يدات Joy-Con ومحوّلات GameCube الجديدة (10 ثوانٍ كحد أقصى).
+- **يعمل على كل معالجات x86-64** (لا يحتاج AVX2).
+- **على الإصدار 4.1 أو 4.2 يعرض Lichii الإصدار 4.5 بنفسه:** راجع قسم التحديث عبر المشغّل في التثبيت.
+
+### ميزتان من NKrN2 مطفأتان افتراضيًا
+
+سبّبتا في تجاربنا وميضًا في الصور أو تقطيعًا أثناء القتال. لتجربة إحداهما، أضف سطرها إلى الملف `nx2_switches.txt` (بجانب `lichii.exe`) بـ Notepad ثم شغّل اللعبة من جديد. احذف السطر لإطفائها.
+
+| السطر | ماذا يفعل | لماذا هو مطفأ |
+|---|---|---|
+| `EDEN_NX2_SELECTIVE_READ_TRAPS=1` | يراقب صفحات ذاكرة أقل لقراءات كرت الشاشة (السطر `EDEN_NX2_STICKY_RO=1` يعمل فقط معه) | وميض في إضاءة الأرض والظلال والعشب |
+| `EDEN_NX2_OPT_ASYNC_OCW=1` | يعالج كتابات اللعبة من المعالج خارج خيط كرت الشاشة الرئيسي | تقطيع أثناء القتال وعند تحريك الكاميرا |
+
 ## الجديد في الإصدار 4.2
 
 - **مباريات أسرع وأنعم:** كانت اللعبة تنتظر المحاكي بعد كل واحد من حوالي 24 إرسالًا لكرت الشاشة في كل إطار. الآن تنتظر فقط عندما يتأخر المحاكي أكثر من 8 إرسالات، فيبقى كرت الشاشة مشغولًا وتعود اللعبة لتجهيز الإطار التالي مسبقًا. على RTX 3060 بدقة 1.5x صار الانتظار 6 ميلي ثانية بدل 13 في كل إطار، والكروت الأسرع التي كان يعطّلها هذا الانتظار تستفيد أكثر.
 - **حمل أقل:** أدوات التشخيص (تتبّع التقطيع وقياس زمن كل مرحلة على كرت الشاشة) صارت مطفأة افتراضيًا.
 - **إصلاحات من المشروع الأصلي:** حدّ 512 ميغابايت لذاكرة جدول الرسوميات في اللعبة، وعدم ضياع كتابات المعالج التي تتزامن مع تتبّع الصفحات، وإصلاح قراءة الضباب والسطوع، والإبقاء على الصور المحذوفة حتى ينتهي منها كرت الشاشة، ومنع معرّفات الـ shaders غير الصالحة من الوصول إلى التعريف، وإصلاح تقريب في الـ JIT من Fritchii.
-- **على الإصدار 4.1 يعرض Lichii الإصدار 4.2 بنفسه:** راجع قسم التحديث عبر المشغّل في التثبيت.
 
-## اضبط الإصدار 4.2 حسب كرت شاشتك: `EDEN_NX2_SYNC_SUBMIT_LAG` في `nx2_switches.txt`
+## اضبط اللعبة حسب كرت شاشتك: `EDEN_NX2_SYNC_SUBMIT_LAG` في `nx2_switches.txt`
 
 **أين:** هو سطر في الملف **`nx2_switches.txt`** داخل مجلد Lichii بجانب `lichii.exe` (نفس مجلد `Play.Duskbloods.exe`).
 
@@ -292,6 +336,7 @@ Built on [zortos293/Lichii](https://github.com/zortos293/Lichii), [Frizti/Lichii
 | المعالج | Intel Core i5-12400F |
 | كرت الشاشة | NVIDIA GeForce RTX 3060 (12 GB) |
 | الذاكرة | 16 GB |
+| الإصدار 4.5 بدقة **1.5x** مع DLSS Quality | **حوالي 56 إطار/ثانية** وسيط المباريات (الإصدار 4.2: حوالي 43) |
 | الإصدار الرابع بدقة **2x** مع DLSS Quality | **حوالي 43 إطار/ثانية** داخل اللعب (أدنى 1% حوالي 22) |
 | نفس الجهاز والإعدادات قبل إصلاحات الإصدار الرابع | حوالي 30 إطار/ثانية |
 | الإصدار الثالث بدقة 1x مع FSR 3.1 (للمقارنة) | حوالي 47 إطار/ثانية وسيط المباريات |
@@ -323,12 +368,14 @@ Built on [zortos293/Lichii](https://github.com/zortos293/Lichii), [Frizti/Lichii
 | الإصدار الثاني: تحديث 117 | shaders الشبكة العصبية (HMMA) في اللعبة تعمل على وحدات المصفوفات في كرت الشاشة، حسابات أدق مع قيم NaN، وأكثر من 100 إصلاح آخر من المشروع الأصلي |
 | الإصدار الثالث: تحديث 177 | FSR 3.1 بدل مرحلة DLSS الخاصة باللعبة، و NVIDIA DLSS اختياري مع التبديل المباشر، وإصلاح تجمّد الحفظ (2153-0002) وطقطقة الصوت وانهيار Bot Match وخطوط الليزر والوميض في الـ hub وتكسّر الواجهة فوق 1x |
 | الإصدار الرابع: أحدث نسخة أصلية | قراءة بيانات الأضواء مباشرة في shader الإضاءة (+30% إطارات بدقة 2x)، إعادة كتابة صورة واحدة مع انتظار في كل إطار (+10%)، وإصلاح اتصال IPv6 |
+| الإصدار 4.2 | اللعبة تنتظر المحاكي فقط عندما يتأخر 8 إرسالات لكرت الشاشة |
+| الإصدار 4.5 | جولات أداء NKrN2 من 1 إلى 9B مع 18 إصلاحًا منّا، وحجز الذاكرة عند الحاجة |
 
 **تمّت التجربة على:** كرت شاشة **NVIDIA RTX 3060** مع معالج **Intel Core i5-12400F**. يُفترض أن تعمل كروت NVIDIA الأخرى بنفس الطريقة. كروت AMD جُرّبت على RX 9070 XT، أما كروت Intel فلم تُجرَّب. استخدم أحدث تعريف لكرت الشاشة.
 
 ## التحميل
 
-**[حمّل الإصدار 4.2 (Lichii-Duskbloods.zip)](https://github.com/Mr-Tb/lichii-dusk/releases/tag/duskbloods-v4.2)**
+**[حمّل الإصدار 4.5 (Lichii-Duskbloods.zip)](https://github.com/Mr-Tb/lichii-dusk/releases/tag/duskbloods-v4.5)**
 
 الإصدارات الأقدم: [كل الإصدارات](https://github.com/Mr-Tb/lichii-dusk/releases).
 
@@ -426,21 +473,22 @@ Built on [zortos293/Lichii](https://github.com/zortos293/Lichii), [Frizti/Lichii
 - **صور تختفي وتظهر:** احذف علامة `#` قبل السطر `EDEN_NX2_SYNC_SUBMIT_LAG=4` في الملف `nx2_switches.txt` ثم أعد تشغيل المحاكي (أبطأ قليلًا).
 - **وميض أو أشكال مشوّهة:** احذف علامة `#` قبل السطر `EDEN_NX2_FRAMES_AHEAD=0` في الملف `nx2_switches.txt` ثم أعد تشغيل المحاكي.
 - **الإضاءة تبدو خاطئة (سوداء أو تومض أو مفقودة):** احذف علامة `#` قبل السطر `EDEN_NX2_DUSK_LOADED_REBASE=0` في الملف `nx2_switches.txt` (طريقة تحميل الأضواء القديمة الأبطأ)، وأخبرنا بالمشكلة.
+- **نفاد الذاكرة أو انهيار أثناء المباراة (عبارة "Commit limit reached" في السجلّ):** كبّر ملف الصفحات (page file) في Windows، أو ارجع إلى طريقة حجز الذاكرة القديمة: أضف متغيّر بيئة للمستخدم في Windows باسم `EDEN_SEC_RESERVE` وقيمته `0` (من قائمة Start ابحث عن *Edit environment variables for your account* ثم **New**)، ثم أعد تشغيل المشغّل. هذا الخيار لا يعمل من الملف `nx2_switches.txt`.
 - **لا يظهر خيار أو زر DLSS:** يحتاج كرت RTX والملفات الأربعة من NVIDIA داخل `user\streamline\`.
 - **رسائل عن ملفات DLL مفقودة:** فكّ الضغط عن الملف كاملًا، ولا تشغّل `lichii.exe` من داخل الملف المضغوط.
 - **للإبلاغ عن مشكلة:** أغلق اللعبة، ثم أرسل الملف `user\log\eden_log.txt` (تأكد أولًا أنه لا يحتوي على شيء خاص).
 
 ## البناء من الكود المصدري
 
-الفرع [`dusk-v4`](https://github.com/Mr-Tb/lichii-dusk/tree/dusk-v4) (الإصدار الثالث: [`dusk-v3r`](https://github.com/Mr-Tb/lichii-dusk/tree/dusk-v3r)، الإصدار الثاني: [`dusk-v2`](https://github.com/Mr-Tb/lichii-dusk/tree/dusk-v2)، الإصدار الأول: [`dusk-frizti`](https://github.com/Mr-Tb/lichii-dusk/tree/dusk-frizti)). يُبنى باستخدام MSYS2 UCRT64 + clang مثل Lichii الأصلي تمامًا.
+الفرع [`dusk-v4.5`](https://github.com/Mr-Tb/lichii-dusk/tree/dusk-v4.5) (الإصدار 4.2: [`dusk-v4`](https://github.com/Mr-Tb/lichii-dusk/tree/dusk-v4)، الإصدار الثالث: [`dusk-v3r`](https://github.com/Mr-Tb/lichii-dusk/tree/dusk-v3r)، الإصدار الثاني: [`dusk-v2`](https://github.com/Mr-Tb/lichii-dusk/tree/dusk-v2)، الإصدار الأول: [`dusk-frizti`](https://github.com/Mr-Tb/lichii-dusk/tree/dusk-frizti)). يُبنى باستخدام MSYS2 UCRT64 + clang مثل Lichii الأصلي تمامًا.
 
 ## الشكر والترخيص
 
 مبني على [zortos293/Lichii](https://github.com/zortos293/Lichii) و[Frizti/Lichii](https://github.com/Frizti/Lichii). الترخيص: GPL-3.0-or-later (راجع [LICENSE.txt](LICENSE.txt)). يعمل NVIDIA DLSS عبر NVIDIA Streamline (ترخيص MIT)، وملفات NVIDIA يحمّلها المستخدم بنفسه ولا تُوزَّع مع المحاكي.
 
-**الإصدار 4.2 موجود بفضل نسختين من المجتمع أظهرتا كم من السرعة كان متبقيًا:**
+**الإصداران 4.2 و4.5 موجودان بفضل نسختين من المجتمع أظهرتا كم من السرعة كان متبقيًا:**
 
-- **[NKrN2](https://github.com/NKrN2)**: نسخة الأداء Round 7. أثبتت فائدة إلغاء الانتظار مع تقدّم اللعبة بإطار على RTX 3060 الخاص بنا (المباريات من 31–42 إلى 49–59 إطار/ثانية)، وحدّدت مصدر وميض الصور.
+- **[NKrN2](https://github.com/NKrN2)**: جولات تحسين الأداء 1–9B التي بُني عليها الإصدار 4.5، وقبلها نسخة الأداء Round 7 التي قام عليها الإصدار 4.2. أثبتت فائدة إلغاء الانتظار مع تقدّم اللعبة بإطار على RTX 3060 الخاص بنا (المباريات من 31–42 إلى 49–59 إطار/ثانية)، وحدّدت مصدر وميض الصور.
 - **[Nameless-p1q8](https://github.com/Nameless-p1q8)** (على Discord: ‏p1q8): نسخة AMD التي اكتشفت أن الانتظار بعد كل إرسال هو عنق الزجاجة (RX 9070 XT من حوالي 40 إلى حوالي 90 إطار/ثانية)، وإصلاح انهيار مباريات AMD في الإصدار 4.1.
 
 </div>
