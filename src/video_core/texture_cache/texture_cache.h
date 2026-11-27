@@ -2913,10 +2913,6 @@ std::optional<VideoCore::RasterizerDownloadArea> TextureCache<P>::GetFlushArea(D
     }
     if (area) {
         ForgetReadTraps(area->start_address, area->end_address - area->start_address);
-    } else {
-        // The core disarmed this page when the trap fired. Forget it here too, or a page whose
-        // download already landed (flag cleared) stays "armed" in our list and is never re-trapped.
-        ForgetReadTraps(cpu_addr, size);
     }
     return area;
 }
