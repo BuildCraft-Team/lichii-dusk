@@ -25,14 +25,14 @@ It pairs with the [playDB-CNT](https://github.com/sikoGD/playDB-CNT) launcher, w
 
 Put `Play.Duskbloods.exe` in the same folder as `lichii.exe`, then follow [Launcher setup](#launcher-setup).
 
-**v4.2.1** only updates the updater, so Lichii keeps finding updates after this repo moves to BuildCraft-Team. Open Lichii once and accept the update.
+**This repo moved to BuildCraft-Team.** On v4.1 or v4.2? Their updater can't follow the move and says you are up to date. Download [v4.2.1](https://github.com/BuildCraft-Team/lichii-dusk/releases/tag/duskbloods-v4.2.1) by hand once: extract it into a new folder, copy your old `user` folder into it, and pick the new `lichii.exe` in the launcher's Setup tab. From v4.2.1 on, Lichii updates itself again.
 
 ## What's new in v4.2
 
 - **Faster, smoother matches:** the game used to wait for the emulator after each of its ~24 GPU submits per frame. Now it waits only when the emulator falls more than 8 submits behind, so the GPU stays busy and the game runs a frame ahead again. On an RTX 3060 at 1.5x the game waits 6 ms instead of 13 ms per frame; faster GPUs that were held back by this wait gain the most.
 - **Less overhead:** the stutter trace and per-pass GPU timing (diagnostics) are off by default.
 - **Upstream fixes:** a 512 MiB cap on the game's graphics table buffer, CPU writes that raced the GPU's page tracking are no longer lost, the fog/brightness readback fix, retired textures kept until the GPU is done with them, invalid shader IDs no longer reach the driver, and a JIT rounding fix from Fritchii.
-- **On v4.1, Lichii offers v4.2 by itself:** see [Updating through the launcher](#updating-through-the-launcher).
+- **Updating from v4.1:** download v4.2.1 by hand once (see the note above); after that Lichii updates itself: see [Updating through the launcher](#updating-through-the-launcher).
 
 ## Tune v4.2 for your GPU: `EDEN_NX2_SYNC_SUBMIT_LAG` in `nx2_switches.txt`
 
@@ -108,9 +108,9 @@ AMD and Intel cards use FSR 3.1: same guidance, a bit softer. Avoid 2x on mid-ra
 
 ## Download
 
-**[Download v4.2 (Lichii-Duskbloods.zip)](https://github.com/Mr-Tb/lichii-dusk/releases/tag/duskbloods-v4.2)**
+**[Download v4.2.1 (Lichii-Duskbloods.zip)](https://github.com/BuildCraft-Team/lichii-dusk/releases/tag/duskbloods-v4.2.1)**
 
-Older builds: [all releases](https://github.com/Mr-Tb/lichii-dusk/releases).
+Older builds: [all releases](https://github.com/BuildCraft-Team/lichii-dusk/releases).
 
 ## Installation
 
@@ -131,7 +131,7 @@ Steps:
 
 ### Updating through the launcher
 
-From v4.1 on, Lichii updates itself:
+From v4.2.1 on, Lichii updates itself:
 1. Start the game with **Start game** in `Play.Duskbloods.exe`, as always.
 2. Lichii checks for updates by itself. During play the status bar says **"vX is available — press Stop to install"**.
 3. When you are done playing, use **Emulation > Stop** (do not close the window with X, or the offer waits for next time).
@@ -140,7 +140,7 @@ From v4.1 on, Lichii updates itself:
 
 Your keys, saves, settings and `nx2_switches.txt` are kept. **Help > Roll Back to the Previous Version** undoes an update. No game running? **Help > Check for Updates** does the same.
 
-**From v4 or older:** this is the last manual update. Extract the new version into a new folder and copy your old `user` folder over it (keys, firmware, saves). The first minutes stutter while shaders rebuild for the new version. Then select the new `lichii.exe` in the launcher's Setup tab. From v4.1 on, Lichii updates itself.
+**From v4.2 or older:** this is the last manual update (v4.1 and v4.2 can't follow the repo's move to BuildCraft-Team). Extract the new version into a new folder and copy your old `user` folder over it (keys, firmware, saves). The first minutes stutter while shaders rebuild for the new version. Then select the new `lichii.exe` in the launcher's Setup tab. From v4.2.1 on, Lichii updates itself.
 
 ## Launcher setup
 
@@ -212,7 +212,7 @@ If DLSS cannot start, the emulator falls back to FSR 3.1.
 
 ## Building from source
 
-Branch [`dusk-v4`](https://github.com/Mr-Tb/lichii-dusk/tree/dusk-v4) (v3: [`dusk-v3r`](https://github.com/Mr-Tb/lichii-dusk/tree/dusk-v3r), v2: [`dusk-v2`](https://github.com/Mr-Tb/lichii-dusk/tree/dusk-v2), v1: [`dusk-frizti`](https://github.com/Mr-Tb/lichii-dusk/tree/dusk-frizti)). Build with MSYS2 UCRT64 + clang, exactly as upstream Lichii.
+Branch [`dusk-v4`](https://github.com/BuildCraft-Team/lichii-dusk/tree/dusk-v4) (v3: [`dusk-v3r`](https://github.com/BuildCraft-Team/lichii-dusk/tree/dusk-v3r), v2: [`dusk-v2`](https://github.com/BuildCraft-Team/lichii-dusk/tree/dusk-v2), v1: [`dusk-frizti`](https://github.com/BuildCraft-Team/lichii-dusk/tree/dusk-frizti)). Build with MSYS2 UCRT64 + clang, exactly as upstream Lichii.
 
 ## Credits and license
 
@@ -249,14 +249,14 @@ Built on [zortos293/Lichii](https://github.com/zortos293/Lichii), [Frizti/Lichii
 - **لماذا نحن متأكدون أنه إنذار كاذب:** كل إصدارات المشغّل التي فحصناها (1.3.2 و1.4.0 و1.5.0) تحصل على نفس التخمين، وفي بعض الأيام ينجح فحص الملف نفسه دون أي تحذير. الكود المصدري للمشغّل منشور في [مستودعه](https://github.com/sikoGD/playDB-CNT). الملف `lichii.exe` وباقي محتويات ملفنا المضغوط نظيفة في الفحص، ولهذا لم نعد نضع المشغّل داخله: كان يجعل الملف المضغوط كله يبدو مصابًا.
 - **كيف تحتفظ به:** افتح **Windows Security > Virus & threat protection > Protection history**، واختر سجل المشغّل، ثم **Actions > Allow** (أو **Restore**). افعل ذلك فقط للملف الذي حمّلته من صفحة إصدارات playDB-CNT الرسمية.
 
-**الإصدار 4.2.1** يحدّث أداة التحديث فقط، حتى يستمر Lichii في إيجاد التحديثات بعد نقل هذا المستودع إلى BuildCraft-Team. افتح Lichii مرة واحدة واقبل التحديث.
+**انتقل هذا المستودع إلى BuildCraft-Team.** على الإصدار 4.1 أو 4.2؟ أداة التحديث فيهما لا تستطيع متابعة الانتقال وتقول إنك على آخر إصدار. حمّل [الإصدار 4.2.1](https://github.com/BuildCraft-Team/lichii-dusk/releases/tag/duskbloods-v4.2.1) يدويًا مرة واحدة: فكّ ضغطه في مجلد جديد، وانسخ مجلد `user` القديم إليه، ثم اختر `lichii.exe` الجديد في تبويب Setup في المشغّل. من الإصدار 4.2.1 فصاعدًا يحدّث Lichii نفسه من جديد.
 
 ## الجديد في الإصدار 4.2
 
 - **مباريات أسرع وأنعم:** كانت اللعبة تنتظر المحاكي بعد كل واحد من حوالي 24 إرسالًا لكرت الشاشة في كل إطار. الآن تنتظر فقط عندما يتأخر المحاكي أكثر من 8 إرسالات، فيبقى كرت الشاشة مشغولًا وتعود اللعبة لتجهيز الإطار التالي مسبقًا. على RTX 3060 بدقة 1.5x صار الانتظار 6 ميلي ثانية بدل 13 في كل إطار، والكروت الأسرع التي كان يعطّلها هذا الانتظار تستفيد أكثر.
 - **حمل أقل:** أدوات التشخيص (تتبّع التقطيع وقياس زمن كل مرحلة على كرت الشاشة) صارت مطفأة افتراضيًا.
 - **إصلاحات من المشروع الأصلي:** حدّ 512 ميغابايت لذاكرة جدول الرسوميات في اللعبة، وعدم ضياع كتابات المعالج التي تتزامن مع تتبّع الصفحات، وإصلاح قراءة الضباب والسطوع، والإبقاء على الصور المحذوفة حتى ينتهي منها كرت الشاشة، ومنع معرّفات الـ shaders غير الصالحة من الوصول إلى التعريف، وإصلاح تقريب في الـ JIT من Fritchii.
-- **على الإصدار 4.1 يعرض Lichii الإصدار 4.2 بنفسه:** راجع قسم التحديث عبر المشغّل في التثبيت.
+- **التحديث من الإصدار 4.1:** حمّل الإصدار 4.2.1 يدويًا مرة واحدة (راجع الملاحظة أعلاه)، وبعدها يحدّث Lichii نفسه: راجع قسم التحديث عبر المشغّل في التثبيت.
 
 ## اضبط الإصدار 4.2 حسب كرت شاشتك: `EDEN_NX2_SYNC_SUBMIT_LAG` في `nx2_switches.txt`
 
@@ -332,9 +332,9 @@ Built on [zortos293/Lichii](https://github.com/zortos293/Lichii), [Frizti/Lichii
 
 ## التحميل
 
-**[حمّل الإصدار 4.2 (Lichii-Duskbloods.zip)](https://github.com/Mr-Tb/lichii-dusk/releases/tag/duskbloods-v4.2)**
+**[حمّل الإصدار 4.2.1 (Lichii-Duskbloods.zip)](https://github.com/BuildCraft-Team/lichii-dusk/releases/tag/duskbloods-v4.2.1)**
 
-الإصدارات الأقدم: [كل الإصدارات](https://github.com/Mr-Tb/lichii-dusk/releases).
+الإصدارات الأقدم: [كل الإصدارات](https://github.com/BuildCraft-Team/lichii-dusk/releases).
 
 ## التثبيت
 
@@ -355,7 +355,7 @@ Built on [zortos293/Lichii](https://github.com/zortos293/Lichii), [Frizti/Lichii
 
 ### التحديث عبر المشغّل
 
-من الإصدار 4.1 فصاعدًا يحدّث Lichii نفسه:
+من الإصدار 4.2.1 فصاعدًا يحدّث Lichii نفسه:
 1. شغّل اللعبة بزر **Start game** في `Play.Duskbloods.exe` كالمعتاد.
 2. يبحث Lichii عن التحديثات بنفسه. أثناء اللعب يظهر في شريط الحالة **"vX is available — press Stop to install"**.
 3. عندما تنتهي من اللعب، اختر **Emulation > Stop** (لا تغلق النافذة بزر X، وإلا ينتظر العرض للمرة القادمة).
@@ -364,7 +364,7 @@ Built on [zortos293/Lichii](https://github.com/zortos293/Lichii), [Frizti/Lichii
 
 المفاتيح وملفات الحفظ والإعدادات والملف `nx2_switches.txt` تبقى كما هي. خيار **Help > Roll Back to the Previous Version** يلغي التحديث. إذا لم تكن هناك لعبة تعمل، فخيار **Help > Check for Updates** يقوم بنفس الشيء.
 
-**من الإصدار الرابع أو الأقدم:** هذا آخر تحديث يدوي. فكّ ضغط الإصدار الجديد في مجلد جديد، ثم انسخ مجلد `user` القديم فوقه (المفاتيح والـ firmware وملفات الحفظ). في الدقائق الأولى قد يحدث تقطيع أثناء إعادة بناء الـ shaders للإصدار الجديد. بعدها اختر `lichii.exe` الجديد في تبويب Setup في المشغّل. من الإصدار 4.1 فصاعدًا يحدّث Lichii نفسه.
+**من الإصدار 4.2 أو الأقدم:** هذا آخر تحديث يدوي (الإصداران 4.1 و4.2 لا يستطيعان متابعة انتقال المستودع إلى BuildCraft-Team). فكّ ضغط الإصدار الجديد في مجلد جديد، ثم انسخ مجلد `user` القديم فوقه (المفاتيح والـ firmware وملفات الحفظ). في الدقائق الأولى قد يحدث تقطيع أثناء إعادة بناء الـ shaders للإصدار الجديد. بعدها اختر `lichii.exe` الجديد في تبويب Setup في المشغّل. من الإصدار 4.2.1 فصاعدًا يحدّث Lichii نفسه.
 
 ## إعداد المشغّل
 
@@ -436,7 +436,7 @@ Built on [zortos293/Lichii](https://github.com/zortos293/Lichii), [Frizti/Lichii
 
 ## البناء من الكود المصدري
 
-الفرع [`dusk-v4`](https://github.com/Mr-Tb/lichii-dusk/tree/dusk-v4) (الإصدار الثالث: [`dusk-v3r`](https://github.com/Mr-Tb/lichii-dusk/tree/dusk-v3r)، الإصدار الثاني: [`dusk-v2`](https://github.com/Mr-Tb/lichii-dusk/tree/dusk-v2)، الإصدار الأول: [`dusk-frizti`](https://github.com/Mr-Tb/lichii-dusk/tree/dusk-frizti)). يُبنى باستخدام MSYS2 UCRT64 + clang مثل Lichii الأصلي تمامًا.
+الفرع [`dusk-v4`](https://github.com/BuildCraft-Team/lichii-dusk/tree/dusk-v4) (الإصدار الثالث: [`dusk-v3r`](https://github.com/BuildCraft-Team/lichii-dusk/tree/dusk-v3r)، الإصدار الثاني: [`dusk-v2`](https://github.com/BuildCraft-Team/lichii-dusk/tree/dusk-v2)، الإصدار الأول: [`dusk-frizti`](https://github.com/BuildCraft-Team/lichii-dusk/tree/dusk-frizti)). يُبنى باستخدام MSYS2 UCRT64 + clang مثل Lichii الأصلي تمامًا.
 
 ## الشكر والترخيص
 
