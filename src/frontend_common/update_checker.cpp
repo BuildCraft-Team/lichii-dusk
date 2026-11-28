@@ -6,6 +6,7 @@
 // Refer to the license.txt file included.
 
 #include <algorithm>
+#include <array>
 #include <cctype>
 #include <charconv>
 #include <cstdlib>
@@ -33,6 +34,10 @@ std::optional<u64> ParseBuildNumber(std::string_view tag) {
 }
 
 constexpr std::string_view ReleaseRepo = "Mr-Tb/lichii-dusk";
+// The repo is moving to BuildCraft-Team. GitHub redirects the API query, but then reports asset
+// URLs under the new owner, so accept both owners for downloads.
+constexpr std::array<std::string_view, 2> AssetRepos{"Mr-Tb/lichii-dusk",
+                                                     "BuildCraft-Team/lichii-dusk"};
 
 std::optional<u32> ParseNumber(std::string_view text) {
     if (text.empty() || (text.size() > 1 && text.front() == '0') ||
@@ -252,8 +257,10 @@ std::optional<Common::Net::Asset> SelectDuskAsset(const Common::Net::Release& re
                 url.find_first_of("?#\\") == std::string::npos) {
                 origin = source.origin;
             }
-        } else if (url == fmt::format("https://github.com/{}/releases/download/{}/{}", ReleaseRepo,
-                                      release.tag, filename)) {
+        } else if (std::ranges::any_of(AssetRepos, [&](std::string_view repo) {
+                       return url == fmt::format("https://github.com/{}/releases/download/{}/{}",
+                                                 repo, release.tag, filename);
+                   })) {
             origin = "https://github.com";
         }
         if (origin.empty()) {
