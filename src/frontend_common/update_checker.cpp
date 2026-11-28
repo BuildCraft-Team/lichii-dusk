@@ -33,11 +33,11 @@ std::optional<u64> ParseBuildNumber(std::string_view tag) {
     return number;
 }
 
-constexpr std::string_view ReleaseRepo = "Mr-Tb/lichii-dusk";
-// The repo is moving to BuildCraft-Team. GitHub redirects the API query, but then reports asset
-// URLs under the new owner, so accept both owners for downloads.
-constexpr std::array<std::string_view, 2> AssetRepos{"Mr-Tb/lichii-dusk",
-                                                     "BuildCraft-Team/lichii-dusk"};
+constexpr std::string_view ReleaseRepo = "BuildCraft-Team/lichii-dusk";
+// The repo moved from Mr-Tb to BuildCraft-Team (2026-11-28). Accept downloads under both owners:
+// v4.2.1 still queries the old name, which GitHub redirects here.
+constexpr std::array<std::string_view, 2> AssetRepos{"BuildCraft-Team/lichii-dusk",
+                                                     "Mr-Tb/lichii-dusk"};
 
 std::optional<u32> ParseNumber(std::string_view text) {
     if (text.empty() || (text.size() > 1 && text.front() == '0') ||

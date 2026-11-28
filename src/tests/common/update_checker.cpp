@@ -342,10 +342,10 @@ TEST_CASE("GitHub digests are parsed only when they are SHA-256", "[updater]") {
     CHECK_FALSE(Common::Net::ParseSha256Digest(digest));
 }
 
-TEST_CASE("Duskbloods selects only Lichii-Duskbloods.zip from Mr-Tb/lichii-dusk", "[updater]") {
+TEST_CASE("Duskbloods selects only Lichii-Duskbloods.zip from lichii-dusk", "[updater]") {
     const auto source = UpdateChecker::DefaultSource();
     CHECK(source.origin == "https://api.github.com");
-    CHECK(source.api_path == "/repos/Mr-Tb/lichii-dusk/releases?per_page=100");
+    CHECK(source.api_path == "/repos/BuildCraft-Team/lichii-dusk/releases?per_page=100");
     CHECK_FALSE(source.test);
 
     const std::string tag = "duskbloods-v5";
