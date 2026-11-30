@@ -16,9 +16,13 @@
   <a href="README.md">Arabic</a> | <a href="README.en.md">English</a>
 </p>
 
+<br>
+
 <div dir="rtl">
 
-## القائمون على هذا المشروع: [NKrN2](https://github.com/NKrN2)، [Mr-Tb](https://github.com/Mr-Tb)، [Nameless](https://github.com/Nameless-p1q8)
+## القائمون على هذا المشروع: [NKrN2](https://github.com/NKrN2) - [Mr-Tb](https://github.com/Mr-Tb) - [Nameless](https://github.com/Nameless-p1q8)
+
+<br>
 
 **نسخة معدّلة من [zortos293/Lichii](https://github.com/zortos293/Lichii) (nx2) ومحسّنة لتشغيل *The Duskbloods Network Test* (`0400D1D02399A000`) على Windows** عبر مشغّل [playDB-CNT](https://github.com/sikoGD/playDB-CNT).
 
