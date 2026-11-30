@@ -12,9 +12,9 @@
   <img src="lichii-dusk.png" width="400" alt="Lichii Duskbloods">
 </p>
 
-<p align="center">
-  <a href="README.md">Arabic</a> | <a href="README.en.md">English</a>
-</p>
+<h2 align="center">
+   <a href="README.md">Arabic</a> &nbsp;|&nbsp; <a href="README.en.md">English</a>
+</h2>
 
 <br>
 
