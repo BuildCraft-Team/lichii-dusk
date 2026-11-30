@@ -6,18 +6,21 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 -->
 
-# Lichii for The Duskbloods (Network Test)
+
 
 <p align="center">
-  <img src="lichii-dusk.png" width="400" alt="Lichii Duskbloods">
+  <img src="lichii-dusk.png" width="480" alt="Lichii Duskbloods">
 </p>
 
-<h2 align="center">
+<h1 align="center">Lichii for The Duskbloods (Network Test)</h1>
+
+<h3 align="center">
    <a href="README.md">Arabic</a> &nbsp;|&nbsp; <a href="README.en.md">English</a>
-</h2>
+</h3>
 
 <br>
 
+<br>
 <div dir="rtl">
 
 ## القائمون على هذا المشروع: [NKrN2](https://github.com/NKrN2) - [Mr-Tb](https://github.com/Mr-Tb) - [Nameless](https://github.com/Nameless-p1q8)
