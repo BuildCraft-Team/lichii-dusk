@@ -8,7 +8,7 @@
 
 # Lichii for The Duskbloods (Network Test)
 <p align="center">
-  <img src="lichii-dusk.png" width="300" alt="Lichii Duskbloods">
+  <img src="lichii-dusk.png" width="400" alt="Lichii Duskbloods">
 </p>
 
 ### ⚠️ Launcher not included: [download it here](https://github.com/sikoGD/playDB-CNT/releases/latest)
