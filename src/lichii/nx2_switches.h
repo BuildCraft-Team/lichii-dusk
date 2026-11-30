@@ -86,12 +86,19 @@ static std::filesystem::path GetSwitchExeDirectory(const char* argv0) {
 constexpr std::pair<const char*, const char*> DuskBuiltinSwitches[] = {
     {"EDEN_NX2_SPLIT", "2"},
     {"EDEN_NX2_FENCE_BATCH", "1"},
-    {"EDEN_NX2_FRAMES_AHEAD", "1"},
-    {"EDEN_NX2_HOSTTIMING_PRIO", "0"},
+    // 2: a present waits for the previous frame only. With 1, a present that finds the previous
+    // frame still on the GPU thread also waits for this one (a full drain): 0.5% of v4.5 test 5
+    // match presents, each followed by a 39 ms frame (median). =1 in nx2_switches.txt restores it.
+    {"EDEN_NX2_FRAMES_AHEAD", "2"},
+    // HostTiming sleeps (no spin) at time-critical priority: no busy core on any CPU, and its
+    // wakes are not starved by the time-critical guest and GPU threads.
+    {"EDEN_NX2_HOSTTIMING_PRIO", "1"},
+    {"EDEN_NX2_HOSTTIMING_SPIN", "0"},
     {"EDEN_NX2_PASS_TIMING", "0"},
-    // The game waits for the GPU thread only when it falls more than 8 submits behind (~1/3 of
-    // a frame): most of EDEN_NX2_SYNC_SUBMIT=0's speed, without its texture blinking.
-    {"EDEN_NX2_SYNC_SUBMIT_LAG", "8"},
+    // Off: the red lines it hid were CPU writes lost to page re-tracking, fixed by #1829
+    // (NoteStoredWrite); FRAMES_AHEAD bounds how far the game runs ahead. =1 (with
+    // EDEN_NX2_SYNC_SUBMIT_LAG=N) in nx2_switches.txt brings the wait back.
+    {"EDEN_NX2_SYNC_SUBMIT", "0"},
 };
 
 static void LoadNx2Switches(const char* argv0) {

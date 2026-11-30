@@ -67,9 +67,10 @@ static inline bool AddressSpaceContains(const Common::PageTable& table, const Co
 struct Memory::Impl {
     explicit Impl(Core::System& system_) : system{system_} {
         const char* selective = std::getenv("EDEN_NX2_SELECTIVE_READ_TRAPS");
-        // Off by default in v5: skipping the reactive flush lets the CPU read stale GPU data
-        // (flicker in Duskbloods). EDEN_NX2_SELECTIVE_READ_TRAPS=1 turns it back on.
-        env_selective_read_traps = selective != nullptr && selective[0] == '1';
+        // On by default again in v4.5 test 5: the stale reads behind its Duskbloods flicker (GPU
+        // data left on a page a read disarmed) are trapped again in GetFlushArea.
+        // EDEN_NX2_SELECTIVE_READ_TRAPS=0 turns it off (blanket reactive flushing).
+        env_selective_read_traps = selective == nullptr || selective[0] != '0';
         const char* no_reactive = std::getenv("EDEN_NX2_NO_REACTIVE");
         env_nx2_no_reactive = no_reactive != nullptr && no_reactive[0] == '1';
         const char* sticky_ro = std::getenv("EDEN_NX2_STICKY_RO");
@@ -1339,17 +1340,19 @@ struct Memory::Impl {
         flush_run();
     }
 
-    /// A slow-path read of a cached page: its trap, if any, has done its job.
-    void DisarmReadTraps(u64 vaddr, size_t size) {
+    /// A slow-path read of a cached page: its trap, if any, has done its job. Returns whether a
+    /// page was armed (t_read_trap_disarmed).
+    bool DisarmReadTraps(u64 vaddr, size_t size) {
         if (size == 0 || armed_read_trap_count.load(std::memory_order_relaxed) == 0) {
-            return;
+            return false;
         }
         const u64 first_page = vaddr >> LICHII_PAGEBITS;
         const u64 page_end = ((vaddr + size - 1) >> LICHII_PAGEBITS) + 1;
         if (!AnyArmedInRangeLockFree(first_page, page_end)) {
-            return;
+            return false;
         }
         std::scoped_lock lk{read_trap_mutex};
+        bool disarmed = false;
         u64 run_begin = 0;
         u64 run_pages = 0;
         const auto flush_run = [&] {
@@ -1374,6 +1377,7 @@ struct Memory::Impl {
                     host_buffer->Protect(*it << LICHII_PAGEBITS, LICHII_PAGESIZE,
                                          Common::MemoryPermission::Read);
                     it = armed_read_traps_overflow.erase(it);
+                    disarmed = true;
                     armed_overflow_count.fetch_sub(1, std::memory_order_relaxed);
                     armed_read_trap_count.fetch_sub(1, std::memory_order_relaxed);
                 }
@@ -1394,6 +1398,7 @@ struct Memory::Impl {
             if (word == 0) {
                 flush_run();
             } else {
+                disarmed = true;
                 l2->words[word_idx].fetch_and(~word, std::memory_order_release);
                 armed_read_trap_count.fetch_sub(static_cast<size_t>(std::popcount(word)),
                                                 std::memory_order_relaxed);
@@ -1418,6 +1423,7 @@ struct Memory::Impl {
             page += bit_count;
         }
         flush_run();
+        return disarmed;
     }
 
     /**
@@ -1683,8 +1689,9 @@ struct Memory::Impl {
             }
             Common::ScratchBuffer<u32> scratch;
             gpu_device_memory->ApplyOpOnPointer(p, scratch, [&](DAddr address) {
-                DisarmReadTraps(v_address, size);
+                t_read_trap_disarmed = DisarmReadTraps(v_address, size);
                 (void)system.GPU().OnCPURead(address, size);
+                t_read_trap_disarmed = false;
             });
             return;
         }
@@ -1700,8 +1707,9 @@ struct Memory::Impl {
                 [[likely]] {
                 return;
             }
-            DisarmReadTraps(v_address, size);
+            t_read_trap_disarmed = DisarmReadTraps(v_address, size);
             current_area = system.GPU().OnCPURead(address, size);
+            t_read_trap_disarmed = false;
         });
     }
 
@@ -2002,7 +2010,7 @@ struct Memory::Impl {
     Common::HostMemory* host_buffer{};
 #endif
     std::atomic<u64> block_count = 0;
-    bool env_selective_read_traps{false};
+    bool env_selective_read_traps{true};
     bool env_nx2_no_reactive{false};
     bool env_sticky_ro_enabled{true};
     bool env_read_traps_disabled{false};

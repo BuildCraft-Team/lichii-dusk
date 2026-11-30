@@ -77,6 +77,27 @@ namespace VideoCommon {
     return forced >= 0 ? forced == 1 : Tegra::g_nx2_ampere.load(std::memory_order_relaxed);
 }
 
+/// A small image the CPU reads back, GPU-written since: its download is queued at the next fence
+/// (PrepareImage), so it turns clean on its own once that lands.
+[[nodiscard]] inline bool AwaitsReadbackLanding(const ImageBase& image) {
+    return True(image.flags & ImageFlagBits::GpuModified) &&
+           False(image.flags & ImageFlagBits::Sparse) && image.info.forced_flushed &&
+           image.guest_size_bytes <= 0x1000 && SmallReadbacks();
+}
+
+/// Counts (perf summary "reads before landing") and, with EDEN_NX2_READBACK_EARLY_LOG=1, logs a
+/// CPU read of an image that AwaitsReadbackLanding.
+inline void NoteReadBeforeLanding(DAddr cpu_addr, u64 size, const ImageBase& image) {
+    const u64 n = Nx2Perf::g_reads_before_landing.fetch_add(1, std::memory_order_relaxed);
+    if (Nx2Perf::ReadbackEarlyLog() && (n < 32 || (n & 1023) == 0)) {
+        LOG_INFO(HW_GPU,
+                 "Readback early: CPU read [{:#x}, +{}) of image {:#x} ({}x{}, {} B) before its "
+                 "download landed (#{})",
+                 cpu_addr, size, image.cpu_addr, image.info.size.width, image.info.size.height,
+                 image.guest_size_bytes, n);
+    }
+}
+
 using Tegra::Texture::TICEntry;
 using Tegra::Texture::TSCEntry;
 using VideoCore::Surface::GetFormatType;
@@ -2874,11 +2895,16 @@ void TextureCache<P>::DownloadMemory(DAddr cpu_addr, size_t size) {
 
 template <class P>
 std::optional<VideoCore::RasterizerDownloadArea> TextureCache<P>::GetFlushArea(DAddr cpu_addr,
-                                                                               u64 size) {
+                                                                               u64 size,
+                                                                               bool* pending_left) {
     std::optional<VideoCore::RasterizerDownloadArea> area{};
     ForEachImageInRegion(cpu_addr, size, [&](ImageId, ImageBase& image) {
         if (False(image.flags & ImageFlagBits::GpuModified)) {
             return;
+        }
+        // With EDEN_NX2_READBACK_WAIT, ReadbackLanding counted it, once per read.
+        if (!Nx2Perf::ReadbackWait() && AwaitsReadbackLanding(image)) {
+            NoteReadBeforeLanding(cpu_addr, size, image);
         }
         if (!area) {
             area.emplace();
@@ -2914,7 +2940,118 @@ std::optional<VideoCore::RasterizerDownloadArea> TextureCache<P>::GetFlushArea(D
     if (area) {
         ForgetReadTraps(area->start_address, area->end_address - area->start_address);
     }
+    if (pending_left != nullptr) {
+        // The core disarmed every page the read touched, but only images over the read's bytes
+        // were flushed. Forget those pages even when nothing was (an async read-back landed), or
+        // the next MarkModification is deduplicated away; this also catches one that ran between
+        // the disarm and this lock. A small read-back image still waiting for its fence download
+        // elsewhere on them keeps its trap until it lands: The Duskbloods' 4 exposure-ring slots
+        // (8x1 RG32F) share one page, and a read of one slot unprotected the next one.
+        // Long-lived render targets are left out, or their pages would trap every read forever.
+        const DAddr page_begin = Common::AlignDown(cpu_addr, Core::DEVICE_PAGESIZE);
+        const DAddr page_end = Common::AlignUp(cpu_addr + size, Core::DEVICE_PAGESIZE);
+        ForgetReadTraps(page_begin, page_end - page_begin);
+        const DAddr flushed_begin = area ? area->start_address : cpu_addr;
+        const DAddr flushed_end = area ? area->end_address : cpu_addr + size;
+        ForEachImageInRegion(page_begin, page_end - page_begin, [&](ImageId, ImageBase& image) {
+            if ((image.cpu_addr < flushed_end && flushed_begin < image.cpu_addr_end) ||
+                !AwaitsReadbackLanding(image) || !IsDownloadable(image)) {
+                return false;
+            }
+            if (Nx2Perf::ReadbackEarlyLog()) {
+                static std::atomic<u64> kept{};
+                if (const u64 n = kept.fetch_add(1, std::memory_order_relaxed);
+                    n < 32 || (n & 1023) == 0) {
+                    LOG_INFO(HW_GPU,
+                             "Read trap kept: CPU read [{:#x}, +{}) disarmed the page of "
+                             "GPU-written image {:#x} ({}x{}, {} B) (#{})",
+                             cpu_addr, size, image.cpu_addr, image.info.size.width,
+                             image.info.size.height, image.guest_size_bytes, n);
+                }
+            }
+            *pending_left = true;
+            return true;
+        });
+    }
     return area;
+}
+
+template <class P>
+u64 TextureCache<P>::ReadbackLanding(DAddr cpu_addr, u64 size) {
+    if (!SmallReadbacks()) {
+        return 0;
+    }
+    u64 last = 0; // 1 + the index in committed_downloads of the last download the read needs
+    u32 awaiting = 0;
+    bool flushes = false;
+    DAddr begin = cpu_addr;
+    DAddr end = cpu_addr + size;
+    ForEachImageInRegion(cpu_addr, size, [&](ImageId image_id, ImageBase& image) {
+        if (False(image.flags & ImageFlagBits::GpuModified)) {
+            return;
+        }
+        if (!AwaitsReadbackLanding(image)) {
+            flushes = true;
+            return;
+        }
+        ++awaiting;
+        NoteReadBeforeLanding(cpu_addr, size, image);
+        begin = (std::min)(begin, image.cpu_addr);
+        end = (std::max)(end, image.cpu_addr_end);
+        // The first committed download of its current contents. Its landing makes it clean
+        // (PopAsyncFlushes) unless the GPU or the guest writes it meanwhile: the caller's second
+        // GetFlushArea then flushes as before.
+        u64 found = 0;
+        if (AsyncReadbackLands(image, image.modification_tick, true)) {
+            for (size_t i = 0; i < committed_downloads.size() && found == 0; ++i) {
+                if (std::ranges::any_of(committed_downloads[i], [&](const PendingDownload& d) {
+                        return d.is_swizzle && !d.retired_image && d.object_id == image_id &&
+                               d.tick == image.modification_tick;
+                    })) {
+                    found = i + 1;
+                }
+            }
+        }
+        flushes |= found == 0;
+        last = (std::max)(last, found);
+    });
+    if (awaiting == 0) {
+        return 0;
+    }
+    // Write-backs still on the GPU land only in DownloadMemory.
+    flushes |= std::ranges::any_of(async_overlap_downloads, [&](const AsyncOverlapDownload& d) {
+        return !d.cancelled && d.cpu_addr < cpu_addr + size && cpu_addr < d.cpu_addr + d.size;
+    });
+    if (flushes) {
+        Nx2Perf::g_readback_fallbacks.fetch_add(1, std::memory_order_relaxed);
+        return 0;
+    }
+    // The core disarmed these pages: GPU writes during the wait must reach it (MarkModification
+    // arms only what this tracker doesn't count as armed), as after GetFlushArea.
+    ForgetReadTraps(begin, end - begin);
+    return readback_landings.load(std::memory_order_relaxed) + last;
+}
+
+template <class P>
+bool TextureCache<P>::WaitReadbackLanding(u64 landing) {
+    const auto start = std::chrono::steady_clock::now();
+    bool landed;
+    {
+        std::unique_lock lock{readback_landing_mutex};
+        landed = readback_landing_cv.wait_for(lock, std::chrono::milliseconds{20}, [&] {
+            return readback_landings.load(std::memory_order_relaxed) >= landing;
+        });
+    }
+    Nx2Perf::g_readback_waits.fetch_add(1, std::memory_order_relaxed);
+    Nx2Perf::g_readback_wait_ns.fetch_add(
+        static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                             std::chrono::steady_clock::now() - start)
+                             .count()),
+        std::memory_order_relaxed);
+    if (!landed) {
+        Nx2Perf::g_readback_timeouts.fetch_add(1, std::memory_order_relaxed);
+    }
+    return landed;
 }
 
 template <class P>
@@ -3563,6 +3700,12 @@ void TextureCache<P>::CommitAsyncFlushes() {
                 download_info.async_buffer_id = last_async_buffer_id;
                 // Staged below: the flush writes these contents, however the image changes.
                 download_info.tick = image.modification_tick;
+                // A guest read waits for this landing (The Duskbloods' exposure ring): no 500 us
+                // submit batching for its fence (Vulkan FenceManager::QueueFence).
+                if (image.guest_size_bytes <= 0x1000 && image.info.forced_flushed &&
+                    SmallReadbacks() && Nx2Perf::ReadbackEagerSubmit()) {
+                    readback_committed.store(true, std::memory_order_relaxed);
+                }
             }
         }
 
@@ -3607,6 +3750,15 @@ void TextureCache<P>::PopAsyncFlushes() {
     if (committed_downloads.empty()) {
         return;
     }
+    // Every path below pops one batch: count it landed and wake the reads waiting for it
+    // (WaitReadbackLanding, which holds no cache lock), after its write-backs.
+    SCOPE_EXIT {
+        {
+            std::scoped_lock lock{readback_landing_mutex};
+            readback_landings.fetch_add(1, std::memory_order_relaxed);
+        }
+        readback_landing_cv.notify_all();
+    };
     VideoCommon::Nx2Profile::Scope profile_scope{VideoCommon::Nx2Profile::Zone::TextureCache};
     if constexpr (IMPLEMENTS_ASYNC_DOWNLOADS) {
         const auto& download_ids = committed_downloads.front();
@@ -6369,7 +6521,8 @@ void TextureCache<P>::MarkModification(ImageBase& image) noexcept {
     image.flags |= ImageFlagBits::GpuModified;
     image.storage_written_levels = 0;
     SetModificationTick(slot_images, image, ++modification_tick);
-    if (newly_modified && False(image.flags & ImageFlagBits::Sparse)) {
+    if ((newly_modified || (TrapNoDedup() && image.guest_size_bytes <= 0x10000)) &&
+        False(image.flags & ImageFlagBits::Sparse)) {
         ArmReadTraps(image.cpu_addr, image.guest_size_bytes);
     }
 }
@@ -6549,6 +6702,11 @@ void TextureCache<P>::PrepareImage(ImageId image_id, bool is_modification, bool 
                        download.object_id == image_id;
             })) {
             uncommitted_downloads.emplace_back(PendingDownload{true, 0, image_id});
+            // The fence manager skips the texture cache while this is unset
+            // (MayHaveAsyncFlushWork). Without it this download waited for an unrelated one to be
+            // committed, so the CPU read of the slot always came first and drained the host GPU
+            // (DownloadMemory's Finish), once a frame in The Duskbloods.
+            has_async_flush_work.store(true, std::memory_order_release);
         }
         if (drawing_render_targets && image.first_written_frame == 0) {
             image.first_written_frame = frame_tick + 1;

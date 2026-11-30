@@ -143,7 +143,7 @@ struct LiveState {
     std::uint32_t named{};      ///< EDEN_NX2_PERF_SLOW sites (+ inline_defer for INLINE_DEFER=0)
     std::uint32_t dusk_off{};   ///< BackX::DuskPiece bits on their old path
     int uboreuse = -1;          ///< -1: the start switch, else 0/1 (EDEN_NX2_UBOREUSE)
-    int frames_ahead = -1;      ///< -1: the start switch, else 0/1 (EDEN_NX2_FRAMES_AHEAD)
+    int frames_ahead = -1;      ///< -1: the start switch, else 0/1/2 (EDEN_NX2_FRAMES_AHEAD)
     int fence_batch = -1;       ///< -1: the start switch, else 0/1 (EDEN_NX2_FENCE_BATCH)
     int sync_submit = -1;       ///< -1: the start switch, else 0/1 (EDEN_NX2_SYNC_SUBMIT)
     std::uint32_t alias{};      ///< Alias bits
@@ -446,6 +446,47 @@ inline std::atomic<std::uint64_t> g_sync_submit_waits{};
 inline std::atomic<std::uint64_t> g_upscales{};
 inline std::atomic<std::uint64_t> g_upscale_resets{};
 inline std::atomic<int> g_upscaler{};
+/// Read traps (perf summary): pages GetFlushArea trapped again because GPU data the read did not
+/// flush was left on them, and reads of a small read-back image before its fence download landed.
+inline std::atomic<std::uint64_t> g_read_trap_rearms{};
+inline std::atomic<std::uint64_t> g_reads_before_landing{};
+/// EDEN_NX2_READBACK_EARLY_LOG=1 (diagnostic): log reads of a small read-back image before its
+/// download landed, and the pages trapped again for GPU data a read left on them.
+[[nodiscard]] inline bool ReadbackEarlyLog() {
+    static const bool enabled = [] {
+        const char* const value = std::getenv("EDEN_NX2_READBACK_EARLY_LOG");
+        return value != nullptr && value[0] == '1';
+    }();
+    return enabled;
+}
+/// EDEN_NX2_READBACK_WAIT (default on; =0: v4.5 test 6): a guest read of small read-back images
+/// whose current contents are all in fence downloads already committed waits (no cache lock, at
+/// most 20 ms) for the fencing thread to land them, instead of a GPU-thread flush that drains the
+/// host GPU (DownloadMemory's Finish). Anything else flushes as before.
+[[nodiscard]] inline bool ReadbackWait() {
+    static const bool enabled = [] {
+        const char* const value = std::getenv("EDEN_NX2_READBACK_WAIT");
+        return value == nullptr || value[0] != '0';
+    }();
+    return enabled;
+}
+/// EDEN_NX2_READBACK_EAGER_SUBMIT (default on; =0 off): a fence that commits a small read-back
+/// image's download submits at once instead of in the 500 us batch (Scheduler::DeferFlush), and
+/// the recording thread submits what it recorded once the host GPU ran out of work (#2466).
+[[nodiscard]] inline bool ReadbackEagerSubmit() {
+    static const bool enabled = [] {
+        const char* const value = std::getenv("EDEN_NX2_READBACK_EAGER_SUBMIT");
+        return value == nullptr || value[0] != '0';
+    }();
+    return enabled;
+}
+/// EDEN_NX2_READBACK_WAIT (perf summary): reads that waited for a committed fence download, their
+/// total wait, waits that timed out, and reads of a small read-back image before its landing that
+/// still flushed (download not committed, newer GPU write, other GPU data, or the wait failed).
+inline std::atomic<std::uint64_t> g_readback_waits{};
+inline std::atomic<std::uint64_t> g_readback_wait_ns{};
+inline std::atomic<std::uint64_t> g_readback_timeouts{};
+inline std::atomic<std::uint64_t> g_readback_fallbacks{};
 /// Host commit left (texture cache memory check), for the perf summary.
 inline std::atomic<std::uint64_t> g_commit_left_mib{};
 

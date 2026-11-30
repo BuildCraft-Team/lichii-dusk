@@ -3,12 +3,23 @@
 #pragma once
 
 #include <algorithm>
+#include <cstdlib>
 
 #include "common/common_types.h"
 #include "common/range_sets.h"
 #include "common/range_sets.inc"
 
 namespace VideoCommon {
+
+/// EDEN_NX2_TRAP_NODEDUP=1 (diagnostic): every arm also reaches the core, which skips pages it
+/// holds armed, and small images arm on every GPU write, not only the first since a flush.
+[[nodiscard]] inline bool TrapNoDedup() {
+    static const bool value = [] {
+        const char* env = std::getenv("EDEN_NX2_TRAP_NODEDUP");
+        return env != nullptr && env[0] == '1';
+    }();
+    return value;
+}
 
 class ReadTrapTracker {
 public:
@@ -32,6 +43,9 @@ public:
         }
         if (any) {
             ranges.Add(address, size);
+        } else if (TrapNoDedup()) {
+            arm(address, size);
+            any = true;
         }
         return any;
     }

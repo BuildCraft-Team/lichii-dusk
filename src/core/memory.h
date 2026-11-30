@@ -45,6 +45,11 @@ namespace Core::Memory {
 /// Counts unmapped reads on this host thread since the CPU callbacks last checked (debug aid).
 u32& UnmappedReadFlag();
 
+/// Set on a guest core while the GPU answers a read whose page traps it just disarmed (read
+/// traps on): the rasterizer then traps those pages again if GPU data it does not flush for this
+/// read is left on them. Never set with read traps off.
+inline thread_local bool t_read_trap_disarmed{};
+
 /**
  * Page size used by the ARM architecture. This is the smallest granularity with which memory can
  * be mapped.

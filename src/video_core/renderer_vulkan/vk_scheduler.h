@@ -85,6 +85,9 @@ public:
     }
     /// Submits deferred work (the split's back, from its idle hook).
     void FlushDeferred();
+    /// Whether the last submit is old enough, the GPU has completed it, and work is waiting
+    /// outside a render pass. Called by the recording thread before starting a draw or dispatch.
+    bool IdleGpuAwaitsWork();
     /// Monotonic counter incremented on every Flush() or Finish() queue submission.
     [[nodiscard]] u64 SubmitSerial() const noexcept {
         return submit_serial;
@@ -510,6 +513,7 @@ public:
 
 private:
     std::chrono::steady_clock::time_point last_flush{};
+    std::chrono::steady_clock::time_point next_idle_gpu_check{};
     bool flush_pending{};
     bool rp_ended_since_clock_check{};
     u64 submit_serial{};           ///< Queue submissions (Flush / Finish)

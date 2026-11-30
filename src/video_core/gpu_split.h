@@ -219,6 +219,10 @@ public:
         }
         return Get().BackRunning() ? on_back_thread && !instance.RenderPending() : on_gpu_thread;
     }
+    /// On the back: whether a draw packet lent to GPURender (the render follower) is still pending.
+    [[nodiscard]] static bool BackHasPendingRender() {
+        return on_back_thread && instance.RenderPending();
+    }
     /// Draw state belongs to the split back thread, or the sole GPU scheduler owner.
     [[nodiscard]] static bool CanReuseDrawState() {
         return OnBackThread() || OwnsScheduler();

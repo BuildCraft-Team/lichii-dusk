@@ -317,6 +317,13 @@ void LogPerfSummary(Scheduler& scheduler, const VideoCore::DlssStatus& dlss, u64
     const u64 sync_waits = Perf::g_sync_submit_waits.exchange(0, std::memory_order_relaxed);
     const u64 upscales = Perf::g_upscales.exchange(0, std::memory_order_relaxed);
     const u64 resets = Perf::g_upscale_resets.exchange(0, std::memory_order_relaxed);
+    const u64 trap_rearms = Perf::g_read_trap_rearms.exchange(0, std::memory_order_relaxed);
+    const u64 early_reads = Perf::g_reads_before_landing.exchange(0, std::memory_order_relaxed);
+    const u64 readback_waits = Perf::g_readback_waits.exchange(0, std::memory_order_relaxed);
+    const u64 readback_wait_ns = Perf::g_readback_wait_ns.exchange(0, std::memory_order_relaxed);
+    const u64 readback_timeouts = Perf::g_readback_timeouts.exchange(0, std::memory_order_relaxed);
+    const u64 readback_fallbacks =
+        Perf::g_readback_fallbacks.exchange(0, std::memory_order_relaxed);
     const bool dlss_ran = dlss.evaluations > dlss_evaluations;
     std::string upscaler = "none";
     if (upscales != 0) {
@@ -334,13 +341,19 @@ void LogPerfSummary(Scheduler& scheduler, const VideoCore::DlssStatus& dlss, u64
              "Nx2Summary perf: {:.1f} s, {} frames, frame ms avg {:.2f} p99 {:.2f} max {:.2f}; "
              "sync submit wait {:.2f} ms/frame ({} waits); upscaler {} ({} upscales, {} history "
              "resets); GPU ms/frame {}; generated frames {:.0f}%; commit left {} "
-             "MiB",
+             "MiB; read traps {} re-armed, {} reads before landing; readback waits {} ({:.2f} "
+             "ms), timeouts {}, fallbacks {}",
              std::chrono::duration<double>(now - start).count(), sorted.size(), sum / frames, p99,
              sorted.back(), static_cast<double>(sync_ns) / 1e6 / frames, sync_waits, upscaler,
              upscales, resets, gpu_text,
              100.0 * static_cast<double>(generated_frames) /
                  (frames + static_cast<double>(generated_frames)),
-             Perf::g_commit_left_mib.load(std::memory_order_relaxed));
+             Perf::g_commit_left_mib.load(std::memory_order_relaxed), trap_rearms, early_reads,
+             readback_waits,
+             readback_waits != 0
+                 ? static_cast<double>(readback_wait_ns) / 1e6 / static_cast<double>(readback_waits)
+                 : 0.0,
+             readback_timeouts, readback_fallbacks);
     intervals.clear();
     generated_frames = 0;
     dlss_evaluations = dlss.evaluations;

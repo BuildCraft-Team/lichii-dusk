@@ -16,13 +16,13 @@ namespace Vulkan {
 InnerFence::InnerFence(Scheduler& scheduler_, bool is_stubbed_) noexcept
     : FenceBase{is_stubbed_}, scheduler{&scheduler_} {}
 
-void InnerFence::Queue() {
+void InnerFence::Queue(bool submit_now) {
     if (is_stubbed || scheduler == nullptr) {
         return;
     }
     // Get the current tick so we can wait for it
     wait_tick = scheduler->CurrentTick();
-    if (!scheduler->DeferFlush()) {
+    if (submit_now || !scheduler->DeferFlush()) {
         scheduler->Flush();
     }
 }
@@ -60,7 +60,9 @@ Fence FenceManager::CreateFence(bool is_stubbed) {
 }
 
 void FenceManager::QueueFence(Fence& fence) {
-    fence.Queue();
+    // A guest read may be waiting for this fence's small read-back download
+    // (EDEN_NX2_READBACK_EAGER_SUBMIT): submit it now, not with the next batch.
+    fence.Queue(texture_cache.TakeReadbackCommitted());
 }
 
 bool FenceManager::IsFenceSignaled(Fence& fence) const {

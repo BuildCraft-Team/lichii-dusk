@@ -383,12 +383,6 @@ bool BufferCache<P>::TryAsyncOnCPUWrite(DAddr device_addr, u64 size) {
     if (size == 0) {
         return true;
     }
-    // Counted before any page is unprotected; DrainPendingCpuWrites waits for zero so it never
-    // misses a page that is already writable but not yet marked in pending_ocw.
-    ocw_writers.count.fetch_add(1, std::memory_order_seq_cst);
-    SCOPE_EXIT {
-        ocw_writers.count.fetch_sub(1, std::memory_order_release);
-    };
     const DAddr first_page = Common::AlignDown(device_addr, Core::DEVICE_PAGESIZE);
     const DAddr end_page = Common::AlignUp(device_addr + size, Core::DEVICE_PAGESIZE);
     if (first_page + Core::DEVICE_PAGESIZE == end_page) [[likely]] {
@@ -397,17 +391,22 @@ bool BufferCache<P>::TryAsyncOnCPUWrite(DAddr device_addr, u64 size) {
         const size_t leaf_idx = static_cast<size_t>(page_num >> 6);
         const u64 bit = u64{1} << (page_num & 63);
         ocw_in_flight[stripe].count.fetch_add(1, std::memory_order_seq_cst);
+        device_memory.BeginDeferredCachedUpdates();
         if (memory_tracker.TryClaimTrackedPage(first_page)) [[likely]] {
-            device_memory.BeginDeferredCachedUpdates();
             const std::array<std::pair<DAddr, size_t>, 1> run{{{first_page, Core::DEVICE_PAGESIZE}}};
             // Round 2.6 invariant: untrack in device_memory (VirtualProtect -> PAGE_READWRITE)
-            // STRICTLY BEFORE exposing the page in pending_ocw.
+            // STRICTLY BEFORE exposing the page in pending_ocw. Only this window (page writable,
+            // not yet marked) is counted for DrainPendingCpuWrites: a write that unprotects
+            // nothing marks before it returns, which orders it before its own submit.
+            ocw_writers.count.fetch_add(1, std::memory_order_seq_cst);
             device_memory.UpdatePagesCachedBatch(run, -1);
             pending_ocw->MarkLeafWord(leaf_idx, bit);
+            ocw_writers.count.fetch_sub(1, std::memory_order_release);
             device_memory.EndDeferredCachedUpdates();
             ocw_in_flight[stripe].count.fetch_sub(1, std::memory_order_release);
             return true;
         }
+        device_memory.EndDeferredCachedUpdates();
         ocw_in_flight[stripe].count.fetch_sub(1, std::memory_order_relaxed);
         for (int spins = 0; spins < 64; ++spins) {
             if (ocw_in_flight[stripe].count.load(std::memory_order_acquire) == 0) [[likely]] {
@@ -446,10 +445,12 @@ bool BufferCache<P>::TryAsyncOnCPUWrite(DAddr device_addr, u64 size) {
     // BEFORE exposing the pages in pending_ocw. While Untracked is still 0 in WordManager, GPUBack
     // cannot re-track or prematurely upload these pages before the guest thread finishes
     // VirtualProtect and stores its new bytes.
+    ocw_writers.count.fetch_add(1, std::memory_order_seq_cst);
     device_memory.UpdatePagesCachedBatch(runs, -1);
     for (const auto& [leaf_idx, mask] : claimed_words) {
         pending_ocw->MarkLeafWord(leaf_idx, mask);
     }
+    ocw_writers.count.fetch_sub(1, std::memory_order_release);
     device_memory.EndDeferredCachedUpdates();
     return true;
 }
@@ -457,7 +458,7 @@ bool BufferCache<P>::TryAsyncOnCPUWrite(DAddr device_addr, u64 size) {
 template <class P>
 void BufferCache<P>::DrainPendingCpuWrites() {
     // Writers do not take buffer_cache.mutex, so waiting here cannot deadlock. The wait only
-    // spans a writer's VirtualProtect (a few us), longer only if that writer is preempted.
+    // spans a claiming writer's VirtualProtect (a few us), longer only if it is preempted.
     if (ocw_writers.count.load(std::memory_order_acquire) != 0) [[unlikely]] {
         for (u32 spins = 0; ocw_writers.count.load(std::memory_order_acquire) != 0; ++spins) {
             if (spins < 64) {

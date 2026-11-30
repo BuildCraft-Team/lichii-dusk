@@ -33,7 +33,8 @@ public:
     InnerFence(InnerFence&&) noexcept = default;
     InnerFence& operator=(InnerFence&&) noexcept = default;
 
-    void Queue();
+    /// submit_now: never deferred (Scheduler::DeferFlush).
+    void Queue(bool submit_now = false);
 
     bool IsSignaled() const;
 

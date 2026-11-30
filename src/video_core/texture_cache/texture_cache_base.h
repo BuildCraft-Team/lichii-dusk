@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <deque>
 #include <limits>
 #include <map>
@@ -510,7 +511,27 @@ public:
     /// Download contents of host images to guest memory in a region
     void DownloadMemory(DAddr cpu_addr, size_t size);
 
-    std::optional<VideoCore::RasterizerDownloadArea> GetFlushArea(DAddr cpu_addr, u64 size);
+    /// With `pending_left` (the core just disarmed the read's pages), also forgets those pages and
+    /// sets it when a small read-back image waiting for its fence download is left on them
+    /// outside the returned area: the caller traps them again.
+    std::optional<VideoCore::RasterizerDownloadArea> GetFlushArea(DAddr cpu_addr, u64 size,
+                                                                  bool* pending_left = nullptr);
+
+    /// EDEN_NX2_READBACK_WAIT, before GetFlushArea: when every GPU-modified image over the read is
+    /// a small read-back image whose current contents are in a committed fence download (the
+    /// landing will make it clean, AsyncReadbackLands), the landing count to wait for
+    /// (WaitReadbackLanding); the caller then calls GetFlushArea again. 0: flush as before.
+    [[nodiscard]] u64 ReadbackLanding(DAddr cpu_addr, u64 size);
+
+    /// Without any cache lock: waits up to 20 ms until PopAsyncFlushes landed `landing` fence
+    /// downloads. False on a timeout.
+    bool WaitReadbackLanding(u64 landing);
+
+    /// Whether the downloads committed since the last call include a small read-back image's
+    /// (EDEN_NX2_READBACK_EAGER_SUBMIT): its fence submits at once.
+    [[nodiscard]] bool TakeReadbackCommitted() noexcept {
+        return readback_committed.exchange(false, std::memory_order_relaxed);
+    }
 
     /// Remove images in a region
     void UnmapMemory(DAddr cpu_addr, size_t size);
@@ -1091,6 +1112,13 @@ private:
 
     std::vector<PendingDownload> uncommitted_downloads;
     std::deque<std::vector<PendingDownload>> committed_downloads;
+    /// committed_downloads popped (PopAsyncFlushes): committed_downloads[i] lands as number
+    /// readback_landings + i + 1. Changed under the cache's mutex and readback_landing_mutex; a
+    /// reader waits on readback_landing_cv with only readback_landing_mutex.
+    std::atomic<u64> readback_landings{};
+    std::mutex readback_landing_mutex;
+    std::condition_variable readback_landing_cv;
+    std::atomic<bool> readback_committed{};
     std::vector<AsyncBuffer> uncommitted_async_buffers;
     std::deque<std::vector<AsyncBuffer>> async_buffers;
     std::deque<AsyncBuffer> async_buffers_death_ring;

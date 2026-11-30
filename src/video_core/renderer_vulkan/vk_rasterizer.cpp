@@ -36,6 +36,7 @@
 #include "common/scope_exit.h"
 #include "common/settings.h"
 #include "common/spin_recursive_mutex.h"
+#include "core/memory.h"
 #include "video_core/buffer_cache/buffer_cache.h"
 #include "video_core/gpu_logging/gpu_logging.h"
 #include "video_core/control/channel_state.h"
@@ -4260,20 +4261,73 @@ VideoCore::RasterizerDownloadArea RasterizerVulkan::GetFlushArea(DAddr addr, u64
                                      owed_area.end_address - owed_area.start_address);
         return owed_area;
     }
+    // Read traps: the core disarmed the read's whole pages, but this read flushes only the images
+    // over its bytes (and no buffer once an image answers). GPU data left elsewhere on those pages
+    // would be read stale before its download lands: trap the pages again. Never with traps off.
+    const bool disarmed = Core::Memory::t_read_trap_disarmed;
+    bool data_left = false;
+    const auto rearm_if_left = [&] {
+        if (!data_left) {
+            return;
+        }
+        const u64 n = VideoCommon::Nx2Perf::g_read_trap_rearms.fetch_add(
+            1, std::memory_order_relaxed);
+        if (VideoCommon::Nx2Perf::ReadbackEarlyLog() && (n < 32 || (n & 1023) == 0)) {
+            LOG_INFO(HW_GPU,
+                     "Read trap: GPU data left on [{:#x}, {:#x}) after a read at {:#x}, trapped "
+                     "again (#{})",
+                     owed_area.start_address, owed_area.end_address, addr, n);
+        }
+        device_memory.ArmReadTraps(owed_area.start_address,
+                                   owed_area.end_address - owed_area.start_address);
+    };
     std::optional<VideoCore::RasterizerDownloadArea> texture_area;
     if (texture_cache.page_filter.Any(addr, size)) {
-        std::scoped_lock lock{texture_cache.mutex};
-        texture_area = texture_cache.GetFlushArea(addr, size);
+        u64 landing = 0;
+        {
+            std::scoped_lock lock{texture_cache.mutex};
+            if (VideoCommon::Nx2Perf::ReadbackWait()) {
+                landing = texture_cache.ReadbackLanding(addr, size);
+            }
+            if (landing == 0) {
+                texture_area =
+                    texture_cache.GetFlushArea(addr, size, disarmed ? &data_left : nullptr);
+            }
+        }
+        if (landing != 0) {
+            // EDEN_NX2_READBACK_WAIT: the read's GPU data is all in fence downloads already
+            // committed. Wait for the fencing thread to land them (PopAsyncFlushes, under the
+            // texture cache's lock) instead of a GPU-thread flush that drains the host GPU. No
+            // cache lock is held here (PR #2536's deadlock). Then look again: a landed read finds
+            // the images clean, anything else (a timeout, a newer write) flushes as before.
+            (void)texture_cache.WaitReadbackLanding(landing);
+            std::scoped_lock lock{texture_cache.mutex};
+            texture_area = texture_cache.GetFlushArea(addr, size, disarmed ? &data_left : nullptr);
+            if (texture_area && !texture_area->preemtive) {
+                VideoCommon::Nx2Perf::g_readback_fallbacks.fetch_add(1, std::memory_order_relaxed);
+            }
+        }
     }
     if (texture_area) {
         // The core disarmed the read's pages before asking, and skips later reads in this area,
         // even through another device alias of those pages. The buffer cache arms only pages it
         // doesn't count as armed, so it must forget the whole area.
-        std::scoped_lock lock{buffer_cache.mutex};
-        buffer_cache.ForgetReadTraps(texture_area->start_address,
-                                     texture_area->end_address - texture_area->start_address);
+        {
+            std::scoped_lock lock{buffer_cache.mutex};
+            buffer_cache.ForgetReadTraps(texture_area->start_address,
+                                         texture_area->end_address - texture_area->start_address);
+            if (disarmed && !data_left &&
+                (!Tegra::g_nx2_ampere.load(std::memory_order_relaxed) ||
+                 Tegra::Nx2MayBeGpuWritten(owed_area.start_address,
+                                           owed_area.end_address - owed_area.start_address))) {
+                data_left = buffer_cache.IsRegionGpuModified(
+                    owed_area.start_address, owed_area.end_address - owed_area.start_address);
+            }
+        }
+        rearm_if_left();
         return *texture_area;
     }
+    rearm_if_left();
     if (buffer_cache.FlushesOnCpuRead() &&
         (!Tegra::g_nx2_ampere.load(std::memory_order_relaxed) ||
          Tegra::Nx2MayBeGpuWritten(addr, size))) {
@@ -4415,8 +4469,10 @@ bool RasterizerVulkan::OnCPUWrite(DAddr addr, u64 size) {
     DEBUG_ASSERT(addr != 0 || size != 0);
     static const bool opt_async_ocw = [] {
         const char* value = std::getenv("EDEN_NX2_OPT_ASYNC_OCW");
-        // Off by default in v5 (more stutter in fights); EDEN_NX2_OPT_ASYNC_OCW=1 turns it on.
-        return value != nullptr && value[0] == '1';
+        // On by default again in v4.5 test 5: its fight stutter came from the drain waiting on
+        // writers that unprotected nothing (TryAsyncOnCPUWrite now counts only the real window).
+        // EDEN_NX2_OPT_ASYNC_OCW=0 turns it off.
+        return value == nullptr || value[0] != '0';
     }();
     bool buffer_handled = false;
     if (opt_async_ocw && !VideoCommon::GpuSplit::OwnsScheduler() &&
@@ -5857,7 +5913,15 @@ void RasterizerVulkan::FlushWork() {
         }();
         legacy_budget = forced_draws != 0 ? forced_draws : (device.IsMoltenVK() ? 128U : 4096U);
     }
-    switch (SubmissionPolicy::Advance(draw_counter, native, android, budget, legacy_budget, 64U)) {
+    auto action =
+        SubmissionPolicy::Advance(draw_counter, native, android, budget, legacy_budget, 64U);
+    // Upstream #2466: the host GPU ran out of work, submit what was recorded (outside a pass).
+    if (action != SubmissionPolicy::Action::Flush && native && !android &&
+        scheduler.IdleGpuAwaitsWork()) {
+        draw_counter = 0;
+        action = SubmissionPolicy::Action::Flush;
+    }
+    switch (action) {
     case SubmissionPolicy::Action::None:
         break;
     case SubmissionPolicy::Action::Dispatch:
