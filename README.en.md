@@ -104,15 +104,8 @@ When the status bar shows **"vX is available — press Stop to install"**, choos
 
 ## Highlights of v4.5 (our fastest and most stable build yet)
 
-- **NKrN2's performance rounds 1–9B** plus our fixes: the game no longer waits for the emulator after each GPU submit and runs 2 frames ahead, exposure/brightness reads wait for the copy on its way instead of stalling the GPU, a flicker fix, and much less RAM (~6 GB).
-- **Match fps (median, from tester logs):**
-
-| PC | Settings | v4.2.1 | v4.5 |
-|---|---|---|---|
-| i5-12400F + RTX 3060 12GB | 1.5x + DLSS Quality | ~43 | **~53** (Low) / **~57** (High) |
-| Ryzen 7 9800X3D + RX 9070 XT | 2x (4K) + FSR 3.1 | not measured | **~108** |
-| Ryzen 5 5600X + RTX 5060 8GB (16 GB RAM) | 1x and 1.5x + DLSS Balanced | not measured | **~50** (62–67 with free memory) |
-
+- **NKrN2's performance rounds 1–9B** plus our fixes: the game no longer waits for the emulator after each GPU submit and runs 2 frames ahead, brightness reads wait for the copy on its way instead of stalling the GPU, a flicker fix, and much less RAM (~6 GB).
+- **i5-12400F + RTX 3060, 1.5x DLSS Quality:** matches **~43 fps (v4.2.1) → ~53 fps** (GPU accuracy Low), **~57 fps** (High).
 - **Low fps on a 16 GB RAM PC?** Close browsers and heavy programs, or make the Windows page file bigger (16–32 GB).
 
 ---

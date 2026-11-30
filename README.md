@@ -103,21 +103,6 @@
 
 ---
 
-## أبرز الجديد في v4.5 (أسرع وأثبت إصدار حتى الآن)
-
-- **جولات تحسين الأداء 1–9B من NKrN2** مع إصلاحاتنا: اللعبة لا تنتظر المحاكي بعد كل إرسال للكرت وتسبق بإطارين، وقراءات الإضاءة/السطوع تنتظر النسخة القادمة بدل إيقاف الكرت، وإصلاح للوميض، واستهلاك رام أقل بكثير (~6 GB).
-- **الإطارات في المباريات (الوسيط، من سجلات المختبرين):**
-
-| الجهاز | الإعدادات | v4.2.1 | v4.5 |
-|---|---|---|---|
-| i5-12400F + RTX 3060 12GB | 1.5x + DLSS Quality | ~43 | **~53** (Low) / **~57** (High) |
-| Ryzen 7 9800X3D + RX 9070 XT | 2x (4K) + FSR 3.1 | لم يُقَس | **~108** |
-| Ryzen 5 5600X + RTX 5060 8GB (رام 16 GB) | 1x و1.5x + DLSS Balanced | لم يُقَس | **~50** (62–67 مع ذاكرة متاحة) |
-
-- **إطارات منخفضة على جهاز 16 GB رام؟** أغلق المتصفحات والبرامج الثقيلة أو كبّر ملف الترحيل (page file) في Windows إلى 16–32 GB.
-
----
-
 ## البناء من الكود المصدري
 
 الفرع [`dusk-v4`](https://github.com/BuildCraft-Team/lichii-dusk/tree/dusk-v4) (الإصدارات الأقدم: [`dusk-v3r`](https://github.com/BuildCraft-Team/lichii-dusk/tree/dusk-v3r)، [`dusk-v2`](https://github.com/BuildCraft-Team/lichii-dusk/tree/dusk-v2)، [`dusk-frizti`](https://github.com/BuildCraft-Team/lichii-dusk/tree/dusk-frizti)). يُبنى بـ MSYS2 UCRT64 + clang مثل Lichii الأصلي.
