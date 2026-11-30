@@ -10,6 +10,7 @@
 <p align="center">
   <img src="lichii-dusk.png" width="400" alt="Lichii Duskbloods">
 </p>
+
 ### ⚠️ Launcher not included: [download it here](https://github.com/sikoGD/playDB-CNT/releases/latest)
 
 <p align="center"><b>العربية بالأسفل</b></p>
