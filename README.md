@@ -9,7 +9,7 @@
 
 
 <p align="center">
-  <img src="lichii-dusk.png" width="480" alt="Lichii Duskbloods">
+  <img src="lichii-dusk.png" width="400" alt="Lichii Duskbloods">
 </p>
 
 <h1 align="center">Lichii for The Duskbloods (Network Test)</h1>
