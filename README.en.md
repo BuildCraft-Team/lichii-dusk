@@ -104,9 +104,12 @@ When the status bar shows **"vX is available — press Stop to install"**, choos
 
 ## Highlights of v4.6
 
-- **Rebased on the latest upstream `zortos293/Lichii` (`nx2`):** brings FlyHigh & improved Optical Flow frame generation, GPU/VRAM fixes (including `GTX 10-series` and lower VRAM usage on low-VRAM cards), Spotlight UI & Mod Store, and HDR/network/shader improvements.
-- **Improved performance and frame pacing over `v4.5`** (`ThinLTO + IR-PGO`, `x86-64-v3`; measured on `i5-12400F + RTX 5070 Ti` at `2x` DLSS Quality): **+3.5% to +4.2% FPS**, **-12.5% p99 frametime**, **-91% fewer stutters**, and faster boot shader loading (no cache rebuild needed when updating from `v4.5`).
-- **Nintendo Switch 2 Pro Controller support on Windows** over **USB** and **Bluetooth LE** *(for BLE: do not pair it in Windows Bluetooth settings—just press the sync button while Lichii is open)*.
+- **Updated to the latest upstream [zortos293/Lichii](https://github.com/zortos293/Lichii)**, bringing multiple fixes and features for The Duskbloods, including:
+  - Frame generation support: **FlyHigh**, **Lichii Optical Flow**, and **Lossless Scaling (LSFG)** *(note: NVIDIA DLSS Frame Generation is not supported for this game yet)*.
+  - GPU fixes (specifically **GTX 10-series**) and lower VRAM usage.
+  - **HDR**, network, shader, **Spotlight** UI improvements, and more.
+- **Better performance and smoother frame pacing over `v4.5`:** in our testing we measured **+3.5% to +4.2% FPS**, **-12.5% p99 frametime**, and **-91% fewer stutters**, with faster boot shader loading and no cache rebuild needed.
+- **Nintendo Switch 2 Pro Controller support** over **USB** and **Bluetooth LE** *(for BLE: do not pair it in Windows Bluetooth settings—just press the sync button while Lichii is open)*.
 
 ---
 
