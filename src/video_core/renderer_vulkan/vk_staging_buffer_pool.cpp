@@ -140,13 +140,6 @@ bool StagingBufferPool::IsFree(u64 tick) const noexcept {
     return clock->IsFree(tick, [this](u64 real) { return scheduler.IsFree(real); });
 }
 
-StagingBufferRef StagingBufferPool::Request(size_t size, MemoryUsage usage, bool deferred) {
-    if (!deferred && usage == MemoryUsage::Upload && size <= stream_ring.RegionSize()) {
-        return GetStreamBuffer(size);
-    }
-    return GetStagingBuffer(size, usage, deferred);
-}
-
 void StagingBufferPool::FreeDeferred(StagingBufferRef& ref) noexcept {
     StagingBuffers& cache_level = GetCache(ref.usage)[ref.log2_level];
     const bool retired = cache_level.RetireDeferred(ref.index, Now());

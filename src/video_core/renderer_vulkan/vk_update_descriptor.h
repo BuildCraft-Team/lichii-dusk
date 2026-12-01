@@ -170,6 +170,10 @@ public:
         texel_stamps.Add(std::move(stamp));
     }
 
+    [[nodiscard]] bool HasTexelStamps() const noexcept {
+        return texel_stamps.Size() != 0;
+    }
+
     /// Stamps the texel buffer views this draw binds with the tick it records in, and forgets them.
     void RestampTexelViews(u64 stamp) {
         texel_stamps.Restamp(stamp);

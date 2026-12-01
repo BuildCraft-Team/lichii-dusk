@@ -17,12 +17,13 @@ constexpr bool ValidColorFormats(VideoCore::Surface::PixelFormat input,
             output == PixelFormat::R16G16B16A16_FLOAT);
 }
 
-// The depth FSR 3.1 and DLSS read through a depth-aspect view: 32-bit float or 24-bit (Fast
-// Fusion's race depth is 24-bit).
+// The depth FSR 3.1 and DLSS read through a depth-aspect view: 32-bit float (including D32S8)
+// or 24-bit (Fast Fusion's race depth is 24-bit).
 constexpr bool IsUpscalerDepthFormat(VideoCore::Surface::PixelFormat format) {
     using VideoCore::Surface::PixelFormat;
-    return format == PixelFormat::D32_FLOAT || format == PixelFormat::D24_UNORM_S8_UINT ||
-           format == PixelFormat::S8_UINT_D24_UNORM || format == PixelFormat::X8_D24_UNORM;
+    return format == PixelFormat::D32_FLOAT || format == PixelFormat::D32_FLOAT_S8_UINT ||
+           format == PixelFormat::D24_UNORM_S8_UINT || format == PixelFormat::S8_UINT_D24_UNORM ||
+           format == PixelFormat::X8_D24_UNORM;
 }
 
 constexpr std::uint64_t FastFusionProgramId = 0x040041E0212AE000ULL;

@@ -626,11 +626,23 @@ void PresentManager::CopyToSwapchainImpl(Frame* frame, bool& submitted) {
 
     // Recreate for size changes, SDR/HDR10/scRGB transitions, or a suboptimal swapchain.
     const bool is_suboptimal = swapchain.NeedsRecreation() || swapchain.IsOutDated();
-    const bool surface_changed = swapchain.SurfaceExtentChanged();
     const bool size_changed =
         swapchain.GetWidth() != frame->width || swapchain.GetHeight() != frame->height;
     const bool format_changed = swapchain.GetRequestedFormat() != frame->format;
     const bool color_space_changed = swapchain.GetRequestedColorSpace() != frame->color_space;
+    // Avoid synchronous vkGetPhysicalDeviceSurfaceCapabilitiesKHR on every healthy present:
+    // window resizes already update frame->width/height (size_changed) and WSI returns
+    // OUT_OF_DATE/SUBOPTIMAL on mismatch. Still probe periodically (every 500 ms) so #2634
+    // surface-extent recovery catches silent extent changes without per-frame WDDM stalls.
+    bool surface_changed = false;
+    if (!is_suboptimal && !size_changed && !format_changed && !color_space_changed) {
+        const auto now = std::chrono::steady_clock::now();
+        static auto last_surface_extent_check = std::chrono::steady_clock::time_point{};
+        if (now - last_surface_extent_check >= std::chrono::milliseconds{500}) {
+            last_surface_extent_check = now;
+            surface_changed = swapchain.SurfaceExtentChanged();
+        }
+    }
     if (is_suboptimal || surface_changed || size_changed || format_changed ||
         color_space_changed) {
         const VkExtent2D old_extent = swapchain.GetExtent();

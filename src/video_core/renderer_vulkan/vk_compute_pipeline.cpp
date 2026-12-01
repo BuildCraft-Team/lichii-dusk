@@ -774,7 +774,9 @@ ComputePipeline::ConfigureResult ComputePipeline::Configure(
 
     // The dispatch records its bindings now, so the views it binds are stamped for this tick; a
     // batch a later call abandons releases them when the queue is next acquired.
-    guest_descriptor_queue.RestampTexelViews(buffer_cache.runtime.Arena().Now());
+    if (guest_descriptor_queue.HasTexelStamps()) [[unlikely]] {
+        guest_descriptor_queue.RestampTexelViews(buffer_cache.runtime.Arena().Now());
+    }
     return FinishConfigure(scheduler, texture_cache, std::span(views.data(), views.size()),
                            std::span(samplers.data(), samplers.size()), shadow, shadow_index,
                            deferred_bind, &buffer_cache.runtime, pending_bind);

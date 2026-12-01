@@ -1741,7 +1741,7 @@ bool Maxwell3D::WriteBoundConstantBuffer(u32 offset, const void* data, u32 bytes
     // GPU-written pages can be newer than memory, and memory can be newer than what the last full
     // resolve read (a guest CPU write, watch change or sync since, or a page CPU writes to don't
     // notify): writes there count.
-    if (Tegra::Nx2MayBeGpuWritten(device, bytes) ||
+    if (!FastDraw::CbEqualSkipEnabled() || Tegra::Nx2MayBeGpuWritten(device, bytes) ||
         !memory_manager.ConstantBufferDataMatches(device, data, bytes) ||
         !FastDraw::HandleMemoryUnchanged() || !memory_manager.IsDeviceRangeCached(device, bytes)) {
         FastDraw::NoteConstantData(begin, begin + bytes);

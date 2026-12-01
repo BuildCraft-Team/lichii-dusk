@@ -89,6 +89,7 @@
 #include "video_core/host1x/host1x.h"
 #include "video_core/nx2_backx.h"
 #include "video_core/nx2_debug_control.h"
+#include "video_core/nx2_fast_draw.h"
 #include "video_core/nx2_stutter_trace.h"
 #include "video_core/renderer_base.h"
 #include "video_core/video_core.h"
@@ -657,6 +658,13 @@ struct System::Impl {
 
         // Expose program id to dump sites and other global readers.
         Settings::SetCurrentProgramID(params.program_id);
+        {
+            const bool is_duskbloods = params.program_id == 0x0400D1D02399A000ULL;
+            const char* cb_skip_env = std::getenv("EDEN_NX2_CB_EQUAL_SKIP");
+            const bool cb_equal_skip = cb_skip_env != nullptr ? cb_skip_env[0] != '0'
+                                                              : !is_duskbloods;
+            VideoCommon::Nx2FastDraw::SetCbEqualSkip(cb_equal_skip);
+        }
         if (params.program_id == 0x0400D1D02399A000ULL) {
             // One line naming the Duskbloods variants in effect (each switch is read where it acts;
             // these are the same rules).

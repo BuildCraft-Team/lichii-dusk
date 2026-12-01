@@ -469,9 +469,12 @@ public:
 
         // Protect within one view without the placeholder lock. Only partial remaps block this
         // path; a failed call drops the shared lock before looking up views under placeholder_mutex.
+        // Use native Win32 SRWLOCK instead of std::shared_mutex: libstdc++/winpthreads implements
+        // std::shared_mutex via pthread_rwlock_t which acquires an internal pthread_mutex_t on
+        // every shared lock/unlock, serializing concurrent VirtualProtect calls across CPU/GPU.
         DWORD old_flags{};
         {
-            std::shared_lock lock{protect_mutex};
+            SrwSharedLock lock{protect_mutex};
             if (VirtualProtect(virtual_base + virtual_offset, length, new_flags, &old_flags)) {
                 return;
             }
@@ -581,11 +584,11 @@ private:
         const bool split_right = unmap_end < placeholder_end;
 
         // Keep Protect from changing a retained page between the snapshot and its restore.
-        std::unique_lock protect_lock{protect_mutex, std::defer_lock};
+        SrwExclusiveLock protect_lock{protect_mutex, false};
         kept_protections.clear();
         size_t left_runs = 0;
         if (split_left || split_right) {
-            protect_lock.lock();
+            protect_lock.Lock();
             if (split_left) {
                 FindProtectionRuns(placeholder_begin, unmap_begin);
                 left_runs = kept_protections.size();
@@ -612,7 +615,7 @@ private:
                 MapKeptPiece(unmap_end, host_offset + unmap_end - placeholder_begin,
                              placeholder_end - unmap_end, runs.subspan(left_runs));
             }
-            protect_lock.unlock();
+            protect_lock.Unlock();
         }
 
         size_t coalesce_begin = unmap_begin;
@@ -749,8 +752,47 @@ private:
     PFN_MapViewOfFile3 pfn_MapViewOfFile3{};
     PFN_UnmapViewOfFile2 pfn_UnmapViewOfFile2{};
 
+    struct SrwSharedLock {
+        SRWLOCK& lock;
+        explicit SrwSharedLock(SRWLOCK& l) noexcept : lock{l} {
+            AcquireSRWLockShared(&lock);
+        }
+        ~SrwSharedLock() noexcept {
+            ReleaseSRWLockShared(&lock);
+        }
+        SrwSharedLock(const SrwSharedLock&) = delete;
+        SrwSharedLock& operator=(const SrwSharedLock&) = delete;
+    };
+
+    struct SrwExclusiveLock {
+        SRWLOCK& lock;
+        bool locked{false};
+        explicit SrwExclusiveLock(SRWLOCK& l, bool acquire = true) noexcept : lock{l} {
+            if (acquire) {
+                Lock();
+            }
+        }
+        ~SrwExclusiveLock() noexcept {
+            Unlock();
+        }
+        void Lock() noexcept {
+            if (!locked) {
+                AcquireSRWLockExclusive(&lock);
+                locked = true;
+            }
+        }
+        void Unlock() noexcept {
+            if (locked) {
+                ReleaseSRWLockExclusive(&lock);
+                locked = false;
+            }
+        }
+        SrwExclusiveLock(const SrwExclusiveLock&) = delete;
+        SrwExclusiveLock& operator=(const SrwExclusiveLock&) = delete;
+    };
+
     std::mutex placeholder_mutex;                                 ///< Mutex for placeholders
-    std::shared_mutex protect_mutex;
+    SRWLOCK protect_mutex = SRWLOCK_INIT;
     std::vector<ProtectionRun> kept_protections;
     boost::icl::separate_interval_set<size_t> placeholders;       ///< Mapped placeholders
     ::Common::unordered_map<size_t, size_t> placeholder_host_pointers; ///< Placeholder backing offset

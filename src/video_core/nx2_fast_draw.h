@@ -131,20 +131,39 @@ inline void NoteSync() {
     return g_sync_serial.load(std::memory_order_acquire);
 }
 
+/// Whether #2173 equal-data constant buffer delta skipping is active. Enabled by default for
+/// games like Donkey Kong Bananza and unit tests; disabled for The Duskbloods where the per-write
+/// seq_cst fences and cross-core atomic RMWs cost more on guest CPU/GPU front threads than equal
+/// constant-buffer skips save.
+alignas(64) inline std::atomic<bool> g_cb_equal_skip{true};
+
+[[nodiscard]] inline bool CbEqualSkipEnabled() noexcept {
+    return g_cb_equal_skip.load(std::memory_order_relaxed);
+}
+
+inline void SetCbEqualSkip(bool enabled) noexcept {
+    g_cb_equal_skip.store(enabled, std::memory_order_relaxed);
+}
+
 /// Raised when memory may have changed without a delta record since a full resolve read the
 /// texture handles a delta draw keeps (NoteHandlesRead clears it): a guest CPU write to memory the
 /// GPU caches watch, or pages starting or ending being watched (writes to unwatched pages tell no
 /// one). Constant buffer data equal to memory stays out of the delta only while neither it nor the
 /// sync serial changed and no change is landing: memory could hold bytes that resolve never read
 /// (a CPU write A -> B followed by an upload of B) otherwise.
+/// Kept on separate cache lines from g_changes_landing and g_handles_sync_serial to avoid cross-core
+/// false sharing between CPU writers and the GPU back thread.
 alignas(64) inline std::atomic<bool> g_memory_changed{};
 /// Changes begun and not yet flagged: a write stores its bytes after BeginMemoryChange, and a
 /// clear between the two must not lose it.
-inline std::atomic<u32> g_changes_landing{};
-inline u64 g_handles_sync_serial{}; ///< SyncSerial at NoteHandlesRead (the thread that draws)
+alignas(64) inline std::atomic<u32> g_changes_landing{};
+alignas(64) inline u64 g_handles_sync_serial{}; ///< SyncSerial at NoteHandlesRead (the thread that draws)
 
 /// Any thread, before a change EndMemoryChange flags (guest CPU writes, watched page changes).
 inline void BeginMemoryChange() {
+    if (!g_cb_equal_skip.load(std::memory_order_relaxed)) [[likely]] {
+        return;
+    }
     g_changes_landing.fetch_add(1, std::memory_order_relaxed);
     // Visible before the bytes: a comparison that finds them finds the change landing too.
     std::atomic_thread_fence(std::memory_order_seq_cst);
@@ -152,6 +171,9 @@ inline void BeginMemoryChange() {
 
 /// Once the change landed. `changed` false ends a BeginMemoryChange that changed nothing.
 inline void EndMemoryChange(bool changed = true) {
+    if (!g_cb_equal_skip.load(std::memory_order_relaxed)) [[likely]] {
+        return;
+    }
     if (changed) {
         // Between the bytes and the flag's load, as NoteHandlesRead fences between its clear and
         // the resolve's reads: either this load sees the clear, and the flag is set again, or the
@@ -168,6 +190,9 @@ inline void EndMemoryChange(bool changed = true) {
 
 /// The thread that draws, before a full resolve reads the pipeline's texture handles.
 inline void NoteHandlesRead() {
+    if (!g_cb_equal_skip.load(std::memory_order_relaxed)) [[likely]] {
+        return;
+    }
     g_memory_changed.store(false, std::memory_order_relaxed);
     std::atomic_thread_fence(std::memory_order_seq_cst);
     g_handles_sync_serial = SyncSerial();
@@ -178,6 +203,9 @@ inline void NoteHandlesRead() {
 /// caller checks that the pages are watched, after this). After a sync the guest may have
 /// written pages the caches don't watch.
 [[nodiscard]] inline bool HandleMemoryUnchanged() {
+    if (!g_cb_equal_skip.load(std::memory_order_relaxed)) [[likely]] {
+        return false;
+    }
     std::atomic_thread_fence(std::memory_order_acquire);
     return g_changes_landing.load(std::memory_order_acquire) == 0 &&
            !g_memory_changed.load(std::memory_order_relaxed) &&

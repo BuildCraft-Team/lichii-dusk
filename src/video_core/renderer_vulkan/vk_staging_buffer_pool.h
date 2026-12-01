@@ -46,7 +46,32 @@ public:
                                u32 stream_divisor = 1);
     ~StagingBufferPool();
 
-    StagingBufferRef Request(size_t size, MemoryUsage usage, bool deferred = false);
+    [[nodiscard]]
+#if defined(__clang__) || defined(__GNUC__)
+    [[gnu::always_inline]] inline
+#elif defined(_MSC_VER)
+    __forceinline
+#endif
+    StagingBufferRef Request(size_t size, MemoryUsage usage, bool deferred = false) {
+        if (!deferred && usage == MemoryUsage::Upload) [[likely]] {
+            size_t offset = 0;
+            if (stream_ring.TryAllocateFast(size, offset)) [[likely]] {
+                return StagingBufferRef{
+                    .buffer = stream_buffer_handle,
+                    .device_address = stream_buffer_address,
+                    .offset = static_cast<VkDeviceSize>(offset),
+                    .mapped_span = stream_pointer.subspan(offset, size),
+                    .usage{},
+                    .log2_level{},
+                    .index{},
+                };
+            }
+            if (size <= stream_ring.RegionSize()) [[likely]] {
+                return GetStreamBuffer(size);
+            }
+        }
+        return GetStagingBuffer(size, usage, deferred);
+    }
     void FreeDeferred(StagingBufferRef& ref) noexcept;
 
     [[nodiscard]] VkBuffer StreamBuf() const noexcept {

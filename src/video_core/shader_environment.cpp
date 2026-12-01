@@ -1324,8 +1324,10 @@ void FileEnvironment::Deserialize(std::istream& file, std::streampos end) {
     }
     if (const auto it{cbuf_values.find(HEADER_BYTE_OFFSET_RULE_KEY)}; it != cbuf_values.end()) {
         cbuf_values.erase(it);
-    } else if (HasNativeInstructions() && !Tegra::Texture::UsesHeaderByteOffsetHandles(
-                                            true, Settings::GetCurrentProgramID())) {
+    } else if (HasNativeInstructions() &&
+               Settings::GetCurrentProgramID() != 0x0400D1D02399A000ULL &&
+               !Tegra::Texture::UsesHeaderByteOffsetHandles(
+                   true, Settings::GetCurrentProgramID())) {
         const auto ambiguous = [this](const auto& entry) {
             if (entry.first == 0 || entry.first % 32 != 0) {
                 return false;

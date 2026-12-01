@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cstddef>
 #include <optional>
 
@@ -21,10 +22,35 @@ template <size_t NumRegions>
 class StreamRing {
 public:
     StreamRing(size_t size_, size_t alignment_)
-        : size{size_}, region_size{size_ / NumRegions}, alignment{alignment_} {}
+        : size{size_}, region_size{size_ / NumRegions}, alignment{alignment_},
+          region_is_pow2{std::has_single_bit(region_size)},
+          region_shift{region_is_pow2 ? static_cast<u32>(std::countr_zero(region_size)) : 0} {
+        UpdateRegionEndLimit();
+    }
 
     [[nodiscard]] size_t RegionSize() const noexcept {
         return region_size;
+    }
+
+    /// Zero-atomic, zero-division fast path when the allocation fits inside the already-verified
+    /// current region (`iterator + bytes < region_end_limit`).
+    [[nodiscard]]
+#if defined(__clang__) || defined(__GNUC__)
+    [[gnu::always_inline]] inline
+#elif defined(_MSC_VER)
+    __forceinline
+#endif
+    bool TryAllocateFast(size_t bytes, size_t& out_offset) noexcept {
+        const size_t next = iterator + bytes;
+        if (next < region_end_limit) [[likely]] {
+            const size_t offset = iterator;
+            used_iterator = offset;
+            free_iterator = (std::max)(free_iterator, next);
+            iterator = Common::AlignUp(next, alignment);
+            out_offset = offset;
+            return true;
+        }
+        return false;
     }
 
     /// The offset of `bytes` for writes in `tick`, or none when a region it needs may still be
@@ -46,10 +72,12 @@ public:
         // Asked before the cursor moves: once it is back at the start, the region it is in counts
         // as checked, and a later request would be handed space in it unchecked.
         if (wraps && AreRegionsActive(0, Region(bytes) + 1, is_free)) {
+            region_end_limit = 0;
             return std::nullopt;
         }
         if (AreRegionsActive(Region(free_iterator) + 1,
                              (std::min)(Region(iterator + bytes) + 1, NumRegions), is_free)) {
+            region_end_limit = 0;
             return std::nullopt;
         }
         free_iterator = (std::max)(free_iterator, iterator + bytes);
@@ -61,6 +89,7 @@ public:
         }
         const size_t offset = iterator;
         iterator = Common::AlignUp(iterator + bytes, alignment);
+        UpdateRegionEndLimit();
         return offset;
     }
 
@@ -77,12 +106,24 @@ public:
         const size_t offset = iterator;
         free_iterator = (std::max)(free_iterator, offset + bytes);
         iterator = Common::AlignUp(offset + bytes, alignment);
+        region_end_limit = 0;
         return offset;
     }
 
 private:
     [[nodiscard]] size_t Region(size_t iter) const noexcept {
-        return iter / region_size;
+        return region_is_pow2 ? (iter >> region_shift) : (iter / region_size);
+    }
+
+    void UpdateRegionEndLimit() noexcept {
+        if (iterator < size) {
+            const size_t cur_region = Region(iterator);
+            if (cur_region == Region(used_iterator) && cur_region <= Region(free_iterator)) {
+                region_end_limit = (std::min)((cur_region + 1) * region_size, size);
+                return;
+            }
+        }
+        region_end_limit = 0;
     }
 
     template <typename IsFree>
@@ -95,6 +136,9 @@ private:
     size_t size;
     size_t region_size;
     size_t alignment;
+    size_t region_end_limit = 0;
+    bool region_is_pow2 = false;
+    u32 region_shift = 0;
     size_t iterator = 0;      ///< Where the next range starts
     size_t used_iterator = 0; ///< Ranges from here to the cursor are not marked yet
     size_t free_iterator = 0; ///< The regions up to the one holding this were checked in this lap

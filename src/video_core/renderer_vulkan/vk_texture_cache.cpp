@@ -2110,7 +2110,8 @@ bool TextureCacheRuntime::UpscaleWithFsr3(Framebuffer* dst_framebuffer, ImageVie
         return false;
     }
     // Reversed D32 depth (Fire Emblem, The Duskbloods) or standard D24 depth (Fast Fusion).
-    const auto fsr3_profile = depth.format == PixelFormat::D32_FLOAT
+    const auto fsr3_profile = (depth.format == PixelFormat::D32_FLOAT ||
+                               depth.format == PixelFormat::D32_FLOAT_S8_UINT)
                                   ? Fsr3Upscaler::Profile::HdrReversedDepth
                                   : Fsr3Upscaler::Profile::HdrStandardDepth;
     if (fsr3_upscaler && fsr3_upscaler->GetProfile() != fsr3_profile) {
@@ -2307,7 +2308,8 @@ bool TextureCacheRuntime::UpscaleWithDlss(Framebuffer* dst_framebuffer, ImageVie
             .motion_size = host_size(motion_vectors),
             // Reversed D32 depth (Fire Emblem, The Duskbloods) or standard D24 (Fast Fusion), as
             // in UpscaleWithFsr3.
-            .depth_inverted = depth.format == PixelFormat::D32_FLOAT,
+            .depth_inverted = depth.format == PixelFormat::D32_FLOAT ||
+                              depth.format == PixelFormat::D32_FLOAT_S8_UINT,
         });
     } catch (const vk::Exception& exception) {
         LOG_WARNING(Render_Vulkan, "NVIDIA DLSS evaluation unavailable ({}); using FSR 3.1",

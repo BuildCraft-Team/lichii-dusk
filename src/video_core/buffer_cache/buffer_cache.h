@@ -5735,7 +5735,18 @@ Binding BufferCache<P>::StorageBufferBindingResolved(GPUVAddr gpu_addr, u64 next
                     return Settings::GetCurrentProgramID() == 0x0400D1D02399A000ULL &&
                            value != nullptr && std::string_view{value} == "v25";
                 }();
-                if (compute && next_qword_is_size && packed_size > bare && !dusk_v25_size) {
+                static const bool dusk_written_expand = [] {
+                    const char* value = std::getenv("EDEN_NX2_DUSK_SSBO_SIZE");
+                    return value != nullptr && std::string_view{value} == "written";
+                }();
+                // On Duskbloods, dusk_full_mark marks the entire written compute binding
+                // GPU-modified: keep written compute SSBOs capped at 8 MiB (v4.5 behavior) so
+                // #2535 cannot expand a written binding to tens/hundreds of MiB of read traps.
+                const bool allow_compute_expand =
+                    !is_written || dusk_written_expand ||
+                    Settings::GetCurrentProgramID() != 0x0400D1D02399A000ULL;
+                if (compute && allow_compute_expand && next_qword_is_size && packed_size > bare &&
+                    !dusk_v25_size) {
                     return (std::min)(packed_size, limit);
                 }
                 return bare;

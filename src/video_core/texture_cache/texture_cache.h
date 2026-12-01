@@ -2178,26 +2178,78 @@ void TextureCache<P>::CheckFeedbackLoop(std::span<const ImageViewInOut> views,
     if (!rt_depth_image_id || views.empty()) {
         return;
     }
-    if (!feedback_depth_dirty) {
-        // Depth was not dirty so views were not scanned against rt_depth_image_id; keep delta
-        // checking conservative in case a later draw writes depth.
+    // Render-target preparation can erase or reuse slots after we bind the descriptors (#2357).
+    if (views_retired) [[unlikely]] {
         last_feedback_loop_result = true;
+        if (feedback_depth_dirty) {
+            runtime.BarrierFeedbackLoop();
+            feedback_depth_dirty = false;
+        }
         return;
     }
-    // Render-target preparation can erase or reuse slots after we bind the descriptors.
-    if (!views_retired) {
-        const bool samples_depth = std::ranges::any_of(views, [&](const ImageViewInOut& view) {
-            return view.id && view.id != render_targets.depth_buffer_id &&
-                   slot_image_views[view.id].image_id == rt_depth_image_id;
-        });
-        if (!samples_depth ||
-            std::ranges::find(rt_image_id, rt_depth_image_id) != rt_image_id.end()) {
-            return;
+    // Fast O(1) cache hit when neither render targets nor sampled texture bindings changed.
+    if (render_targets_serial == last_feedback_loop_serial &&
+        texture_bindings_serial == last_feedback_texture_serial) [[likely]] {
+        last_feedback_loop_result = last_feedback_samples_depth;
+        if (last_feedback_samples_depth && feedback_depth_dirty) {
+            runtime.BarrierFeedbackLoop();
+            feedback_depth_dirty = false;
+        }
+        return;
+    }
+
+    const u64 bloom = rt_image_bloom;
+    const bool depth_active = (rt_active_mask & (1u << NUM_RT)) != 0;
+    const u32 color_mask = rt_active_mask & ((1u << NUM_RT) - 1u);
+    bool samples_depth = false;
+    bool samples_rt = false;
+    for (const ImageViewInOut& view : views) {
+        if (!view.id) {
+            continue;
+        }
+        const ImageId view_image_id = slot_image_views[view.id].image_id;
+        if (((bloom >> (view_image_id.index & 63U)) & 1ULL) == 0) [[likely]] {
+            continue;
+        }
+        if (view_image_id == rt_depth_image_id) {
+            if (view.id != render_targets.depth_buffer_id) {
+                samples_depth = true;
+            }
+            if (depth_active) {
+                samples_rt = true;
+            }
+        }
+        if (!samples_rt && color_mask != 0) {
+            u32 m = color_mask;
+            while (m != 0) {
+                if (view_image_id == rt_image_id[std::countr_zero(m)]) {
+                    samples_rt = true;
+                    break;
+                }
+                m &= m - 1;
+            }
         }
     }
-    last_feedback_loop_result = true;
-    runtime.BarrierFeedbackLoop();
-    feedback_depth_dirty = false;
+    if (samples_depth &&
+        std::ranges::find(rt_image_id, rt_depth_image_id) != rt_image_id.end()) {
+        samples_depth = false;
+    }
+
+    last_feedback_loop_serial = render_targets_serial;
+    last_feedback_texture_serial = texture_bindings_serial;
+    last_feedback_samples_depth = samples_depth;
+    last_feedback_loop_result = samples_depth;
+
+    last_samples_rt_serial = render_targets_serial;
+    last_samples_rt_texture_serial = texture_bindings_serial;
+    last_samples_rt_views_count = views.size();
+    last_samples_rt_first_view = views[0].id.index;
+    last_samples_rt_result = samples_rt;
+
+    if (samples_depth && feedback_depth_dirty) {
+        runtime.BarrierFeedbackLoop();
+        feedback_depth_dirty = false;
+    }
 }
 
 template <class P>

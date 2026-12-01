@@ -921,7 +921,10 @@ private:
     Churn churn;
     u64 image_view_removal_serial = 0;
     u64 feedback_render_targets_serial = 0;
+    u64 last_feedback_loop_serial = ~u64{0};
+    u64 last_feedback_texture_serial = ~u64{0};
     bool feedback_depth_dirty = true;
+    bool last_feedback_samples_depth = false;
     bool last_feedback_loop_result = false;
     u64 last_samples_rt_serial = ~u64{0};
     u64 last_samples_rt_texture_serial = ~u64{0};

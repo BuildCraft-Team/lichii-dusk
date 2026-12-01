@@ -7760,8 +7760,19 @@ void RasterizerVulkan::FlushWork(bool ends_pass) {
         }();
         legacy_budget = forced_draws != 0 ? forced_draws : (device.IsMoltenVK() ? 128U : 4096U);
     }
+    static const int pass_boundary_override = [] {
+        const char* value = std::getenv("EDEN_NX2_PASS_BOUNDARY_FLUSH");
+        if (value != nullptr && value[0] != '\0') {
+            return value[0] != '0' ? 1 : 0;
+        }
+        return -1;
+    }();
+    const bool allow_pass_boundary =
+        pass_boundary_override >= 0 ? pass_boundary_override != 0
+                                    : Settings::GetCurrentProgramID() != 0x0400D1D02399A000ULL;
     bool pass_boundary = false;
-    if (native && !android && draw_counter + 1 >= budget / 2 && draw_counter + 1 < budget) {
+    if (allow_pass_boundary && native && !android && draw_counter + 1 >= budget / 2 &&
+        draw_counter + 1 < budget) {
         pass_boundary = ends_pass || scheduler.IsBetweenRenderPasses() ||
                         (texture_cache.RenderTargetsDirty() && scheduler.IsRenderPassActive());
     }
