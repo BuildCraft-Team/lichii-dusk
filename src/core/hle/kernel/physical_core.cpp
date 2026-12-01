@@ -18,6 +18,7 @@
 #include "core/hle/kernel/k_scheduler.h"
 #include "core/hle/kernel/k_thread.h"
 #include "core/hle/kernel/kernel.h"
+#include "core/hle/kernel/nx2_thread_stats.h"
 #include "core/hle/kernel/physical_core.h"
 #include "core/hle/kernel/svc.h"
 
@@ -199,6 +200,9 @@ void PhysicalCore::RunThread(KernelCore& kernel, Kernel::KThread* thread) {
 
         // Handle system calls (keep fast context active across non-yielding SVCs).
         if (supervisor_call) [[likely]] {
+            if (Nx2ThreadStats::TakeStackDump()) [[unlikely]] {
+                Nx2ThreadStats::DumpStacks(kernel, process);
+            }
             // Perform call.
             Svc::Call(system, interface->GetSvcNumber());
             if (!m_is_single_core &&

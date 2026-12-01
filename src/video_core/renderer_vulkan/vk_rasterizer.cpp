@@ -6759,13 +6759,17 @@ void RasterizerVulkan::ApplyOcarinaFacts(const OcarinaDrawFacts& facts) {
 
 void RasterizerVulkan::UpdateOcarinaJitter() {
     std::array<f32, 2> want{};
-    // Only while FSR replaced the previous frame's upscale: a frame the game upscales itself
+    // Only while FSR or DLSS replaced the previous frame's upscale: a frame the game upscales itself
     // would show the offset as a shake. Only draws that depth-test against the scene depth at
     // the scene size, so a depth pre-pass and the colour passes move together; shadow maps,
     // half-size passes and full-screen passes (which keep the depth bound without using it, as
     // #678 found, some with depth writes on: with the test off nothing writes depth) stay put.
     const auto& regs = DrawEngine().regs;
-    if (oot_backend == VideoCommon::OcarinaUpscaleBackend::Fsr && oot_motion.extent.width != 0 &&
+    // DLSS takes the same offsets as FSR: unjittered, it saw the same samples every frame and
+    // built horizontal stripes in its history over smooth skies and haze.
+    const bool jittered = oot_backend == VideoCommon::OcarinaUpscaleBackend::Fsr ||
+                          oot_backend == VideoCommon::OcarinaUpscaleBackend::Dlss;
+    if (jittered && oot_motion.extent.width != 0 &&
         oot_dlss_frame && *oot_dlss_frame + 1 >= render_trace_frame && regs.depth_test_enable) {
         const auto& targets = texture_cache.GetRenderTargets();
         if (targets.depth_buffer_id) {
@@ -9748,13 +9752,26 @@ void RasterizerVulkan::UpdateStencilTestEnable(Tegra::Engines::Maxwell3D::Regs& 
 void RasterizerVulkan::UpdateVertexInput(Tegra::Engines::Maxwell3D::Regs& regs) {
     auto& dirty{DrawEngine().dirty.flags};
     const bool vi_dirty = dirty[Dirty::VertexInput];
-    const u32 vb_stride_dirty =
+    u32 vb_stride_dirty =
         std::exchange(cached_vi_stride_dirty_mask, 0U) |
         (dirty[VideoCommon::Dirty::VertexBuffers]
              ? ExtractBitMask32<VideoCommon::Dirty::VertexBuffer0>(dirty)
              : 0U);
-    const bool record =
+    bool record =
         vi_dirty || dirty[VideoCommon::Dirty::VertexBuffers] || vb_stride_dirty != 0;
+    if (!record && !device.IsExtExtendedDynamicStateSupported()) {
+        // Without extended dynamic state the vertex buffer binds carry no strides: only the vertex
+        // input gives them to the host. A stride written alone raises only the vertex buffer flags,
+        // which the buffer cache consumed when it bound this draw's buffers (Pokopia's shadow
+        // casters differ only in stride, and were drawn with the stride of the caster before).
+        for (u32 streams = input_stride_streams; streams != 0; streams &= streams - 1) {
+            const u32 stream = static_cast<u32>(std::countr_zero(streams));
+            if (regs.vertex_streams[stream].stride.Value() != input_strides[stream]) {
+                vb_stride_dirty |= 1U << stream;
+                record = true;
+            }
+        }
+    }
     if (!record && !verify_vertex_input) {
         return;
     }
@@ -9890,6 +9907,18 @@ void RasterizerVulkan::UpdateVertexInput(Tegra::Engines::Maxwell3D::Regs& regs) 
             if (cached_vi_key.strides[i] != stride) {
                 cached_vi_key.strides[i] = stride;
                 key_changed = true;
+            }
+        }
+    }
+
+    if (!device.IsExtExtendedDynamicStateSupported()) [[unlikely]] {
+        input_strides = cached_vi_key.strides;
+        input_stride_streams = 0;
+        for (u32 index = 0; index < max_attributes; ++index) {
+            const Maxwell::VertexAttribute attribute{regs.vertex_attrib_format[index]};
+            const u32 binding{attribute.buffer};
+            if (!attribute.constant && binding < max_bindings) {
+                input_stride_streams |= 1U << binding;
             }
         }
     }

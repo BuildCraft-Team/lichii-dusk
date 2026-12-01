@@ -644,6 +644,15 @@ Device::Device(VkInstance instance_, vk::PhysicalDevice physical_, VkSurfaceKHR 
                  "system memory");
     }
 
+    if (driver_id == VK_DRIVER_ID_AMD_PROPRIETARY) {
+        // AMD hardware has no 24-bit depth (GPUOpen AMD-Gfx-Drivers#64). The D24 formats this
+        // driver can report don't round two passes' depths to the same value as the guest does,
+        // so store Z24 as D32 and round shader-written depth instead.
+        for (const VkFormat format : {VK_FORMAT_D24_UNORM_S8_UINT, VK_FORMAT_X8_D24_UNORM_PACK32}) {
+            format_properties[format] = {};
+        }
+    }
+
     is_blit_depth24_stencil8_supported = TestDepthStencilBlits(VK_FORMAT_D24_UNORM_S8_UINT);
     is_blit_depth32_stencil8_supported = TestDepthStencilBlits(VK_FORMAT_D32_SFLOAT_S8_UINT);
     is_optimal_astc_supported = ComputeIsOptimalAstcSupported();
@@ -1403,6 +1412,15 @@ bool Device::DriverCachesPipelines() const noexcept {
     case VK_DRIVER_ID_MESA_RADV:
         // RADV uses Mesa's on-disk shader cache unless the user turns it off.
         return !EnvFlagSet("MESA_SHADER_CACHE_DISABLE") && !EnvFlagSet("MESA_GLSL_CACHE_DISABLE");
+    case VK_DRIVER_ID_MOLTENVK:
+        // MoltenVK's VkPipelineCache holds MSL, not Metal binaries. Reading one compiles every
+        // library in it, one after the other, before vkCreatePipelineCache returns: with Metal's
+        // shader cache cold, Ocarina of Time's 160 MB took 90 s on an M4 Pro, whatever the session
+        // went on to use. While pipelines build, the cache's one lock is held through each SPIR-V
+        // to MSL conversion and Metal compile, so a shared cache builds one pipeline at a time.
+        // Without it, each build converts its shaders again (a few ms) and Metal's shader cache
+        // serves the compile.
+        return true;
     default:
         return false;
     }

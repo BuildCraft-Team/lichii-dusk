@@ -1163,6 +1163,7 @@ public:
 
     void Sync(StagingBufferRef& stagging_buffer, size_t extra_offset, size_t start, size_t size) {
         scheduler.RequestOutsideRenderPassOperationContext();
+        Scheduler::CountCopy();
         scheduler.Record([this, dst_buffer = stagging_buffer.buffer, extra_offset, start,
                           size](vk::CommandBuffer cmdbuf) {
             std::array<VkBufferCopy, 1> copy{VkBufferCopy{
@@ -1556,6 +1557,7 @@ private:
             .dstAccessMask = VK_ACCESS_MEMORY_READ_BIT,
         };
         scheduler.RequestOutsideRenderPassOperationContext();
+        Scheduler::CountCopy();
         scheduler.Record([dst_buffer = current_bank->GetBuffer(),
                           src_buffer = counter_buffers[slot_index],
                           src_offset = offsets[slot_index],
@@ -2507,6 +2509,7 @@ void QueryCacheRuntime::SyncValues(std::span<SyncValuesType> values, VkBuffer ba
     }
 
     impl->scheduler.RequestOutsideRenderPassOperationContext();
+    Scheduler::CountCopy(impl->buffers_to_upload_to.size());
     if (impl->buffers_to_upload_to.size() == 1 && impl->copies_setup[0].size() <= 4) [[likely]] {
         struct SingleSyncCopy {
             VkBuffer src;

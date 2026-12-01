@@ -402,6 +402,11 @@ private:
                           u32 max_bindings, VertexInputState& state);
     /// Dynamic vertex input states built before, by the registers they were built from.
     VideoCommon::VertexInputCache<VertexInputState> vertex_input_cache;
+    /// The vertex stream strides the vertex input was last recorded with, and the streams its
+    /// attributes read: without extended dynamic state only the vertex input gives the host the
+    /// strides (UpdateVertexInput).
+    std::array<u32, VideoCommon::VertexInputKey::MaxEntries> input_strides{};
+    u32 input_stride_streams{};
 
     /// Monotonic storage + fast direct-mapped lookup for dynamic vertex input states (raw stable
     /// pointers avoid shared_ptr atomic refcount churn on GPUBack and VulkanWorker).

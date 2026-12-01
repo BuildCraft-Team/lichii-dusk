@@ -416,6 +416,8 @@ __declspec(dllexport) int AmdPowerXpressRequestHighPerformance = 1;
 
 constexpr int default_mouse_hide_timeout = 2500;
 constexpr int default_input_update_timeout = 1;
+// Without a running game the input drivers only serve menus and hotplug.
+constexpr int idle_input_update_timeout = 16;
 constexpr int EmuThreadStopTimeoutMs = 10'000;
 // A teardown that keeps making progress (Common::ShutdownProgress) is waited for this long at
 // most before Lichii gives up on it and exits.
@@ -436,14 +438,16 @@ const int MainWindow::max_recent_files_item;
 
 namespace {
 
-constexpr std::array<std::pair<u32, const char*>, 7> default_game_icon_sizes{
+constexpr std::array<std::pair<u32, const char*>, 9> default_game_icon_sizes{
     std::make_pair(0, QT_TRANSLATE_NOOP("MainWindow", "None")),
+    std::make_pair(UISettings::AutomaticGameIconSize, QT_TRANSLATE_NOOP("MainWindow", "Automatic")),
     std::make_pair(32, QT_TRANSLATE_NOOP("MainWindow", "Small (32x32)")),
     std::make_pair(44, QT_TRANSLATE_NOOP("MainWindow", "Medium (44x44)")),
     std::make_pair(64, QT_TRANSLATE_NOOP("MainWindow", "Standard (64x64)")),
     std::make_pair(128, QT_TRANSLATE_NOOP("MainWindow", "Large (128x128)")),
     std::make_pair(160, QT_TRANSLATE_NOOP("MainWindow", "Cover (160x160)")),
     std::make_pair(256, QT_TRANSLATE_NOOP("MainWindow", "Full Size (256x256)")),
+    std::make_pair(384, QT_TRANSLATE_NOOP("MainWindow", "Extra Large (384x384)")),
 };
 
 QString ControllerHotkey(std::string_view action) {
@@ -814,7 +818,7 @@ MainWindow::MainWindow(bool has_broken_vulkan)
     connect(&mouse_hide_timer, &QTimer::timeout, this, &MainWindow::HideMouseCursor);
     connect(ui->menubar, &QMenuBar::hovered, this, &MainWindow::ShowMouseCursor);
 
-    update_input_timer.setInterval(default_input_update_timeout);
+    update_input_timer.setInterval(idle_input_update_timeout);
     connect(&update_input_timer, &QTimer::timeout, this, &MainWindow::UpdateInputDrivers);
     update_input_timer.start();
 
@@ -1362,6 +1366,7 @@ void MainWindow::InitializeWidgets() {
                                         .search = ui->action_Show_Filter_Bar,
                                         .grid = ui->action_Grid_View,
                                         .list = ui->action_Tree_View,
+                                        .artwork_size = ui->menuGame_Icon_Size,
                                         .tools = ui->menu_Tools,
                                         .multiplayer = ui->menu_Multiplayer,
                                         .help = ui->menu_Help},
@@ -1984,8 +1989,27 @@ void MainWindow::SetDefaultUIGeometry() {
     setGeometry(x, y, w, h);
 }
 
+#ifdef Q_OS_WIN
+bool MainWindow::event(QEvent* event) {
+    if (event->type() == QEvent::WinIdChange && internalWinId() &&
+        !windowFlags().testFlag(Qt::FramelessWindowHint)) {
+        SetWindowPos(reinterpret_cast<HWND>(internalWinId()), nullptr, 0, 0, 0, 0,
+                     SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+    }
+    return QMainWindow::event(event);
+}
+
+bool MainWindow::nativeEvent(const QByteArray& event_type, void* message, qintptr* result) {
+    if (event_type == QByteArrayLiteral("windows_generic_MSG") &&
+        window_frame.HandleMessage(*this, message, result)) {
+        return true;
+    }
+    return QMainWindow::nativeEvent(event_type, message, result);
+}
+#endif
+
 void MainWindow::RestoreUIState() {
-    setWindowFlag(Qt::FramelessWindowHint, Spotlight::ClientFrame);
+    setWindowFlag(Qt::FramelessWindowHint, Spotlight::QtFramelessMainWindow);
     restoreGeometry(UISettings::values.geometry);
     // Work-around because the games list isn't supposed to be full screen
     if (isFullScreen()) {
@@ -2204,7 +2228,7 @@ void MainWindow::ConnectMenuEvents() {
                 CheckIconSize();
 
                 game_list->UpdateIconSizes();
-                game_list->RefreshGameDirectory();
+                config->SaveAllValues();
             }
         });
     }
@@ -3162,6 +3186,7 @@ void MainWindow::BootGame(const QString& filename, Service::AM::FrontendAppletPa
 
     emulation_running = true;
     fullscreen_hint_shown = false;
+    update_input_timer.setInterval(default_input_update_timeout);
     if (ui->action_Fullscreen->isChecked()) {
         ShowFullscreen();
     } else if (!UISettings::values.preserve_window_size &&
@@ -3392,6 +3417,7 @@ void MainWindow::OnEmulationStopped() {
     }
 
     emulation_running = false;
+    update_input_timer.setInterval(idle_input_update_timeout);
     nextendo_version_check.reset();
 
     nextendo_social_timer.stop();
@@ -4870,7 +4896,7 @@ void MainWindow::HideFullscreen() {
             restoreGeometry(UISettings::values.geometry);
         } else {
             hide();
-            setWindowFlag(Qt::FramelessWindowHint, Spotlight::ClientFrame);
+            setWindowFlag(Qt::FramelessWindowHint, Spotlight::QtFramelessMainWindow);
             restoreGeometry(UISettings::values.geometry);
             raise();
             show();
@@ -6228,8 +6254,8 @@ void MainWindow::ConvertPackageToNup(const std::string& game_path) {
         [this, source = std::make_shared<FileSys::Nup::GameSource>(std::move(*source)), archive,
          options](const NupJobProgress& report,
                   const std::atomic_bool* cancel) -> std::function<void()> {
-            std::string error;
-            const auto result = FileSys::Nup::ConvertToNup(
+            std::string convert_error;
+            const auto convert_result = FileSys::Nup::ConvertToNup(
                 *source, archive, options,
                 [&](FileSys::Nup::ConvertStep step, const FileSys::Nup::PackProgress& p) {
                     report(step == FileSys::Nup::ConvertStep::Extract
@@ -6237,9 +6263,9 @@ void MainWindow::ConvertPackageToNup(const std::string& game_path) {
                                : tr("Step 2 of 2 · Packing the NUP"),
                            p);
                 },
-                cancel, &error);
-            return [this, result, error, archive] {
-                switch (result) {
+                cancel, &convert_error);
+            return [this, convert_result, convert_error, archive] {
+                switch (convert_result) {
                 case FileSys::Nup::PackResult::Success:
                     ArchiveNotice(
                         this, tr("Conversion Complete"),
@@ -6254,7 +6280,7 @@ void MainWindow::ConvertPackageToNup(const std::string& game_path) {
                 case FileSys::Nup::PackResult::InvalidSource:
                 case FileSys::Nup::PackResult::IoError:
                     ArchiveNotice(this, tr("Conversion Failed"),
-                                          QString::fromStdString(error), ArchiveTone::Error);
+                                  QString::fromStdString(convert_error), ArchiveTone::Error);
                     break;
                 }
             };
