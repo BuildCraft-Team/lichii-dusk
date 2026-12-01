@@ -259,7 +259,12 @@ if (MSVC OR ANDROID)
     set(EXT_DEFAULT ON)
 endif()
 
-option(LICHII_USE_BUNDLED_SDL3 "Download bundled SDL3 build" ${EXT_DEFAULT})
+set(BUNDLED_SDL3_DEFAULT ${EXT_DEFAULT})
+if (WIN32)
+    set(BUNDLED_SDL3_DEFAULT ON)
+endif()
+
+option(LICHII_USE_BUNDLED_SDL3 "Download bundled SDL3 build" ${BUNDLED_SDL3_DEFAULT})
 
 # ffmpeg
 option(LICHII_USE_BUNDLED_FFMPEG "Download bundled FFmpeg" ${EXT_DEFAULT})
