@@ -105,7 +105,7 @@
 
 ## أبرز ما الجديد في v4.6
 
-- **تحديث المشروع لأحدث نسخة من المشروع الأصل [zortos293/Lichii](https://github.com/zortos293/Lichii)**، مما ينعكس على دعم وإصلاحات متعددة لـ The Duskbloods مثل:
+- **تحديث المشروع لأحدث نسخة من المشروع الأصل [zortos293/Lichii](https://github.com/zortos293/Lichii) ([`build-453`](https://github.com/zortos293/Lichii/releases/tag/build-453))**، مما ينعكس على دعم وإصلاحات متعددة لـ The Duskbloods مثل:
   - دعم توليد الإطارات: **FlyHigh** و**Lichii Optical Flow** و**Lossless Scaling (LSFG)** *(ملاحظة: NVIDIA DLSS Frame Generation غير مدعوم للعبة حاليًا)*.
   - إصلاحات لمشاكل كروت الشاشة (تحديدًا **GTX 10-series**) وتقليل استهلاك الـ VRAM.
   - تحسينات **HDR** والشبكة والشيدرز وواجهة **Spotlight** وغيرها.
