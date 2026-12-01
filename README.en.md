@@ -104,10 +104,10 @@ When the status bar shows **"vX is available — press Stop to install"**, choos
 
 ## Highlights of v4.6
 
-- **Updated to the latest upstream [zortos293/Lichii](https://github.com/zortos293/Lichii) ([`build-453`](https://github.com/zortos293/Lichii/releases/tag/build-453))**, bringing multiple fixes and features for The Duskbloods, including:
+- **Updated to the latest upstream [zortos293/Lichii](https://github.com/zortos293/Lichii) ([`build-457`](https://github.com/zortos293/Lichii/releases/tag/build-457))**, bringing multiple fixes and features for The Duskbloods, including:
   - Frame generation support: **FlyHigh**, **Lichii Optical Flow**, and **Lossless Scaling (LSFG)** *(note: NVIDIA DLSS Frame Generation is not supported for this game yet)*.
-  - GPU fixes (specifically **GTX 10-series**) and lower VRAM usage.
-  - **HDR**, network, shader, **Spotlight** UI improvements, and more.
+  - GPU fixes (specifically **GTX 10-series** and **AMD**), lower VRAM usage, and out-of-memory recovery.
+  - **HDR**, network, shader, audio, save-safety, and **Spotlight** UI improvements (including Windows Snap), and more.
 - **Better performance and smoother frame pacing over `v4.5`:** in our testing we measured **+3.5% to +4.2% FPS**, **-12.5% p99 frametime**, and **-91% fewer stutters**, with faster boot shader loading and no cache rebuild needed.
 - **Nintendo Switch 2 Pro Controller support** over **USB** and **Bluetooth LE** *(for BLE: do not pair it in Windows Bluetooth settings—just press the sync button while Lichii is open)*.
 
