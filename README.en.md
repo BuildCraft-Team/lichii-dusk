@@ -32,7 +32,7 @@
 
 ## Download (two separate files)
 
-1. **The emulator:** **[Download v4.5 (`Lichii-Duskbloods.zip`)](https://github.com/BuildCraft-Team/lichii-dusk/releases/tag/duskbloods-v4.5)** — ([all releases](https://github.com/BuildCraft-Team/lichii-dusk/releases))
+1. **The emulator:** **[Download v4.6 (`Lichii-Duskbloods.zip`)](https://github.com/BuildCraft-Team/lichii-dusk/releases/tag/duskbloods-v4.6)** — ([all releases](https://github.com/BuildCraft-Team/lichii-dusk/releases))
 2. **The launcher (required, separate):** **[Download `Play.Duskbloods.exe`](https://github.com/sikoGD/playDB-CNT/releases/latest)** and put it next to `lichii.exe`.
 
 > **🛡️ Windows Defender warning (false positive):** Defender may block the launcher as something like `Trojan:Win32/Wacatac.B!ml`, because it is a Python program packed with PyInstaller and not digitally signed (its code is open in [playDB-CNT](https://github.com/sikoGD/playDB-CNT), and Lichii's own files are clean). To restore it: **Windows Security > Virus & threat protection > Protection history**, pick the file, then **Actions > Allow / Restore**.
@@ -102,11 +102,11 @@ When the status bar shows **"vX is available — press Stop to install"**, choos
 
 ---
 
-## Highlights of v4.5 (our fastest and most stable build yet)
+## Highlights of v4.6
 
-- **NKrN2's performance rounds 1–9B** plus our fixes: the game no longer waits for the emulator after each GPU submit and runs 2 frames ahead, brightness reads wait for the copy on its way instead of stalling the GPU, a flicker fix, and much less RAM (~6 GB).
-- **i5-12400F + RTX 3060, 1.5x DLSS Quality:** matches **~43 fps (v4.2.1) → ~53 fps** (GPU accuracy Low), **~57 fps** (High).
-- **Low fps on a 16 GB RAM PC?** Close browsers and heavy programs, or make the Windows page file bigger (16–32 GB).
+- **Rebased on the latest upstream `zortos293/Lichii` (`nx2`):** brings FlyHigh & improved Optical Flow frame generation, GPU/VRAM fixes (including `GTX 10-series` and lower VRAM usage on low-VRAM cards), Spotlight UI & Mod Store, and HDR/network/shader improvements.
+- **Improved performance and frame pacing over `v4.5`** (`ThinLTO + IR-PGO`, `x86-64-v3`; measured on `i5-12400F + RTX 5070 Ti` at `2x` DLSS Quality): **+3.5% to +4.2% FPS**, **-12.5% p99 frametime**, **-91% fewer stutters**, and faster boot shader loading (no cache rebuild needed when updating from `v4.5`).
+- **Nintendo Switch 2 Pro Controller support on Windows** over **USB** and **Bluetooth LE** *(for BLE: do not pair it in Windows Bluetooth settings—just press the sync button while Lichii is open)*.
 
 ---
 
@@ -116,4 +116,4 @@ Branch [`dusk-v4`](https://github.com/BuildCraft-Team/lichii-dusk/tree/dusk-v4) 
 
 ## Credits and license
 
-Built on [zortos293/Lichii](https://github.com/zortos293/Lichii) and [Frizti/Lichii](https://github.com/Frizti/Lichii). License: GPL-3.0-or-later ([LICENSE.txt](LICENSE.txt)). NVIDIA DLSS runs through NVIDIA Streamline (MIT license); users download NVIDIA's files themselves.
+Built on [zortos293/Lichii](https://github.com/zortos293/Lichii) and [Frizti/Lichii](https://github.com/Frizti/Lichii). License: GPL-3.0-or-later ([LICENSE.txt](LICENSE.txt)). NVIDIA DLSS runs through NVIDIA Streamline (MIT license); users download NVIDIA's files themselves. FlyHigh frame generation notices are included under `licenses/flyhigh/`.
