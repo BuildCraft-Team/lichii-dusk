@@ -450,9 +450,10 @@ public:
 
     /// Flushes cached CPU writes, and notify the device_tracker about the deltas
     void FlushCachedWrites(VAddr query_cpu_addr, u64 query_size) noexcept {
-        synchronized_mask = 0;
-        sync_min_addr = ~VAddr{0};
-        sync_max_end = 0;
+        // Each manager flushes all of its cached writes.
+        const VAddr first = Common::AlignDown(query_cpu_addr, HIGHER_PAGE_SIZE);
+        const VAddr last = Common::AlignUp(query_cpu_addr + query_size, HIGHER_PAGE_SIZE);
+        ForgetSynchronized(first, last - first);
         BumpCpuModifyEpoch(query_cpu_addr, query_size);
         IteratePages<false>(query_cpu_addr, query_size, [this](Manager* manager, u64, size_t) {
             MarkManagerDirty(manager->cpu_addr >> HIGHER_PAGE_BITS);
@@ -462,9 +463,10 @@ public:
 
     void FlushCachedWrites() noexcept {
         if (!cached_pages.empty()) {
-            synchronized_mask = 0;
-            sync_min_addr = ~VAddr{0};
-            sync_max_end = 0;
+            // Only the watched ranges in pages whose cached writes become CPU writes now.
+            for (auto id : cached_pages) {
+                ForgetSynchronized(VAddr{id} << HIGHER_PAGE_BITS, HIGHER_PAGE_SIZE);
+            }
             BumpGlobalCpuModifyEpoch();
         }
         for (auto id : cached_pages) {

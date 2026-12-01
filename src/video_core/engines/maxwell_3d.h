@@ -10,6 +10,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <limits>
+#include <memory>
 #include <optional>
 #include <span>
 #include <type_traits>
@@ -45,6 +46,11 @@ class MemoryManager;
 
 namespace VideoCommon {
 class GpuSplit;
+}
+
+namespace VideoCommon::Nx2RenderView {
+class Writes;
+void NoteWrite(Writes& writes, u32 index) noexcept;
 }
 
 namespace VideoCore {
@@ -3455,6 +3461,9 @@ public:
         u8 pipeline_dirty_shadow{0xFF};
     } dirty;
 
+    /// EDEN_NX2_RENDER_VIEW_VERIFY: the words and bindings the next draw sends GPURender's view.
+    std::unique_ptr<VideoCommon::Nx2RenderView::Writes> render_view_writes;
+
     DrawManager draw_manager;
 
     GPUVAddr GetMacroAddress(size_t index) const {
@@ -3551,6 +3560,9 @@ private:
         regs.reg_array[method] = argument;
         dirty.flags.SetBit(dirty.tables[0][method]);
         dirty.flags.SetBit(dirty.tables[1][method]);
+        if (render_view_writes) [[unlikely]] {
+            VideoCommon::Nx2RenderView::NoteWrite(*render_view_writes, method);
+        }
     }
 
     /// CallMethodFast for a state register (not in execution_mask): a write of the value the

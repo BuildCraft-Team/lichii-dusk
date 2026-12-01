@@ -36,6 +36,7 @@
 #include "video_core/nx2_mme_capture.h"
 #include "video_core/nx2_perf.h"
 #include "video_core/nx2_profile.h"
+#include "video_core/nx2_render_view.h"
 #include "video_core/query_cache/frame_trace.h"
 #include "video_core/query_dma.h"
 #include "video_core/rasterizer_interface.h"
@@ -386,6 +387,11 @@ bool Maxwell3D::IsFastDrawParameter(u32 method) {
 }
 
 bool Maxwell3D::IsFastDrawQueryMethod(u32 method) {
+    constexpr u32 report_begin = MAXWELL3D_REG_INDEX(report_semaphore.address_high);
+    constexpr u32 report_end = MAXWELL3D_REG_INDEX(report_semaphore.query);
+    if (method >= report_begin && method <= report_end) {
+        return true;
+    }
     // Neither is in what a delta draw keeps: the draw manager asks ShouldExecute for every draw,
     // every draw resumes the counters and host conditional rendering (NotifySegment,
     // CounterEnable), and a resolve that leaves the render pass ends the delta chain there.
@@ -604,6 +610,9 @@ void Maxwell3D::CallMethodFast(u32 method, u32 method_argument, bool is_last_cal
         regs.reg_array[method] = argument;
         dirty.flags.SetBit(dirty.tables[0][method]);
         dirty.flags.SetBit(dirty.tables[1][method]);
+        if (render_view_writes) [[unlikely]] {
+            render_view_writes->Note(method);
+        }
         return ProcessCBData(argument);
     }
     switch (method) {
@@ -618,6 +627,9 @@ void Maxwell3D::CallMethodFast(u32 method, u32 method_argument, bool is_last_cal
         regs.reg_array[method] = argument;
         dirty.flags.SetBit(dirty.tables[0][method]);
         dirty.flags.SetBit(dirty.tables[1][method]);
+        if (render_view_writes) [[unlikely]] {
+            render_view_writes->Note(method);
+        }
         constexpr u32 bg0 = MAXWELL3D_REG_INDEX(bind_groups[0].raw_config);
         static_assert(MAXWELL3D_REG_INDEX(bind_groups[1].raw_config) == bg0 + 8);
         static_assert(MAXWELL3D_REG_INDEX(bind_groups[2].raw_config) == bg0 + 16);
@@ -629,11 +641,17 @@ void Maxwell3D::CallMethodFast(u32 method, u32 method_argument, bool is_last_cal
         regs.reg_array[method] = argument;
         dirty.flags.SetBit(dirty.tables[0][method]);
         dirty.flags.SetBit(dirty.tables[1][method]);
+        if (render_view_writes) [[unlikely]] {
+            render_view_writes->Note(method);
+        }
         return draw_manager.DrawBegin(*this);
     case MAXWELL3D_REG_INDEX(draw.end):
         regs.reg_array[method] = argument;
         dirty.flags.SetBit(dirty.tables[0][method]);
         dirty.flags.SetBit(dirty.tables[1][method]);
+        if (render_view_writes) [[unlikely]] {
+            render_view_writes->Note(method);
+        }
         return draw_manager.DrawEnd(*this);
     case MAXWELL3D_REG_INDEX(vertex_buffer.first):
     case MAXWELL3D_REG_INDEX(vertex_buffer.count):
@@ -641,6 +659,9 @@ void Maxwell3D::CallMethodFast(u32 method, u32 method_argument, bool is_last_cal
         regs.reg_array[method] = argument;
         dirty.flags.SetBit(dirty.tables[0][method]);
         dirty.flags.SetBit(dirty.tables[1][method]);
+        if (render_view_writes) [[unlikely]] {
+            render_view_writes->Note(method);
+        }
         return;
     case MAXWELL3D_REG_INDEX(topology_override):
         ProcessDirtyRegisters(method, argument);
@@ -764,6 +785,11 @@ void Maxwell3D::CallConstBufferWords(Core::System& system, const u32* methods,
         } else {
             for (u32 i = 0; i < count; ++i) {
                 regs.reg_array[methods[i]] = src_words[i];
+            }
+        }
+        if (render_view_writes) [[unlikely]] {
+            for (u32 i = 0; i < count; ++i) {
+                render_view_writes->Note(methods[i]);
             }
         }
         dirty.flags.SetBit(0);
@@ -996,6 +1022,11 @@ void Maxwell3D::FinishStateRegistersPartial(std::span<const u64> writes, size_t 
             }
         }
     }
+    if (render_view_writes) [[unlikely]] {
+        for (const u64 w : writes) {
+            render_view_writes->Note(static_cast<u32>(w));
+        }
+    }
     if (actual_break != NoBreak && VideoCommon::Nx2FastDraw::Enabled()) {
         VideoCommon::Nx2FastDraw::Break(VideoCommon::Nx2FastDraw::Reason::Register, actual_break);
     }
@@ -1086,6 +1117,11 @@ void Maxwell3D::WriteStateRegisters(Core::System& system, std::span<const u64, 4
             reg_arr[m] = v;
         }
     }
+    if (render_view_writes) [[unlikely]] {
+        for (const u64 w : writes) {
+            render_view_writes->Note(static_cast<u32>(w));
+        }
+    }
     dirty.flags.OrWords(flags);
     if (last_break != NoBreak && VideoCommon::Nx2FastDraw::Enabled()) {
         VideoCommon::Nx2FastDraw::Break(VideoCommon::Nx2FastDraw::Reason::Register, last_break);
@@ -1119,6 +1155,9 @@ void Maxwell3D::WriteStateRegisterSingle(Core::System& system, u32 method, u32 v
     }
     dirty.flags.SetBit(flag0);
     dirty.flags.SetBit(flag1);
+    if (render_view_writes) [[unlikely]] {
+        render_view_writes->Note(method);
+    }
     if (has_break && VideoCommon::Nx2FastDraw::Enabled()) {
         VideoCommon::Nx2FastDraw::Break(VideoCommon::Nx2FastDraw::Reason::Register, method);
     }
@@ -1134,12 +1173,18 @@ void Maxwell3D::StoreStateRegisters(std::span<const u64, 4> flags, std::span<con
             const u32 value = static_cast<u32>(write >> 32);
             regs.reg_array[method] = value;
             shadow_state.reg_array[method] = value;
+            if (render_view_writes) [[unlikely]] {
+                render_view_writes->Note(method);
+            }
         }
     } else {
         for (const u64 write : writes) {
             const u32 method = static_cast<u32>(write);
             const u32 value = static_cast<u32>(write >> 32);
             regs.reg_array[method] = value;
+            if (render_view_writes) [[unlikely]] {
+                render_view_writes->Note(method);
+            }
         }
     }
     dirty.flags.OrWords(flags);
@@ -1426,7 +1471,14 @@ void Maxwell3D::ProcessQueryGet() {
         static_cast<VideoCommon::QueryType>(regs.report_semaphore.query.report.Value());
     const u32 payload = regs.report_semaphore.payload;
     const u32 subreport = regs.report_semaphore.query.sub_report;
-    switch (regs.report_semaphore.query.operation) {
+    const auto operation = regs.report_semaphore.query.operation.Value();
+    if (VideoCommon::Nx2FastDraw::Enabled() &&
+        (operation == Regs::ReportSemaphore::Operation::Release ||
+         operation == Regs::ReportSemaphore::Operation::ReportOnly)) {
+        const u64 bytes = regs.report_semaphore.query.short_query != 0 ? 4 : 16;
+        NoteFastDrawConstantData(sequence_address, sequence_address + bytes);
+    }
+    switch (operation) {
     case Regs::ReportSemaphore::Operation::Release:
         if (regs.report_semaphore.query.short_query != 0) {
             flags |= VideoCommon::QueryPropertiesFlags::IsAFence;
@@ -1591,6 +1643,9 @@ void Maxwell3D::ProcessCBBind(size_t stage_index) {
     buffer.address = gpu_addr;
     buffer.size = size;
     cb_bind_valid[stage_index][slot] = 1;
+    if (render_view_writes) [[unlikely]] {
+        render_view_writes->NoteBind(stage_index, bind_data.shader_slot);
+    }
 
     if (!is_enabled) {
         rasterizer->DisableGraphicsUniformBuffer(stage_index, slot);
@@ -1681,8 +1736,17 @@ bool Maxwell3D::WriteBoundConstantBuffer(u32 offset, const void* data, u32 bytes
         return false;
     }
     const DAddr device = bound.device + offset;
-    FastDraw::NoteConstantData(begin, begin + bytes);
-    FastDraw::NoteDeviceData(device, device + bytes);
+    // Data memory already holds changes neither the texture handles nor the uniforms a delta draw
+    // keeps from the draw before (Donkey Kong Bananza writes most of its handles again unchanged).
+    // GPU-written pages can be newer than memory, and memory can be newer than what the last full
+    // resolve read (a guest CPU write, watch change or sync since, or a page CPU writes to don't
+    // notify): writes there count.
+    if (Tegra::Nx2MayBeGpuWritten(device, bytes) ||
+        !memory_manager.ConstantBufferDataMatches(device, data, bytes) ||
+        !FastDraw::HandleMemoryUnchanged() || !memory_manager.IsDeviceRangeCached(device, bytes)) {
+        FastDraw::NoteConstantData(begin, begin + bytes);
+        FastDraw::NoteDeviceData(device, device + bytes);
+    }
     const u64 host_serial = memory_manager.HostPointerSerial();
     if (bound.host_serial != host_serial) [[unlikely]] {
         bound.host_serial = host_serial;

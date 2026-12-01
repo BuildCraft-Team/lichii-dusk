@@ -30,6 +30,7 @@
 #include "video_core/gpu_split.h"
 #include "video_core/host1x/host1x.h"
 #include "video_core/host1x/syncpoint_manager.h"
+#include "video_core/nx2_async_readback.h"
 #include "video_core/nx2_fast_draw.h"
 #include "video_core/nx2_perf.h"
 #include "video_core/nx2_profile.h"
@@ -58,6 +59,10 @@ class FenceManager {
     static constexpr bool can_async_check = Traits::HAS_ASYNC_CHECK;
 
 public:
+    /// EDEN_NX2_RENDER_POST_FENCE: GPURender plays a fence the back posted, whose buffer half the
+    /// back found empty: the commit leaves the back's buffer cache alone.
+    bool skip_buffer_half{};
+
     /// Notify the fence manager about a new frame
     void TickFrame() {
         if constexpr (!std::is_trivially_destructible_v<TFence>) {
@@ -180,6 +185,13 @@ public:
         SignalFence(std::move(func));
     }
 
+    /// Tests only: runs on the fencing thread, with guard held, each time it found no fences and
+    /// is about to sleep.
+    void SetFenceThreadSleepHookForTest(std::function<void()> hook) {
+        std::scoped_lock lock{guard};
+        fence_thread_sleep_hook = std::move(hook);
+    }
+
     void WaitPendingFences([[maybe_unused]] bool force) {
         if constexpr (!can_async_check) {
             TryReleasePendingFences<true>();
@@ -220,7 +232,31 @@ protected:
 
     virtual ~FenceManager() {
         if constexpr (can_async_check) {
-            fence_thread.request_stop();
+            if (fence_thread.joinable()) {
+                // Too late to be safe: the derived destructor has run, and IsFenceSignaled and
+                // WaitFence are pure again.
+                LOG_ERROR(HW_GPU, "The fencing thread outlived the derived fence manager's "
+                                  "destructor, which must call StopFenceThread first");
+            }
+        }
+        StopFenceThread();
+    }
+
+    /// Stops and joins the fencing thread; later calls do nothing. A derived class must call it
+    /// first in its destructor: the thread calls IsFenceSignaled and WaitFence while it releases
+    /// fences, and once the derived destructor has run they are this class's pure functions.
+    void StopFenceThread() {
+        if constexpr (can_async_check) {
+            if (!fence_thread.joinable()) {
+                return;
+            }
+            {
+                // Under guard, as the fencing thread reads it before it sleeps: requested between
+                // that read and the sleep, the stop and its notify were lost, and the join never
+                // returned (closing a game, and once in a while the split_fence_wait test).
+                std::scoped_lock lock{guard};
+                fence_thread.request_stop();
+            }
             cv.notify_all();
             fence_thread.join();
         }
@@ -326,31 +362,35 @@ private:
             bool need_wait = false;
             {
                 std::unique_lock lock(guard);
-                cv.wait(lock, [&] {
+                const auto can_release = [&] {
                     fence_thread_waiting = !stop_token.stop_requested() && fences.empty();
+                    if (fence_thread_waiting && fence_thread_sleep_hook) {
+                        fence_thread_sleep_hook();
+                    }
                     return !fence_thread_waiting;
-                });
+                };
+                if (fence_thread_sleep_hook) {
+                    if (!cv.wait_for(lock, std::chrono::seconds{10}, can_release)) {
+                        continue;
+                    }
+                } else {
+                    cv.wait(lock, can_release);
+                }
                 fence_thread_waiting = false;
                 if (stop_token.stop_requested()) [[unlikely]] {
                     return;
                 }
-                while (batch.size() < batch_limit && !fences.empty() &&
-                       (IsFenceStubbed(fences.front()) || IsFenceSignaled(fences.front()))) {
-                    take_front();
-                }
-                if (batch.empty()) {
-                    take_front();
-                    need_wait = !IsFenceStubbed(batch.front().fence);
-                }
+                take_front();
+                need_wait = !IsFenceStubbed(batch.front().fence);
             }
             if (need_wait) {
                 WaitFence(batch.front().fence);
-                if (batch.size() < batch_limit) {
-                    std::unique_lock lock(guard);
-                    while (batch.size() < batch_limit && !fences.empty() &&
-                           (IsFenceStubbed(fences.front()) || IsFenceSignaled(fences.front()))) {
-                        take_front();
-                    }
+            }
+            if (batch.size() < batch_limit) {
+                std::unique_lock lock(guard);
+                while (batch.size() < batch_limit && !fences.empty() &&
+                       (IsFenceStubbed(fences.front()) || IsFenceSignaled(fences.front()))) {
+                    take_front();
                 }
             }
             if (!batch.empty()) {
@@ -362,6 +402,7 @@ private:
                 texture_pops += (released.flushes & TextureFlushes) != 0 ? 1 : 0;
                 buffer_pops += (released.flushes & BufferFlushes) != 0 ? 1 : 0;
             }
+            VideoCore::AsyncReadback::t_finished_reads_only = true;
             if (texture_pops != 0) {
                 std::scoped_lock lock{texture_cache.mutex};
                 for (size_t i = 0; i < texture_pops; ++i) {
@@ -374,6 +415,7 @@ private:
                     buffer_cache.PopAsyncFlushes();
                 }
             }
+            VideoCore::AsyncReadback::t_finished_reads_only = false;
             // Queries and operations keep their per-fence order.
             bool any_reusable_ops = false;
             for (Released& released : batch) {
@@ -463,9 +505,11 @@ private:
                 flushes.committed |= TextureFlushes;
             }
         }
-        bool check_buffers = true;
-        if constexpr (requires { buffer_cache.MayHaveUncommittedFlushes(); }) {
-            check_buffers = buffer_cache.MayHaveUncommittedFlushes();
+        bool check_buffers = !skip_buffer_half;
+        if (check_buffers) {
+            if constexpr (requires { buffer_cache.MayHaveUncommittedFlushes(); }) {
+                check_buffers = buffer_cache.MayHaveUncommittedFlushes();
+            }
         }
         if (check_buffers) {
             std::scoped_lock lock{buffer_cache.mutex};
@@ -565,6 +609,7 @@ private:
     std::atomic<bool> has_uncommitted_ops{false};
     std::condition_variable cv;
     bool fence_thread_waiting{}; ///< The fencing thread waits on cv for fences (guarded by guard)
+    std::function<void()> fence_thread_sleep_hook; ///< Tests only (guarded by guard)
 
     std::jthread fence_thread;
 

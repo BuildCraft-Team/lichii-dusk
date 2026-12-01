@@ -215,7 +215,7 @@ void RasterizerOpenGL::Clear(u32 layer_count) {
     SyncStencilTestState();
 
     std::scoped_lock lock{texture_cache.mutex};
-    texture_cache.UpdateRenderTargets(true);
+    texture_cache.UpdateRenderTargets(true, layer_count);
     state_tracker.BindFramebuffer(texture_cache.GetFramebuffer()->Handle());
     SyncViewport();
     if (regs.clear_control.use_scissor) {
@@ -433,6 +433,7 @@ void RasterizerOpenGL::DispatchCompute() {
     if (pipeline->UsesLocalMemory()) {
         program_manager.LocalMemoryWarmup();
     }
+    std::scoped_lock lock{buffer_cache.mutex, texture_cache.mutex};
     pipeline->SetEngine(kepler_compute, gpu_memory);
     pipeline->Configure();
     const auto& qmd{kepler_compute->launch_description};

@@ -1040,6 +1040,15 @@ json FrontWaitSpins(ToolState& state, const json& params) {
     return {{"spins", Split::FrontWaitSpins()}};
 }
 
+json RenderFollower(ToolState&, const json& params) {
+    auto& split = VideoCommon::GpuSplit::Get();
+    if (!split.RenderFollowerRunning()) {
+        throw std::runtime_error{"the GPU render follower is not running (EDEN_NX2_RENDER_FOLLOWER=1)"};
+    }
+    const bool previous = params.contains("on") ? split.SetRenderPosting(params.at("on").get<bool>())
+                                                : split.RenderPosting();
+    return {{"previous", previous}, {"on", split.RenderPosting()}};
+}
 json ReadMemory(ToolState& state, const json& params) {
     const u64 address = AddressParam(params, "address");
     const u64 size = ReadSize(params, address);
@@ -1259,6 +1268,7 @@ Handlers MakeHandlers(const std::shared_ptr<ToolState>& state) {
         {"speed_limit", handler(SpeedLimit)},
         {"host_timing", handler(HostTiming)},
         {"front_wait_spins", handler(FrontWaitSpins)},
+        {"render_follower", handler(RenderFollower)},
         {"read_memory", handler(ReadMemory)},
         {"search_memory", handler(SearchMemory)},
         {"read_gpu_memory", handler(ReadGpuMemory)},

@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cstring>
 
 #include "common/common_types.h"
 #include "common/fs/file.h"
@@ -426,6 +427,7 @@ protected:
         ProfileBase profile_base{};
         UserData data{};
         if (profile_manager.GetProfileBaseAndData(user_id, profile_base, data)) {
+            UseSwitch2Nickname(profile_base);
             ctx.WriteBuffer(data);
             IPC::ResponseBuilder rb{ctx, 16};
             rb.Push(ResultSuccess);
@@ -442,6 +444,7 @@ protected:
         LOG_DEBUG(Service_ACC, "called user_id=0x{}", user_id.RawString());
         ProfileBase profile_base{};
         if (profile_manager.GetProfileBase(user_id, profile_base)) {
+            UseSwitch2Nickname(profile_base);
             IPC::ResponseBuilder rb{ctx, 16};
             rb.Push(ResultSuccess);
             rb.PushRaw(profile_base);
@@ -449,6 +452,15 @@ protected:
             LOG_ERROR(Service_ACC, "Failed to get profile base for user=0x{}", user_id.RawString());
             IPC::ResponseBuilder rb{ctx, 2};
             rb.Push(ResultUnknown); // TODO(ogniK): Get actual error code
+        }
+    }
+
+    void UseSwitch2Nickname(ProfileBase& profile_base) const {
+        const auto nickname = Nextendo::Switch2Nickname(system.GetApplicationProcessProgramID(),
+                                                        user_id, profile_base.username.size());
+        if (nickname) {
+            profile_base.username.fill(0);
+            std::memcpy(profile_base.username.data(), nickname->data(), nickname->size());
         }
     }
 
@@ -1774,8 +1786,8 @@ namespace {
 
 class ScratchSystemAccount final : public Module::Interface {
 public:
-    ScratchSystemAccount(Core::System& system_, std::shared_ptr<ProfileManager> profile_manager)
-        : Interface{std::make_shared<Module>(), std::move(profile_manager), system_, "acc:su"} {
+    ScratchSystemAccount(Core::System& system_, std::shared_ptr<ProfileManager> profile_manager_)
+        : Interface{std::make_shared<Module>(), std::move(profile_manager_), system_, "acc:su"} {
         static const FunctionInfo functions[] = {
             {0, &Interface::GetUserCount, "GetUserCount"},
             {1, &Interface::GetUserExistence, "GetUserExistence"},

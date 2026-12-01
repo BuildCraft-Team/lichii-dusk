@@ -30,6 +30,7 @@
 #include "core/device_memory_manager.h"
 #include "core/memory.h"
 #include "core/tracked_page_generation.h"
+#include "video_core/nx2_fast_draw.h"
 #include "video_core/nx2_perf.h"
 
 namespace Core {
@@ -850,6 +851,15 @@ bool DeviceMemoryManager<Traits>::UpdatePagesCachedCountNoLock(DAddr addr, size_
     u64 touched_stripes = 0;
     const auto MarkRegionCaching = &DeviceMemoryManager<Traits>::DeviceMethods::MarkRegionCaching;
 
+    // A page that starts or stops being watched counts as a change to memory for fast draws
+    // (writes to unwatched pages tell no one), from before its count changes until its
+    // protection does.
+    bool watch_changed = false;
+    VideoCommon::Nx2FastDraw::BeginMemoryChange();
+    SCOPE_EXIT {
+        VideoCommon::Nx2FastDraw::EndMemoryChange(watch_changed);
+    };
+    std::atomic_thread_fence(std::memory_order_acquire);
     const size_t page_end = Common::DivCeil(addr + size, Memory::LICHII_PAGESIZE);
     size_t page = addr >> Memory::LICHII_PAGEBITS;
     if (page >= page_end) [[unlikely]] {
@@ -912,6 +922,7 @@ bool DeviceMemoryManager<Traits>::UpdatePagesCachedCountNoLock(DAddr addr, size_
             // Protected exclusively by ScopedCounterStripes (256 KiB = 64 bytes per stripe).
             const CounterType next = static_cast<CounterType>(count + static_cast<CounterType>(delta));
             count = next;
+            watch_changed |= next == (delta > 0 ? 1 : 0);
             if (delta > 0) {
                 // Any positive count update (including 1 -> 2 when a deferred -1 is in flight or
                 // two caches overlap on the page) must bump this vpage's tracked generation stripe
@@ -951,6 +962,18 @@ bool DeviceMemoryManager<Traits>::UpdatePagesCachedCountNoLock(DAddr addr, size_
         dmm_detail::t_touched_tracked_stripes |= touched_stripes;
     }
     return touched_stripes != 0;
+}
+
+template <typename Traits>
+bool DeviceMemoryManager<Traits>::IsRangeCached(DAddr addr, size_t size) const {
+    const size_t page_end = Common::DivCeil(addr + size, Memory::LICHII_PAGESIZE);
+    for (size_t page = addr >> Memory::LICHII_PAGEBITS; page != page_end; ++page) {
+        auto& count = const_cast<CounterType&>(cached_pages->at(page >> subentries_shift).Count(page));
+        if (std::atomic_ref<CounterType>(count).load(std::memory_order_acquire) == 0) {
+            return false;
+        }
+    }
+    return true;
 }
 
 template <typename Traits>

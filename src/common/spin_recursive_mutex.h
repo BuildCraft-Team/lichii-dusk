@@ -104,6 +104,10 @@ public:
         return true;
     }
 
+    [[nodiscard]] bool HeldByCurrentThread() const noexcept {
+        return owner.load(std::memory_order_relaxed) == FastThreadId();
+    }
+
     void unlock() {
         if (--depth != 0) {
             return;

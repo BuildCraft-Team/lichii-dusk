@@ -35,6 +35,7 @@ enum class EdenPath {
     IconsDir,       // Where Icons for Windows shortcuts are stored.
     StreamlineDir,  // Where the user-supplied NVIDIA Streamline loader is stored.
     FidelityFxDir,  // Where AMD's FidelityFX runtime (FSR 4) is downloaded.
+    FlyHighDir,     // Where FlyHigh frame generation keeps its model and kernel timings.
 };
 
 // migration/compat dirs
@@ -300,6 +301,9 @@ void SetEdenPath(EdenPath eden_path, const Path& new_path) {
 
 /**
  * Gets the path of the current user's %APPDATA% directory (%USERPROFILE%/AppData/Roaming).
+ *
+ * EDEN_APPDATA_ROAMING, if set to an absolute path, is used instead (tests keep their files away
+ * from the user's with it).
  *
  * @returns The path of the current user's %APPDATA% directory.
  */

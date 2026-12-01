@@ -10,6 +10,7 @@
 
 #include "common/assert.h"
 #include "common/logging.h"
+#include "video_core/gpu_split.h"
 #include "video_core/renderer_vulkan/descriptor_payload_growth.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
 #include "video_core/renderer_vulkan/vk_update_descriptor.h"
@@ -33,6 +34,7 @@ UpdateDescriptorQueue::UpdateDescriptorQueue(const Device& device_, size_t frame
 UpdateDescriptorQueue::~UpdateDescriptorQueue() = default;
 
 void UpdateDescriptorQueue::TickFrame() {
+    VideoCommon::GpuSplit::RenderOwned("UpdateDescriptorQueue::TickFrame");
     if (++frame_index >= FRAMES_IN_FLIGHT) {
         frame_index = 0;
     }

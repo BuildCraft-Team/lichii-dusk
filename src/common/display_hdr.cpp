@@ -112,7 +112,6 @@ void DisplayHdrMonitor::Watch(void* new_window) {
 
 void DisplayHdrMonitor::Run(std::stop_token stop) {
     Common::SetCurrentThreadName("DisplayHdrMon");
-    Microsoft::WRL::ComPtr<IDXGIFactory1> factory;
     std::mutex wait_mutex;
     std::condition_variable_any wake;
     HWND last_window = nullptr;
@@ -126,19 +125,17 @@ void DisplayHdrMonitor::Run(std::stop_token stop) {
         if (stop.stop_requested()) {
             break;
         }
-        const bool factory_stale = !factory || !factory->IsCurrent();
         const HWND cur_window = static_cast<HWND>(window.load());
         const HMONITOR cur_monitor =
             cur_window != nullptr ? MonitorFromWindow(cur_window, MONITOR_DEFAULTTONULL) : nullptr;
-        if (!factory_stale && cur_window == last_window && cur_monitor == last_monitor &&
-            ++ticks_since_query < 5) {
+        if (cur_window == last_window && cur_monitor == last_monitor && ++ticks_since_query < 5) {
             continue;
         }
-        if (factory_stale) {
-            factory.Reset();
-            if (FAILED(CreateDXGIFactory1(IID_PPV_ARGS(&factory)))) {
-                continue;
-            }
+        // A factory kept between reads outlived the module holding its vtable once emulation
+        // stopped, and IsCurrent crashed.
+        Microsoft::WRL::ComPtr<IDXGIFactory1> factory;
+        if (FAILED(CreateDXGIFactory1(IID_PPV_ARGS(&factory)))) {
+            continue;
         }
         last_window = cur_window;
         last_monitor = cur_monitor;
