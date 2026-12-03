@@ -12,6 +12,7 @@ layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
 
 layout(binding = 0) uniform sampler2D CurrentFrame;
 layout(binding = 1, rgba8) uniform image2D Anchor; // rgb: the colour, a: frames kept / 255
+layout(binding = 2, r8) uniform writeonly image2D StaticMask; // 1.0 when static, 0.0 otherwise
 
 layout(push_constant) uniform PushConstants {
     ivec2 size;
@@ -20,6 +21,8 @@ layout(push_constant) uniform PushConstants {
 
 // Mean absolute RGB difference under which a pixel still has its colour.
 const float STILL_THRESHOLD = 0.008;
+// Pixels that kept their colour for this many frames (the HUD, still scenery) stay in place.
+const float STATIC_FRAMES = 4.0;
 
 void main() {
     const ivec2 p = ivec2(gl_GlobalInvocationID.xy);
@@ -34,4 +37,6 @@ void main() {
         anchor = vec4(current, 0.0);
     }
     imageStore(Anchor, p, anchor);
+    const float is_static = anchor.a * 255.0 >= STATIC_FRAMES - 0.5 ? 1.0 : 0.0;
+    imageStore(StaticMask, p, vec4(is_static, 0.0, 0.0, 0.0));
 }

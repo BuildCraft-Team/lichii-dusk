@@ -334,6 +334,7 @@ void FrameGen::Process(const Device& device, Frame* frame, VkFormat format,
         // warm-up starts over on resume as after a rebuild (count 0 re-primes the optical flow
         // history), so the first generated frame is made from fresh frames, never from one held
         // since before the pause.
+        game_inputs.ClearPending();
         frame_count = 0;
         warm_streak = 0;
         pacer.NoteGenerated(0);
@@ -350,13 +351,13 @@ void FrameGen::Process(const Device& device, Frame* frame, VkFormat format,
 
     const bool use_optical_flow = type == Settings::FrameGenType::OpticalFlow;
     // Optical flow follows the game's motion vectors and depth while its upscaler ran within the
-    // last few presents (a capture can land a present early or late), and searches for motion
+    // last few presents (ring-buffered FIFO matches FRAMES_AHEAD=2), and searches for motion
     // otherwise (menus, movies, loads). Either switch, and the upscaler's own restart (a cut, a
     // load), start the warm-up again: nothing is generated across them.
     std::optional<OpticalFlowGameMotion> game;
     {
         constexpr u32 GAME_MOTION_HOLD = 4;
-        const FrameGenGameInputs::Capture capture = game_inputs.Latest();
+        const FrameGenGameInputs::Capture capture = game_inputs.PopForPresent();
         const bool fresh = capture.sequence != game_sequence;
         game_sequence = capture.sequence;
         presents_without_capture =
@@ -371,6 +372,7 @@ void FrameGen::Process(const Device& device, Frame* frame, VkFormat format,
                 .motion_scale = capture.motion_scale,
                 .screen = screen.rect,
                 .crop = screen.crop,
+                .depth_inverted = capture.depth_inverted,
             };
         }
         if (game.has_value() != game_motion || (game && fresh && capture.reset)) {

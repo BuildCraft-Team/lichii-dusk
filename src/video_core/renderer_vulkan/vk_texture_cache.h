@@ -333,6 +333,12 @@ public:
     f32 upscale_interval_ms = 1000.0f / 30.0f;
     /// The Duskbloods' motion vectors and depth, kept for frame generation (FrameGenGameInputs).
     FrameGenGameInputs frame_gen_inputs;
+    /// Observed depth polarity from the draw that wrote the velocity/depth targets (nullopt: use
+    /// the depth format heuristic). Set by RasterizerVulkan::AccelerateTemporalUpscale.
+    std::optional<bool> frame_gen_depth_reversed;
+    void SetFrameGenDepthReversed(std::optional<bool> reversed) noexcept {
+        frame_gen_depth_reversed = reversed;
+    }
     /// Copies an evaluation's motion vectors and depth (render_size of them) into
     /// frame_gen_inputs.
     void CaptureFrameGenInputs(ImageView& motion_vectors, ImageView& depth,

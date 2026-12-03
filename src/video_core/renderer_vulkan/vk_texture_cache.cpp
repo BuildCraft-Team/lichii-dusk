@@ -2083,34 +2083,47 @@ void TextureCacheRuntime::CaptureFrameGenInputs(ImageView& motion_vectors, Image
                                                 std::array<u32, 2> render_size,
                                                 std::array<f32, 2> motion_scale,
                                                 std::array<u32, 2> max_render_size, bool reset) {
-    // Reversed D32 depth (The Duskbloods); the copy keeps the game's depth format.
-    if ((depth.format != PixelFormat::D32_FLOAT && depth.format != PixelFormat::D32_FLOAT_S8_UINT) ||
+    const Image* const backing_depth = depth.BackingImage();
+    const PixelFormat depth_pixel_format =
+        backing_depth ? backing_depth->info.format : depth.format;
+    const auto warn_once = [](const char* reason, PixelFormat depth_fmt, PixelFormat motion_fmt,
+                              VkFormat host_fmt) {
+        static bool logged{};
+        if (!std::exchange(logged, true)) {
+            LOG_WARNING(Render_Vulkan,
+                        "Frame generation skipped game motion/depth ({}): guest depth {}, host "
+                        "VkFormat {}, motion {}; falling back to luma search",
+                        reason, static_cast<u32>(depth_fmt), static_cast<u32>(host_fmt),
+                        static_cast<u32>(motion_fmt));
+        }
+    };
+    if (!VideoCommon::DlssContract::IsUpscalerDepthFormat(depth_pixel_format) ||
         motion_vectors.format != PixelFormat::R16G16_FLOAT || render_size[0] == 0 ||
         render_size[1] == 0) {
+        warn_once("unsupported format or empty render size", depth_pixel_format,
+                  motion_vectors.format, VK_FORMAT_UNDEFINED);
         return;
     }
     FrameGenGameInputs& inputs = frame_gen_inputs;
     const VkFormat depth_format =
-        MaxwellToVK::SurfaceFormat(device, FormatType::Optimal, false, depth.format).format;
+        MaxwellToVK::SurfaceFormat(device, FormatType::Optimal, false, depth_pixel_format).format;
     const VkExtent2D size{render_size[0], render_size[1]};
     const VkExtent2D capacity{(std::max)(max_render_size[0], size.width),
                               (std::max)(max_render_size[1], size.height)};
-    const bool fresh = !inputs.motion_image || inputs.depth_format != depth_format ||
-                       capacity.width > inputs.capacity.width ||
-                       capacity.height > inputs.capacity.height;
-    if (fresh) {
+    const bool recreate = !inputs.slots[0].motion_image || inputs.depth_format != depth_format ||
+                          capacity.width > inputs.capacity.width ||
+                          capacity.height > inputs.capacity.height;
+    if (recreate) {
+        constexpr VkFormatFeatureFlags REQUIRED_FEATURES =
+            VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT | VK_FORMAT_FEATURE_TRANSFER_DST_BIT;
         if ((device.GetPhysical().GetFormatProperties(depth_format).optimalTilingFeatures &
-             VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT) == 0) {
-            static bool logged{};
-            if (!std::exchange(logged, true)) {
-                LOG_WARNING(Render_Vulkan, "Frame generation can't sample depth format {}; it "
-                                           "searches for motion instead of the game's",
-                            static_cast<u32>(depth_format));
-            }
+             REQUIRED_FEATURES) != REQUIRED_FEATURES) {
+            warn_once("depth format lacks SAMPLED/TRANSFER_DST", depth_pixel_format,
+                      motion_vectors.format, depth_format);
             return;
         }
-        if (inputs.motion_image) {
-            scheduler.Finish(); // frame generation may still read the old copies
+        if (inputs.slots[0].motion_image) {
+            scheduler.Finish(); // frame generation may still read the old ring slots
         }
         const auto create = [&](VkFormat format) {
             return memory_allocator.CreateImage(VkImageCreateInfo{
@@ -2149,19 +2162,49 @@ void TextureCacheRuntime::CaptureFrameGenInputs(ImageView& motion_vectors, Image
                 },
             });
         };
-        vk::Image motion_image = create(VK_FORMAT_R16G16_SFLOAT);
-        vk::ImageView motion_view =
-            view_of(motion_image, VK_FORMAT_R16G16_SFLOAT, VK_IMAGE_ASPECT_COLOR_BIT);
-        vk::Image depth_image = create(depth_format);
-        vk::ImageView depth_view = view_of(depth_image, depth_format, VK_IMAGE_ASPECT_DEPTH_BIT);
+        std::array<FrameGenGameInputs::Slot, FrameGenGameInputs::RING_SIZE> new_slots;
+        for (auto& slot : new_slots) {
+            slot.motion_image = create(VK_FORMAT_R16G16_SFLOAT);
+            slot.motion_view =
+                view_of(slot.motion_image, VK_FORMAT_R16G16_SFLOAT, VK_IMAGE_ASPECT_COLOR_BIT);
+            slot.depth_image = create(depth_format);
+            slot.depth_view = view_of(slot.depth_image, depth_format, VK_IMAGE_ASPECT_DEPTH_BIT);
+            slot.initialized = false;
+        }
         std::scoped_lock lock{inputs.mutex};
-        inputs.motion_view = std::move(motion_view);
-        inputs.motion_image = std::move(motion_image);
-        inputs.depth_view = std::move(depth_view);
-        inputs.depth_image = std::move(depth_image);
+        inputs.slots = std::move(new_slots);
+        inputs.write_cursor = 0;
+        inputs.read_cursor = 0;
+        inputs.last_popped = {};
         inputs.depth_format = depth_format;
         inputs.capacity = capacity;
     }
+
+    const bool depth_inverted = frame_gen_depth_reversed.value_or(
+        depth_pixel_format == PixelFormat::D32_FLOAT ||
+        depth_pixel_format == PixelFormat::D32_FLOAT_S8_UINT);
+    {
+        static VkFormat logged_format{VK_FORMAT_UNDEFINED};
+        static bool logged_polarity{};
+        static bool logged_once{};
+        if (!logged_once || logged_format != depth_format || logged_polarity != depth_inverted) {
+            logged_once = true;
+            logged_format = depth_format;
+            logged_polarity = depth_inverted;
+            LOG_INFO(Render_Vulkan,
+                     "Frame generation game inputs ready: {}x{} (capacity {}x{}, {} ring slots), "
+                     "guest depth {} (VkFormat {}), reversed_z={} ({})",
+                     size.width, size.height, capacity.width, capacity.height,
+                     FrameGenGameInputs::RING_SIZE, static_cast<u32>(depth_pixel_format),
+                     static_cast<u32>(depth_format), depth_inverted,
+                     frame_gen_depth_reversed ? "from draws" : "from format");
+        }
+    }
+
+    const size_t slot_index = inputs.write_cursor % FrameGenGameInputs::RING_SIZE;
+    FrameGenGameInputs::Slot& slot = inputs.slots[slot_index];
+    const bool slot_fresh = !slot.initialized;
+    slot.initialized = true;
 
     scheduler.RequestOutsideRenderPassOperationContext();
     scheduler.Record([source_motion = motion_vectors.ImageHandle(),
@@ -2170,9 +2213,9 @@ void TextureCacheRuntime::CaptureFrameGenInputs(ImageView& motion_vectors, Image
                       source_depth = depth.ImageHandle(),
                       depth_mip = static_cast<u32>(depth.range.base.level),
                       depth_layer = static_cast<u32>(depth.range.base.layer),
-                      depth_aspects = ImageAspectMask(depth.format),
-                      motion_copy = *inputs.motion_image, depth_copy = *inputs.depth_image,
-                      fresh, size](vk::CommandBuffer cmdbuf) {
+                      depth_aspects = ImageAspectMask(depth_pixel_format),
+                      motion_copy = *slot.motion_image, depth_copy = *slot.depth_image,
+                      slot_fresh, size](vk::CommandBuffer cmdbuf) {
         constexpr VkAccessFlags WRITES =
             VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT |
             VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
@@ -2198,8 +2241,9 @@ void TextureCacheRuntime::CaptureFrameGenInputs(ImageView& motion_vectors, Image
                 },
             };
         };
-        // The game's targets stay in GENERAL; frame generation reads the copies.
-        const VkImageLayout copy_layout = fresh ? VK_IMAGE_LAYOUT_UNDEFINED : VK_IMAGE_LAYOUT_GENERAL;
+        // The game's targets stay in GENERAL; frame generation reads this ring slot's copies.
+        const VkImageLayout copy_layout =
+            slot_fresh ? VK_IMAGE_LAYOUT_UNDEFINED : VK_IMAGE_LAYOUT_GENERAL;
         const std::array before{
             barrier(source_motion, VK_IMAGE_ASPECT_COLOR_BIT, motion_mip, motion_layer, WRITES,
                     VK_ACCESS_TRANSFER_READ_BIT, VK_IMAGE_LAYOUT_GENERAL),
@@ -2234,9 +2278,11 @@ void TextureCacheRuntime::CaptureFrameGenInputs(ImageView& motion_vectors, Image
         cmdbuf.CopyImage(source_motion, VK_IMAGE_LAYOUT_GENERAL, motion_copy,
                          VK_IMAGE_LAYOUT_GENERAL,
                          region(VK_IMAGE_ASPECT_COLOR_BIT, motion_mip, motion_layer));
+        // Copy all packed depth/stencil aspects together to satisfy Vulkan copy rules and keep
+        // fast raw-tile copies across NVIDIA/AMD/Intel; depth_view samples only DEPTH_BIT.
         cmdbuf.CopyImage(source_depth, VK_IMAGE_LAYOUT_GENERAL, depth_copy,
                          VK_IMAGE_LAYOUT_GENERAL,
-                         region(VK_IMAGE_ASPECT_DEPTH_BIT, depth_mip, depth_layer));
+                         region(depth_aspects, depth_mip, depth_layer));
         const std::array after{
             barrier(source_motion, VK_IMAGE_ASPECT_COLOR_BIT, motion_mip, motion_layer,
                     VK_ACCESS_TRANSFER_READ_BIT, VK_ACCESS_SHADER_READ_BIT | WRITES,
@@ -2256,14 +2302,21 @@ void TextureCacheRuntime::CaptureFrameGenInputs(ImageView& motion_vectors, Image
     });
 
     std::scoped_lock lock{inputs.mutex};
-    inputs.latest = FrameGenGameInputs::Capture{
-        .motion = *inputs.motion_view,
-        .depth = *inputs.depth_view,
+    const u64 next_seq = inputs.write_cursor + 1;
+    slot.capture = FrameGenGameInputs::Capture{
+        .motion = *slot.motion_view,
+        .depth = *slot.depth_view,
         .render_size = size,
         .motion_scale = motion_scale,
-        .sequence = inputs.latest.sequence + 1,
+        .sequence = next_seq,
+        .depth_inverted = depth_inverted,
         .reset = reset,
     };
+    inputs.write_cursor = next_seq;
+    if (inputs.write_cursor - inputs.read_cursor > FrameGenGameInputs::RING_SIZE) {
+        inputs.read_cursor = inputs.write_cursor - FrameGenGameInputs::RING_SIZE;
+        inputs.slots[inputs.read_cursor % FrameGenGameInputs::RING_SIZE].capture.reset = true;
+    }
 }
 
 bool TextureCacheRuntime::UpscaleWithFsr3(Framebuffer* dst_framebuffer, ImageView& input_color,

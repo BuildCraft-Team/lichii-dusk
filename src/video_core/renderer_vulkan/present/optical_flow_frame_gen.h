@@ -22,13 +22,14 @@ class Scheduler;
 /// presented frame.
 struct OpticalFlowGameMotion {
     VkImageView motion{}; ///< R16G16_SFLOAT; the region [0, render_size) holds the vectors
-    VkImageView depth{};  ///< Reversed depth (larger is nearer)
+    VkImageView depth{};  ///< Guest depth aspect (polarity via depth_inverted)
     VkExtent2D render_size{};
     /// Turns a motion vector into a UV offset to the previous frame.
     std::array<f32, 2> motion_scale{};
     VkRect2D screen{};    ///< In the presented frame's pixels
     /// The part of the game's image shown there: left, top, right, bottom in its UV.
     std::array<f32, 4> crop{};
+    bool depth_inverted{true}; ///< True when larger depth is nearer (reversed Z)
 };
 
 /// Frame generation from the frames alone or with the game's motion. Without it, coarse-to-fine
@@ -138,9 +139,12 @@ private:
     vk::ImageView m_splat_key_view;
     vk::Image m_splat_motion;
     vk::ImageView m_splat_motion_view;
-    /// Per pixel, the colour it keeps and for how many frames (frame_gen_static.comp).
+    /// Per pixel, the colour it keeps and for how many frames (frame_gen_static.comp), plus its
+    /// compact 1-byte static flag read by frame_gen_interpolation.comp.
     vk::Image m_static_anchor;
     vk::ImageView m_static_anchor_view;
+    vk::Image m_static_mask;
+    vk::ImageView m_static_mask_view;
 
     bool m_initialized{};
     bool m_has_history{};

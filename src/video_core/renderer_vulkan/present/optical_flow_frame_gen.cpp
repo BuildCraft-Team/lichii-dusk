@@ -178,6 +178,7 @@ struct GameMotionPushConstants {
     s32 height;
     s32 render_width;
     s32 render_height;
+    s32 depth_inverted;
 };
 
 struct SplatPushConstants {
@@ -331,7 +332,7 @@ constexpr std::array INTERP_BINDINGS{SAMPLED, SAMPLED, SAMPLED, STORAGE, STORAGE
                                      SAMPLED, SAMPLED, SAMPLED, SAMPLED};
 constexpr std::array GAME_MOTION_BINDINGS{SAMPLED, SAMPLED, STORAGE, STORAGE};
 constexpr std::array SPLAT_BINDINGS{SAMPLED, SAMPLED, STORAGE, STORAGE};
-constexpr std::array STATIC_BINDINGS{SAMPLED, STORAGE};
+constexpr std::array STATIC_BINDINGS{SAMPLED, STORAGE, STORAGE};
 
 } // Anonymous namespace
 
@@ -405,6 +406,8 @@ void OpticalFlowFrameGen::CreateResources(const Device& device) {
     m_static_anchor = CreateWrappedImage(m_allocator, m_extent, VK_FORMAT_R8G8B8A8_UNORM);
     m_static_anchor_view =
         CreateWrappedImageView(device, m_static_anchor, VK_FORMAT_R8G8B8A8_UNORM);
+    m_static_mask = CreateWrappedImage(m_allocator, m_extent, VK_FORMAT_R8_UNORM);
+    m_static_mask_view = CreateWrappedImageView(device, m_static_mask, VK_FORMAT_R8_UNORM);
 
     constexpr u32 SETS = 2 * 2 * FLOW_LEVELS;
     const std::array pool_sizes{
@@ -475,7 +478,7 @@ void OpticalFlowFrameGen::EnsureDescriptorAllocators(const Device& device, Sched
     allocator(m_interp, 7, 2);
     allocator(m_game_pass, 2, 2);
     allocator(m_splat, 2, 2);
-    allocator(m_static, 1, 1);
+    allocator(m_static, 1, 2);
 }
 
 void OpticalFlowFrameGen::WriteFlowDescriptors(const Device& device) {
@@ -541,11 +544,11 @@ VkDescriptorSet OpticalFlowFrameGen::WriteStaticSet(const Device& device) {
     SetWriter writer{m_static.allocator.Commit()};
     writer.Sampled(*m_nearest_sampler, *m_current_view);
     writer.Storage(*m_static_anchor_view);
+    writer.Storage(*m_static_mask_view);
     return writer.Write(device);
 }
 
 void OpticalFlowFrameGen::RecordFlow(vk::CommandBuffer cmdbuf, u32 parity, bool search) const {
-    ComputeToComputeBarrier(cmdbuf);
     cmdbuf.BindPipeline(VK_PIPELINE_BIND_POINT_COMPUTE, *m_downsample_pipeline);
     for (size_t level = 0; level < FLOW_LEVELS; ++level) {
         const VkExtent2D extent = m_levels[level].extent;
@@ -584,8 +587,9 @@ void OpticalFlowFrameGen::RecordFlow(vk::CommandBuffer cmdbuf, u32 parity, bool 
 
 void OpticalFlowFrameGen::RecordStatic(vk::CommandBuffer cmdbuf, VkDescriptorSet set,
                                        bool reset) const {
-    // The last generated frames read the counts.
-    ComputeToComputeBarrier(cmdbuf);
+    // Dispatched alongside motion estimation with no intermediate barrier: both only read
+    // m_current_image (or game inputs) and write disjoint outputs, synchronized together at the
+    // end of record_motion before Generate reads them.
     cmdbuf.BindPipeline(VK_PIPELINE_BIND_POINT_COMPUTE, *m_static.pipeline);
     cmdbuf.BindDescriptorSets(VK_PIPELINE_BIND_POINT_COMPUTE, *m_static.pipeline_layout, 0, set,
                               {});
@@ -596,7 +600,6 @@ void OpticalFlowFrameGen::RecordStatic(vk::CommandBuffer cmdbuf, VkDescriptorSet
                              .reset = reset ? 1 : 0,
                          });
     cmdbuf.Dispatch(GroupCount(m_extent.width), GroupCount(m_extent.height), 1);
-    ComputeToComputeBarrier(cmdbuf);
 }
 
 void OpticalFlowFrameGen::Process(const Device& device, Scheduler& scheduler, VkImage current_frame,
@@ -638,6 +641,7 @@ void OpticalFlowFrameGen::Process(const Device& device, Scheduler& scheduler, Vk
             .height = static_cast<s32>(motion_extent.height),
             .render_width = static_cast<s32>(game->render_size.width),
             .render_height = static_cast<s32>(game->render_size.height),
+            .depth_inverted = game->depth_inverted ? 1 : 0,
         };
     }
     // The motion: from the game's vectors and depth, or searched for in the luma pyramid.
@@ -647,8 +651,6 @@ void OpticalFlowFrameGen::Process(const Device& device, Scheduler& scheduler, Vk
             RecordFlow(cmdbuf, parity, search);
             return;
         }
-        // The last generated frames read the motion and depth images.
-        ComputeToComputeBarrier(cmdbuf);
         cmdbuf.BindPipeline(VK_PIPELINE_BIND_POINT_COMPUTE, *m_game_pass.pipeline);
         cmdbuf.BindDescriptorSets(VK_PIPELINE_BIND_POINT_COMPUTE,
                                   *m_game_pass.pipeline_layout, 0, game_set, {});
@@ -680,6 +682,7 @@ void OpticalFlowFrameGen::Process(const Device& device, Scheduler& scheduler, Vk
             discard(m_splat_key);
             discard(m_splat_motion);
             discard(m_static_anchor);
+            discard(m_static_mask);
             cmdbuf.PipelineBarrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT |
                                        VK_PIPELINE_STAGE_TRANSFER_BIT,
                                    VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, {}, {}, barriers);
@@ -697,6 +700,9 @@ void OpticalFlowFrameGen::Process(const Device& device, Scheduler& scheduler, Vk
     scheduler.Record([this, current_frame, static_set, record_motion](vk::CommandBuffer cmdbuf) {
         CopyImageToImage(cmdbuf, *m_current_image, *m_history_image, m_extent);
         CopyImageToImage(cmdbuf, current_frame, *m_current_image, m_extent);
+        // Ensure prior generated frames finished reading static mask, motion, and depth before
+        // overwriting them; RecordStatic and record_motion then run concurrently.
+        ComputeToComputeBarrier(cmdbuf);
         RecordStatic(cmdbuf, static_set, false);
         record_motion(cmdbuf, true);
     });
@@ -723,7 +729,7 @@ void OpticalFlowFrameGen::Generate(const Device& device, Scheduler& scheduler, V
     interp.Sampled(*m_nearest_sampler, *m_splat_motion_view);
     interp.Sampled(*m_nearest_sampler, current_depth);
     interp.Sampled(*m_nearest_sampler, previous_depth);
-    interp.Sampled(*m_nearest_sampler, *m_static_anchor_view);
+    interp.Sampled(*m_nearest_sampler, *m_static_mask_view);
     const VkDescriptorSet interp_set = interp.Write(device);
 
     VkDescriptorSet splat_set = VK_NULL_HANDLE;

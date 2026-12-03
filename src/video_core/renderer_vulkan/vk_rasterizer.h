@@ -1052,6 +1052,7 @@ private:
         Tegra::Engines::Maxwell3D::Regs::Zeta zeta{};
         Tegra::Engines::Maxwell3D::Regs::ZetaSize zeta_size{};
         Tegra::Texture::MsaaMode msaa{};
+        std::optional<bool> depth_reversed;
         bool fresh{}; ///< drawn since the last take
         bool scanned_valid{};
         u64 scanned_rt_serial{};
