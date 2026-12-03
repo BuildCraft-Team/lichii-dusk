@@ -1601,6 +1601,16 @@ bool Device::GetSuitability(bool requires_swapchain) {
         extensions.robustness_2 = false;
     }
 
+#if defined(_WIN32) && defined(HAS_FLYHIGH)
+    // FlyHigh frame generation shares frames with its own Vulkan device through NT handles.
+    // flyhigh_frame_gen.cpp takes "supported" as "enabled": keep both conditions the same.
+    if (supported_extensions.contains(VK_KHR_EXTERNAL_MEMORY_WIN32_EXTENSION_NAME) &&
+        supported_extensions.contains(VK_KHR_EXTERNAL_SEMAPHORE_WIN32_EXTENSION_NAME)) {
+        loaded_extensions.insert(VK_KHR_EXTERNAL_MEMORY_WIN32_EXTENSION_NAME);
+        loaded_extensions.insert(VK_KHR_EXTERNAL_SEMAPHORE_WIN32_EXTENSION_NAME);
+    }
+#endif
+
 #ifdef EGLANTINE_STREAMLINE
     // The extensions NVIDIA's DLSS asks for, where the device has them all.
     if (Streamline::WantsDevice()) {

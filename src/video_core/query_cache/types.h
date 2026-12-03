@@ -11,16 +11,14 @@
 namespace VideoCommon {
 
 /// Whether fence-flagged payload reports stay synchronized (written inside SignalFence)
-/// instead of waiting for an asynchronous host fence completion.
+/// instead of waiting for an asynchronous host fence completion. Off by default, as upstream:
+/// releasing them before the host GPU work finished let The Duskbloods read unfinished results
+/// (texture blinking on GPU accuracy Low). EDEN_NX2_SYNC_PAYLOAD_RELEASES=1 opts back in.
 [[nodiscard]] inline bool SyncPayloadReleasesEnabled() {
-    static const int sync_releases_switch = [] {
+    static const bool sync_releases = [] {
         const char* value = std::getenv("EDEN_NX2_SYNC_PAYLOAD_RELEASES");
-        return value == nullptr || value[0] == '\0' ? -1 : (value[0] != '0' ? 1 : 0);
+        return value != nullptr && value[0] != '\0' && value[0] != '0';
     }();
-    const bool sync_releases =
-        sync_releases_switch == 1 ||
-        (sync_releases_switch == -1 &&
-         Settings::GetCurrentProgramID() == 0x0400D1D02399A000ULL);
     return sync_releases && (Settings::IsGPUFenceBehaviorDefault()
                                  ? !Settings::IsGPULevelHigh()
                                  : !Settings::IsGPUFenceBehaviorBalanced() &&

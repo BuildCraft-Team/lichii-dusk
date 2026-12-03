@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cstdlib>
 #include <numbers>
 #include <optional>
 #ifdef __linux__
@@ -942,7 +943,9 @@ void SDLDriver::PumpEvents() {
         return;
     }
 #ifdef HAVE_SWITCH2_BLE
-    switch2_ble->Pump();
+    if (switch2_ble) {
+        switch2_ble->Pump();
+    }
 #endif
     SDL_PumpEvents();
     const auto now = std::chrono::steady_clock::now();
@@ -1129,7 +1132,14 @@ SDLDriver::SDLDriver(std::string input_engine_) : InputEngine(std::move(input_en
         SDL_free(joysticks);
     }
 #ifdef HAVE_SWITCH2_BLE
-    switch2_ble = std::make_unique<Switch2Ble>();
+    // EDEN_NX2_SWITCH2_BLE=0: no Bluetooth LE scan for Switch 2 controllers (a buggy Bluetooth
+    // driver); USB ones still work through SDL.
+    const char* const ble = std::getenv("EDEN_NX2_SWITCH2_BLE");
+    if (ble == nullptr || ble[0] != '0') {
+        switch2_ble = std::make_unique<Switch2Ble>();
+    } else {
+        LOG_INFO(Input, "Switch 2 controller Bluetooth LE scan off (EDEN_NX2_SWITCH2_BLE=0)");
+    }
 #endif
 }
 

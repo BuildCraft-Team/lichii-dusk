@@ -467,10 +467,10 @@ void QueryCacheBase<Traits>::CounterReport(GPUVAddr addr, QueryType counter_type
                                         static_cast<u32>(cur_addr & Core::DEVICE_PAGEMASK));
     };
     const u64 report_size = has_timestamp ? 16 : 4;
-    // #1099 (#337 perf regression): a fence-flagged payload release writes a constant, so at low
-    // accuracy with Default fences it stays synchronized as before #337: its fence may be skipped
-    // and the query freed at once. Only reports of GPU counters wait for their fence to run. A
-    // release over a report still pending waits too, so the older report can't land after it.
+    // #1099: with EDEN_NX2_SYNC_PAYLOAD_RELEASES=1 (off by default, as upstream), a fence-flagged
+    // payload release at low accuracy with Default fences is written inside SignalFence and its
+    // query freed at once. Off, it waits for its fence like any report. A release over a report
+    // still pending always waits, so the older report can't land after it.
     const bool is_synced = !posted && SyncPayloadReleasesEnabled() && is_fence &&
                            counter_type == QueryType::Payload &&
                            !HoldsQueries(cpu_addr, report_size);

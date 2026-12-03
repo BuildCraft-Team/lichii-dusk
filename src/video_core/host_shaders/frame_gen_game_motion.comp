@@ -1,0 +1,66 @@
+// SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+#version 460 core
+
+// Frame generation motion from the game's own motion vectors and depth (The Duskbloods' DLSS
+// inputs) instead of the luma block search: per pixel of the motion image (half the presented
+// frame), the motion to the previous frame in this image's pixels and the depth there.
+
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(binding = 0) uniform sampler2D GameMotion; // the region [0, render_size) holds the vectors
+layout(binding = 1) uniform sampler2D GameDepth;  // guest depth (polarity via depth_inverted)
+layout(binding = 2, rg16f) uniform writeonly image2D OutMotion;
+layout(binding = 3, r32f) uniform writeonly image2D OutDepth; // normalized nearness: larger = nearer
+
+layout(push_constant) uniform PushConstants {
+    vec2 screen_offset; // where the game's image lies, in this image's pixels
+    vec2 screen_size;
+    vec2 crop_origin;   // the part of the game's image shown there, in its UV (negative extent
+    vec2 crop_extent;   // when flipped)
+    vec2 motion_scale;  // turns a motion vector into a UV offset to the previous frame
+    ivec2 size;
+    ivec2 render_size;
+    int depth_inverted; // 1 = reversed Z (larger is nearer), 0 = standard Z (smaller is nearer)
+};
+
+float SampleNearness(ivec2 at) {
+    const float raw = texelFetch(GameDepth, at, 0).r;
+    return clamp(depth_inverted != 0 ? raw : (1.0 - raw), 0.0, 1.0);
+}
+
+void main() {
+    const ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(p, size))) {
+        return;
+    }
+    const vec2 on_screen = (vec2(p) + 0.5 - screen_offset) / screen_size;
+    if (any(lessThan(on_screen, vec2(0.0))) || any(greaterThan(on_screen, vec2(1.0)))) {
+        // The bars around the game's image never move.
+        imageStore(OutMotion, p, vec4(0.0));
+        imageStore(OutDepth, p, vec4(0.0));
+        return;
+    }
+    const vec2 game_uv = crop_origin + on_screen * crop_extent;
+    const ivec2 last = render_size - 1;
+    const ivec2 centre = clamp(ivec2(game_uv * vec2(render_size)), ivec2(0), last);
+
+    // The nearest surface around wins, so silhouettes move with the object in front instead of
+    // carrying the background behind it along their edge.
+    ivec2 nearest = centre;
+    float nearest_depth = -1.0;
+    for (int y = -1; y <= 1; ++y) {
+        for (int x = -1; x <= 1; ++x) {
+            const ivec2 at = clamp(centre + ivec2(x, y), ivec2(0), last);
+            const float depth = SampleNearness(at);
+            if (depth > nearest_depth) {
+                nearest_depth = depth;
+                nearest = at;
+            }
+        }
+    }
+    const vec2 uv_motion = texelFetch(GameMotion, nearest, 0).rg * motion_scale;
+    imageStore(OutMotion, p, vec4(uv_motion / crop_extent * screen_size, 0.0, 0.0));
+    imageStore(OutDepth, p, vec4(max(nearest_depth, 0.0)));
+}

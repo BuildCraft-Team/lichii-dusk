@@ -378,32 +378,32 @@ void NvidiaDlssPanel::Refresh() {
                         : Tr("DLSS Frame Generation's files are present.");
     }
 
-    QString status;
+    QString status_text;
     QString button;
     if (has_streamline && has_model) {
-        status =
+        status_text =
             Tr("Ready. Found %1 and %2. DLSS and the settings below apply only "
                "when a game uses its own DLSS. While DLSS runs, the status bar shows DLSS, "
                "its mode and its preset.")
                 .arg(Named(QStringLiteral("NVIDIA Streamline"), files.interposer_version), dlss);
         button = Tr("Download Frame Generation files from NVIDIA");
     } else if (has_model) {
-        status = Tr("Files needed: %1. %2 will be used. Until then, games use AMD FSR "
+        status_text = Tr("Files needed: %1. %2 will be used. Until then, games use AMD FSR "
                     "3.1.")
                      .arg(streamline, dlss);
         button = has_frame_gen ? Tr("Download from NVIDIA (1 MB)") : Tr("Download from NVIDIA");
     } else if (has_streamline) {
-        status = Tr("One file needed: NVIDIA DLSS (nvngx_dlss.dll). Until then, games use "
+        status_text = Tr("One file needed: NVIDIA DLSS (nvngx_dlss.dll). Until then, games use "
                     "AMD FSR 3.1.");
         button = has_frame_gen ? Tr("Download from NVIDIA (31 MB)") : Tr("Download from NVIDIA");
     } else {
-        status = Tr("NVIDIA's files needed: %1 and DLSS (nvngx_dlss.dll). Until then, "
+        status_text = Tr("NVIDIA's files needed: %1 and DLSS (nvngx_dlss.dll). Until then, "
                     "games use AMD FSR 3.1.")
                      .arg(streamline);
         button = has_frame_gen ? Tr("Download from NVIDIA (32 MB)") : Tr("Download from NVIDIA");
     }
     if (!frame_gen.isEmpty()) {
-        status += QStringLiteral(" ") + frame_gen;
+        status_text += QStringLiteral(" ") + frame_gen;
     }
     const bool ready = has_streamline && has_model;
     const auto tone =
@@ -413,7 +413,8 @@ void NvidiaDlssPanel::Refresh() {
         : ready        ? Tr("Installed · DLSS runtime available")
                        : Tr("NVIDIA DLSS runtime missing.");
     this->status->SetMessage(
-        summary, tone, status + QLatin1Char('\n') + Tr("Folder: %1").arg(PathText(files.folder)));
+        summary, tone,
+        status_text + QLatin1Char('\n') + Tr("Folder: %1").arg(PathText(files.folder)));
     download_button->setToolTip(button);
     download_button->setEnabled(!ready || !has_frame_gen);
 }

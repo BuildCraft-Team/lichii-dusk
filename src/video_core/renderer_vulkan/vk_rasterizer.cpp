@@ -7402,6 +7402,8 @@ bool RasterizerVulkan::AccelerateTemporalUpscale(
         depth = nullptr;
     }
     std::scoped_lock lock{texture_cache.mutex};
+    texture_cache_runtime.SetFrameGenDepthReversed(
+        depth_from_draws ? dusk_targets.depth_reversed : std::nullopt);
     return texture_cache.TemporalUpscale(dst, src, motion_vectors, depth, jitter, motion_scale,
                                           use_history, render_region,
                                           depth_target ? &*depth_target : nullptr);
@@ -7411,10 +7413,38 @@ void RasterizerVulkan::TrackDuskDrawTargets() {
     const auto& regs = maxwell3d->regs;
     const bool rt_dirty = maxwell3d->dirty.flags[VideoCommon::Dirty::RenderTargets];
     const u64 rt_serial = texture_cache.RenderTargetsSerial();
+    const auto observe_depth_polarity = [&] {
+        using CompareOp = Tegra::Engines::Maxwell3D::Regs::ComparisonOp;
+        if (regs.depth_test_enable != 0) {
+            switch (regs.depth_test_func) {
+            case CompareOp::Greater_D3D:
+            case CompareOp::GreaterEqual_D3D:
+            case CompareOp::Greater_GL:
+            case CompareOp::GreaterEqual_GL:
+                dusk_targets.depth_reversed = true;
+                return;
+            case CompareOp::Less_D3D:
+            case CompareOp::LessEqual_D3D:
+            case CompareOp::Less_GL:
+            case CompareOp::LessEqual_GL:
+                dusk_targets.depth_reversed = false;
+                return;
+            default:
+                break;
+            }
+        }
+        if (!dusk_targets.depth_reversed && regs.viewport_scale_offset_enabled) {
+            dusk_targets.depth_reversed = regs.viewport_transform[0].scale_z < 0.0f;
+        }
+    };
     if (!rt_dirty && dusk_targets.scanned_valid &&
         dusk_targets.scanned_rt_serial == rt_serial &&
         dusk_targets.scanned_maxwell3d == maxwell3d &&
         dusk_targets.scanned_msaa == regs.anti_alias_samples_mode) [[likely]] {
+        if (dusk_targets.has_depth && !dusk_targets.depth_reversed && regs.zeta_enable != 0 &&
+            regs.zeta.Address() == dusk_targets.zeta.Address()) {
+            observe_depth_polarity();
+        }
         return;
     }
     // As siko's v31: the full-size two-channel half-float target is the velocity buffer.
@@ -7440,6 +7470,7 @@ void RasterizerVulkan::TrackDuskDrawTargets() {
             dusk_targets.zeta = regs.zeta;
             dusk_targets.zeta_size = regs.zeta_size;
             dusk_targets.msaa = regs.anti_alias_samples_mode;
+            observe_depth_polarity();
         }
         dusk_targets.fresh = true;
         break;

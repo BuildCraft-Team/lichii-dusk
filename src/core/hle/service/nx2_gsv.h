@@ -2123,9 +2123,14 @@ private:
         // for this frame there cost 8-56 ms of every 34-105 ms frame, or never finished).
         // EDEN_NX2_FRAMES_AHEAD=1 always waits for the previous frame, =0 always for this one.
         // =2: like =1, but never waits for this frame too when the previous one is late.
+        // =auto (or -1): the per-game choice when unset (upstream #2288 on The Duskbloods), so
+        // it can be A/B tested against the built-in =2 from nx2_switches.txt.
         static const int frames_ahead_setting = [] {
             const char* value = std::getenv("EDEN_NX2_FRAMES_AHEAD");
-            return value == nullptr ? -1 : value[0] == '2' ? 2 : value[0] == '1' ? 1 : 0;
+            if (value == nullptr || value[0] == 'a' || value[0] == '-') {
+                return -1;
+            }
+            return value[0] == '2' ? 2 : value[0] == '1' ? 1 : 0;
         }();
         // Donkey Kong Bananza's channels wait on each other every frame, so it always ran a frame
         // ahead, where it rewrote memory the GPU thread hadn't read yet (misread commands, then

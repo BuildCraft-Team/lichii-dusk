@@ -238,7 +238,20 @@ void Traverse(EmitContext& ctx, IR::Program& program) {
     }
 }
 
+// Definitions are ids of the module being emitted. Those an earlier emission of this program
+// left are ids of another module: clear them, so that each emission starts as the first did and a
+// pseudo-operation is only taken as defined by its parent in this one. Nothing defines an
+// instruction before DefineMain.
+void ClearDefinitions(IR::Program& program) {
+    for (IR::Block* const block : program.blocks) {
+        for (IR::Inst& inst : block->Instructions()) {
+            inst.SetDefinition(Id{});
+        }
+    }
+}
+
 Id DefineMain(EmitContext& ctx, IR::Program& program) {
+    ClearDefinitions(program);
     const Id void_function{ctx.TypeFunction(ctx.void_id)};
     const Id main{ctx.OpFunction(ctx.void_id, spv::FunctionControlMask::MaskNone, void_function)};
     for (IR::Block* const block : program.blocks) {
