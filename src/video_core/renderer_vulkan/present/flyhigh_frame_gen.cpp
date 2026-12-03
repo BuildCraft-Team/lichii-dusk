@@ -5,10 +5,12 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <cstdlib>
 #include <future>
 #include <mutex>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <type_traits>
 #include <utility>
@@ -18,6 +20,7 @@
 
 #include "common/fs/path_util.h"
 #include "common/logging.h"
+#include "common/scope_exit.h"
 #include "video_core/frame_gen/flyhigh_library.h"
 #include "video_core/renderer_vulkan/present/flyhigh_frame_gen.h"
 #include "video_core/renderer_vulkan/present/util.h"
@@ -27,6 +30,12 @@
 namespace Vulkan {
 
 namespace {
+
+/// Engine creation, warm-up and the first-run kernel autotune: seconds on mid-range GPUs.
+constexpr auto START_DEADLINE = std::chrono::seconds{15};
+/// FlyHigh gives up only when it stays late this long, over at least this many frames.
+constexpr auto LATE_LIMIT = std::chrono::seconds{3};
+constexpr u32 LATE_LIMIT_FRAMES = 10;
 
 [[noreturn]] void Fail(const std::string& what) {
     throw std::runtime_error(what);
@@ -62,6 +71,21 @@ VkImageMemoryBarrier Transition(VkImage image, VkAccessFlags src_access, VkAcces
     };
 }
 
+VkBufferMemoryBarrier BufferBarrier(VkBuffer buffer, VkAccessFlags src_access,
+                                    VkAccessFlags dst_access, u32 src_family, u32 dst_family) {
+    return VkBufferMemoryBarrier{
+        .sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER,
+        .pNext = nullptr,
+        .srcAccessMask = src_access,
+        .dstAccessMask = dst_access,
+        .srcQueueFamilyIndex = src_family,
+        .dstQueueFamilyIndex = dst_family,
+        .buffer = buffer,
+        .offset = 0,
+        .size = VK_WHOLE_SIZE,
+    };
+}
+
 VkImageBlit WholeBlit(VkExtent2D extent) {
     const VkImageSubresourceLayers layers{
         .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
@@ -78,10 +102,11 @@ VkImageBlit WholeBlit(VkExtent2D extent) {
     };
 }
 
-VkBufferImageCopy RowsCopy(VkExtent2D extent) {
+/// row_length in pixels; 0 = tightly packed.
+VkBufferImageCopy RowsCopy(VkExtent2D extent, u32 row_length = 0) {
     return VkBufferImageCopy{
         .bufferOffset = 0,
-        .bufferRowLength = 0,
+        .bufferRowLength = row_length,
         .bufferImageHeight = 0,
         .imageSubresource{
             .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
@@ -107,9 +132,16 @@ struct FlyHighFrameGen::Worker {
         FhEngine* engine{};
         FhModel* model{};
         FhStream* stream{};
+        // Vulkan interop: the host's buffers and semaphores as the engine imported them.
+        FhVkBuffer* input{};
+        std::array<FhVkBuffer*, MAX_GENERATIONS> outputs{};
+        FhVkSemaphore* input_ready{};
+        std::array<FhVkSemaphore*, MAX_GENERATIONS> outputs_ready{};
+        u32 pitch{};
         std::chrono::steady_clock::time_point start{std::chrono::steady_clock::now()};
 
         ~Engine() {
+            DropInterop();
             if (stream) {
                 fh.fh_stream_destroy(stream);
             }
@@ -126,6 +158,32 @@ struct FlyHighFrameGen::Worker {
                 Fail(fmt::format("{} failed: {}", call, fh.LastError()));
             }
         }
+
+        /// Semaphores first: destroying one waits for the engine's queue, which may still copy.
+        void DropInterop() {
+            for (FhVkSemaphore*& semaphore : outputs_ready) {
+                if (semaphore) {
+                    fh.fh_vk_semaphore_destroy(std::exchange(semaphore, nullptr));
+                }
+            }
+            if (input_ready) {
+                fh.fh_vk_semaphore_destroy(std::exchange(input_ready, nullptr));
+            }
+            for (FhVkBuffer*& buffer : outputs) {
+                if (buffer) {
+                    fh.fh_vk_buffer_destroy(std::exchange(buffer, nullptr));
+                }
+            }
+            if (input) {
+                fh.fh_vk_buffer_destroy(std::exchange(input, nullptr));
+            }
+        }
+    };
+
+    /// What a frame's job made: in-betweens, and with CPU staging their bytes.
+    struct Outcome {
+        size_t made{};
+        std::array<std::vector<u8>, MAX_GENERATIONS> frames;
     };
 
     std::mutex mutex;
@@ -133,6 +191,8 @@ struct FlyHighFrameGen::Worker {
     std::packaged_task<void(Engine&)> pending;
     bool stopped{};
     bool owns_slot{};
+    /// A frame's job that missed its deadline: the engine is busy until it ends (presenter only).
+    std::future<Outcome> late;
     inline static std::atomic_uint running{};
 
     ~Worker() {
@@ -167,8 +227,9 @@ struct FlyHighFrameGen::Worker {
         return worker;
     }
 
+    /// Queues task on the engine's thread. A job queued before and not started yet is dropped.
     template<typename Task>
-    auto Run(std::chrono::steady_clock::time_point deadline, Task task) {
+    auto Post(Task task) {
         using Result = std::invoke_result_t<Task, Engine&>;
         std::packaged_task<Result(Engine&)> job{std::move(task)};
         auto result = job.get_future();
@@ -177,6 +238,12 @@ struct FlyHighFrameGen::Worker {
             pending = std::packaged_task<void(Engine&)>{std::move(job)};
         }
         ready.notify_one();
+        return result;
+    }
+
+    template<typename Task>
+    auto Run(std::chrono::steady_clock::time_point deadline, Task task) {
+        auto result = Post(std::move(task));
         if (result.wait_until(deadline) != std::future_status::ready) {
             Fail("the FlyHigh engine did not finish before the deadline");
         }
@@ -192,11 +259,25 @@ struct FlyHighFrameGen::Worker {
     }
 };
 
+/// Zero-copy frames: buffers and binary semaphores this device exports and FlyHigh imports.
+struct FlyHighFrameGen::Interop {
+    using RawBuffer = vk::Handle<VkBuffer, VkDevice, vk::DeviceDispatch>;
+
+    u32 pitch{};
+    u32 family{};
+    // Memory before buffers: members go in reverse, so each buffer goes before its memory.
+    std::array<vk::DeviceMemory, 1 + MAX_GENERATIONS> memory;
+    /// [0] the source frame, [1 + i] in-between i.
+    std::array<RawBuffer, 1 + MAX_GENERATIONS> buffers;
+    vk::Semaphore input_ready;
+    std::array<vk::Semaphore, MAX_GENERATIONS> outputs_ready;
+    /// FlyHigh's copy out signaled it and no submission waited on it yet.
+    std::array<bool, MAX_GENERATIONS> signaled{};
+};
+
 FlyHighFrameGen::FlyHighFrameGen(const Device& device, MemoryAllocator& memory_allocator,
                                  VkExtent2D extent_, VkFormat format, bool protect_hud)
     : extent{extent_} {
-    using namespace std::chrono_literals;
-
     if (!VideoCore::FrameGen::FlyHighModelInstalled()) {
         Fail("the FlyHigh model is not installed");
     }
@@ -214,6 +295,11 @@ FlyHighFrameGen::FlyHighFrameGen(const Device& device, MemoryAllocator& memory_a
         fmt::format("{:04x}:{:04x}", device.GetVendorID(), device.GetDeviceID());
     const auto tune_dir = Common::FS::PathToUTF8String(VideoCore::FrameGen::FlyHighTuneDir());
     const auto model_dir = Common::FS::PathToUTF8String(VideoCore::FrameGen::FlyHighModelDir());
+    struct Started {
+        std::string info;
+        bool interop{};
+        std::array<u8, VK_UUID_SIZE> uuid{};
+    };
     const auto init =
         [adapter, tune_dir, model_dir, extent = extent, protect_hud](Worker::Engine& state) {
             const auto& fh = state.fh;
@@ -241,10 +327,12 @@ FlyHighFrameGen::FlyHighFrameGen(const Device& device, MemoryAllocator& memory_a
             state.Check(fh.fh_stream_warm_up(state.stream, state.engine), "fh_stream_warm_up");
             char info[512]{};
             fh.fh_engine_info(state.engine, info, sizeof(info));
-            return std::string(info);
+            Started started{.info = std::string(info)};
+            started.interop = fh.HasVulkanInterop() &&
+                              fh.fh_engine_vulkan_interop(state.engine, started.uuid.data()) == 1;
+            return started;
         };
 
-    buffer_size = static_cast<VkDeviceSize>(extent.width) * extent.height * 4;
     staging = memory_allocator.CreateImage(VkImageCreateInfo{
         .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
         .pNext = nullptr,
@@ -263,133 +351,458 @@ FlyHighFrameGen::FlyHighFrameGen(const Device& device, MemoryAllocator& memory_a
         .pQueueFamilyIndices = nullptr,
         .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
     });
-    readback = CreateWrappedBuffer(memory_allocator, buffer_size, MemoryUsage::Download);
-    for (auto& upload : uploads) {
-        upload = CreateWrappedBuffer(memory_allocator, buffer_size, MemoryUsage::Upload);
-    }
 
     worker = Worker::Start();
-    std::string info;
+    Started started;
+    std::string skipped;
     try {
-        info = worker->Run(std::chrono::steady_clock::now() + 5s, init);
+        started = worker->Run(std::chrono::steady_clock::now() + START_DEADLINE, init);
+        try {
+            StartInterop(device, started.interop, started.uuid);
+        } catch (const std::runtime_error& error) {
+            skipped = error.what();
+        } catch (const vk::Exception& error) {
+            if (error.GetResult() == VK_ERROR_DEVICE_LOST) {
+                throw;
+            }
+            skipped = error.what();
+        }
     } catch (...) {
         worker->Stop();
         throw;
     }
-    LOG_INFO(Render_Vulkan, "FlyHigh CPU staging at {}x{}: {}", extent.width, extent.height, info);
+    if (interop) {
+        LOG_INFO(Render_Vulkan, "FlyHigh Vulkan interop at {}x{}: {}", extent.width,
+                 extent.height, started.info);
+        return;
+    }
+    buffer_size = static_cast<VkDeviceSize>(extent.width) * extent.height * 4;
+    readback = CreateWrappedBuffer(memory_allocator, buffer_size, MemoryUsage::Download);
+    for (auto& upload : uploads) {
+        upload = CreateWrappedBuffer(memory_allocator, buffer_size, MemoryUsage::Upload);
+    }
+    LOG_INFO(Render_Vulkan, "FlyHigh CPU staging at {}x{}: {}", extent.width, extent.height,
+             started.info);
+    LOG_INFO(Render_Vulkan, "FlyHigh Vulkan interop skipped: {}", skipped);
+}
+
+void FlyHighFrameGen::StartInterop(const Device& device, bool engine_interop,
+                                   const std::array<u8, VK_UUID_SIZE>& engine_uuid) {
+#ifndef _WIN32
+    Fail("it is only wired for Windows");
+#else
+    const char* const env = std::getenv("EDEN_NX2_FLYHIGH_INTEROP");
+    if (env != nullptr && std::string_view{env} == "0") {
+        Fail("EDEN_NX2_FLYHIGH_INTEROP=0");
+    }
+    const auto& fh = RequireLibrary();
+    if (!fh.HasVulkanInterop()) {
+        Fail("flyhigh.dll has no Vulkan interop");
+    }
+    if (!engine_interop) {
+        Fail("the FlyHigh engine's device can't import Vulkan memory");
+    }
+    // vulkan_device.cpp enables both wherever the device has both.
+    const auto& available = device.GetAvailableExtensions();
+    if (!available.contains(VK_KHR_EXTERNAL_MEMORY_WIN32_EXTENSION_NAME) ||
+        !available.contains(VK_KHR_EXTERNAL_SEMAPHORE_WIN32_EXTENSION_NAME)) {
+        Fail("the device lacks VK_KHR_external_memory_win32 or VK_KHR_external_semaphore_win32");
+    }
+    const auto& dld = device.GetDispatchLoader();
+    const vk::Device& logical = device.GetLogical();
+    const auto get_semaphore_handle = reinterpret_cast<PFN_vkGetSemaphoreWin32HandleKHR>(
+        dld.vkGetDeviceProcAddr(*logical, "vkGetSemaphoreWin32HandleKHR"));
+    if (dld.vkGetMemoryWin32HandleKHR == nullptr || get_semaphore_handle == nullptr) {
+        Fail("the device did not enable its Win32 handle extensions");
+    }
+    VkPhysicalDeviceIDProperties id{};
+    id.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES;
+    VkPhysicalDeviceProperties2 properties{};
+    properties.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+    properties.pNext = &id;
+    device.GetPhysical().GetProperties2(properties);
+    if (!std::ranges::equal(engine_uuid, id.deviceUUID)) {
+        Fail("the FlyHigh engine runs on another GPU");
+    }
+
+    // NT handles stay ours: closed once FlyHigh imported them (or failed to).
+    std::vector<HANDLE> handles;
+    SCOPE_EXIT {
+        for (const HANDLE handle : handles) {
+            CloseHandle(handle);
+        }
+    };
+
+    auto shared = std::make_unique<Interop>();
+    shared->pitch = fh.fh_vk_row_pitch(extent.width);
+    shared->family = device.GetGraphicsFamily();
+    const VkDeviceSize size = VkDeviceSize{shared->pitch} * extent.height;
+    const VkPhysicalDeviceMemoryProperties memory_types =
+        device.GetPhysical().GetMemoryProperties().memoryProperties;
+
+    const VkExternalMemoryBufferCreateInfo external_buffer{
+        .sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO,
+        .pNext = nullptr,
+        .handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_BIT,
+    };
+    const VkBufferCreateInfo buffer_ci{
+        .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+        .pNext = &external_buffer,
+        .flags = 0,
+        .size = size,
+        .usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+        .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
+        .queueFamilyIndexCount = 0,
+        .pQueueFamilyIndices = nullptr,
+    };
+    std::array<FhVkMemory, 1 + MAX_GENERATIONS> exported{};
+    for (size_t i = 0; i < exported.size(); ++i) {
+        VkBuffer buffer{};
+        vk::Check(dld.vkCreateBuffer(*logical, &buffer_ci, nullptr, &buffer));
+        shared->buffers[i] = Interop::RawBuffer{buffer, *logical, dld};
+        const VkMemoryRequirements requirements = logical.GetBufferMemoryRequirements(buffer);
+        u32 type = VK_MAX_MEMORY_TYPES;
+        for (u32 candidate = 0; candidate < memory_types.memoryTypeCount; ++candidate) {
+            if ((requirements.memoryTypeBits & (1U << candidate)) != 0 &&
+                (memory_types.memoryTypes[candidate].propertyFlags &
+                 VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) != 0) {
+                type = candidate;
+                break;
+            }
+        }
+        if (type == VK_MAX_MEMORY_TYPES) {
+            Fail("no device-local memory type can hold the shared buffers");
+        }
+        const VkMemoryDedicatedAllocateInfo dedicated{
+            .sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO,
+            .pNext = nullptr,
+            .image = VK_NULL_HANDLE,
+            .buffer = buffer,
+        };
+        const VkExportMemoryAllocateInfo export_memory{
+            .sType = VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO,
+            .pNext = &dedicated,
+            .handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_BIT,
+        };
+        shared->memory[i] = logical.AllocateMemory(VkMemoryAllocateInfo{
+            .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+            .pNext = &export_memory,
+            .allocationSize = requirements.size,
+            .memoryTypeIndex = type,
+        });
+        vk::Check(dld.vkBindBufferMemory(*logical, buffer, *shared->memory[i], 0));
+        const HANDLE handle = shared->memory[i].GetMemoryWin32HandleKHR();
+        handles.push_back(handle);
+        exported[i] = FhVkMemory{
+            .handle = reinterpret_cast<intptr_t>(handle),
+            .allocation_size = requirements.size,
+            .memory_type_index = type,
+        };
+    }
+
+    const VkExportSemaphoreCreateInfo export_semaphore{
+        .sType = VK_STRUCTURE_TYPE_EXPORT_SEMAPHORE_CREATE_INFO,
+        .pNext = nullptr,
+        .handleTypes = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_OPAQUE_WIN32_BIT,
+    };
+    const VkSemaphoreCreateInfo semaphore_ci{
+        .sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO,
+        .pNext = &export_semaphore,
+        .flags = 0,
+    };
+    const auto export_handle = [&](const vk::Semaphore& semaphore) {
+        const VkSemaphoreGetWin32HandleInfoKHR info{
+            .sType = VK_STRUCTURE_TYPE_SEMAPHORE_GET_WIN32_HANDLE_INFO_KHR,
+            .pNext = nullptr,
+            .semaphore = *semaphore,
+            .handleType = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_OPAQUE_WIN32_BIT,
+        };
+        HANDLE handle{};
+        vk::Check(get_semaphore_handle(*logical, &info, &handle));
+        handles.push_back(handle);
+        return reinterpret_cast<intptr_t>(handle);
+    };
+    // Binary semaphores: the scheduler signals and waits on those only.
+    shared->input_ready = logical.CreateSemaphore(semaphore_ci);
+    const intptr_t input_ready = export_handle(shared->input_ready);
+    std::array<intptr_t, MAX_GENERATIONS> outputs_ready{};
+    for (size_t i = 0; i < MAX_GENERATIONS; ++i) {
+        shared->outputs_ready[i] = logical.CreateSemaphore(semaphore_ci);
+        outputs_ready[i] = export_handle(shared->outputs_ready[i]);
+    }
+
+    worker->Run(std::chrono::steady_clock::now() + START_DEADLINE,
+                [exported, input_ready, outputs_ready, size,
+                 pitch = shared->pitch](Worker::Engine& state) {
+                    const auto& lib = state.fh;
+                    const auto import_buffer = [&](const FhVkMemory& memory) {
+                        FhVkBuffer* const buffer = lib.fh_vk_buffer_import(state.engine, &memory, size);
+                        if (buffer == nullptr) {
+                            Fail(fmt::format("fh_vk_buffer_import failed: {}", lib.LastError()));
+                        }
+                        return buffer;
+                    };
+                    const auto import_semaphore = [&](intptr_t handle) {
+                        FhVkSemaphore* const semaphore =
+                            lib.fh_vk_semaphore_import(state.engine, handle, 0);
+                        if (semaphore == nullptr) {
+                            Fail(fmt::format("fh_vk_semaphore_import failed: {}", lib.LastError()));
+                        }
+                        return semaphore;
+                    };
+                    try {
+                        state.input = import_buffer(exported[0]);
+                        for (size_t i = 0; i < MAX_GENERATIONS; ++i) {
+                            state.outputs[i] = import_buffer(exported[1 + i]);
+                        }
+                        state.input_ready = import_semaphore(input_ready);
+                        for (size_t i = 0; i < MAX_GENERATIONS; ++i) {
+                            state.outputs_ready[i] = import_semaphore(outputs_ready[i]);
+                        }
+                        state.pitch = pitch;
+                    } catch (...) {
+                        state.DropInterop();
+                        throw;
+                    }
+                });
+    interop = std::move(shared);
+#endif
 }
 
 FlyHighFrameGen::~FlyHighFrameGen() {
+    if (interop) {
+        // FlyHigh lets go of the shared buffers and semaphores before they are freed.
+        try {
+            worker->Run(std::chrono::steady_clock::now() + std::chrono::seconds{5},
+                        [](Worker::Engine& state) { state.DropInterop(); });
+        } catch (const std::exception& error) {
+            LOG_WARNING(Render_Vulkan, "FlyHigh kept the shared buffers: {}", error.what());
+        }
+    }
     worker->Stop();
+}
+
+void FlyHighFrameGen::Reset() {
+    reset_pending = true;
+    late_frames = 0;
 }
 
 size_t FlyHighFrameGen::Process(Scheduler& scheduler, VkImage source, size_t generations) {
     using namespace std::chrono_literals;
 
-    scheduler.RequestOutsideRenderPassOperationContext();
-    scheduler.Record([source, staging_image = *staging, buffer = *readback, extent = extent](
-                         vk::CommandBuffer cmdbuf) {
-        const std::array before{
-            Transition(source, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_SHADER_WRITE_BIT,
-                       VK_ACCESS_TRANSFER_READ_BIT, VK_IMAGE_LAYOUT_GENERAL,
-                       VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL),
-            Transition(staging_image, 0, VK_ACCESS_TRANSFER_WRITE_BIT, VK_IMAGE_LAYOUT_UNDEFINED,
-                       VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL),
-        };
-        cmdbuf.PipelineBarrier(VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT |
-                                   VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT |
-                                   VK_PIPELINE_STAGE_TRANSFER_BIT,
-                               VK_PIPELINE_STAGE_TRANSFER_BIT, 0, {}, {}, before);
-        cmdbuf.BlitImage(source, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, staging_image,
-                         VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, WholeBlit(extent),
-                         VK_FILTER_NEAREST);
-        const std::array after{
-            Transition(source, VK_ACCESS_TRANSFER_READ_BIT, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
-                       VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL),
-            Transition(staging_image, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT,
-                       VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL),
-        };
-        cmdbuf.PipelineBarrier(VK_PIPELINE_STAGE_TRANSFER_BIT,
-                               VK_PIPELINE_STAGE_TRANSFER_BIT |
-                                   VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
-                               0, {}, {}, after);
-        cmdbuf.CopyImageToBuffer(staging_image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, buffer,
-                                 RowsCopy(extent));
-        const VkBufferMemoryBarrier barrier{
-            .sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER,
-            .pNext = nullptr,
-            .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
-            .dstAccessMask = VK_ACCESS_HOST_READ_BIT,
-            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-            .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-            .buffer = buffer,
-            .offset = 0,
-            .size = VK_WHOLE_SIZE,
-        };
-        cmdbuf.PipelineBarrier(VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0,
-                               {}, barrier, {});
-    });
+    // No in-betweens while FlyHigh is late (loading, a hitch); it gives up only when that lasts.
+    const auto skip = [this](std::chrono::steady_clock::time_point now) -> size_t {
+        if (late_frames++ == 0) {
+            late_since = now;
+        }
+        if (now - late_logged >= 10s) {
+            late_logged = now;
+            LOG_WARNING(Render_Vulkan,
+                        "FlyHigh is late (over its frame budget); no generated frames until it "
+                        "catches up");
+        }
+        if (late_frames >= LATE_LIMIT_FRAMES && now - late_since >= LATE_LIMIT) {
+            Fail(fmt::format("it missed its frame budget {} frames in a row", late_frames));
+        }
+        return 0;
+    };
 
-    scheduler.Finish();
-    readback.Invalidate();
-    const auto mapped = readback.Mapped().first(static_cast<size_t>(buffer_size));
-    std::vector<u8> source_bytes(mapped.begin(), mapped.end());
-
-    const auto budget = !generated_once && generations != 0 ? 2s : 50ms;
-    const auto deadline = std::chrono::steady_clock::now() + budget;
-    auto [made, frames] = worker->Run(
-        deadline, [source = std::move(source_bytes), wanted = std::min(generations, MAX_GENERATIONS),
-                   bytes = static_cast<size_t>(buffer_size)](Worker::Engine& state) {
-            const auto& fh = state.fh;
-            const int slot = fh.fh_stream_next_input(state.stream, nullptr, 0);
-            state.Check(slot, "fh_stream_next_input");
-            state.Check(fh.fh_stream_write_rgba(state.stream, state.engine, static_cast<u32>(slot),
-                                                source.data(), source.size()),
-                        "fh_stream_write_rgba");
-            const double pts = std::chrono::duration<double, std::milli>(
-                                   std::chrono::steady_clock::now() - state.start).count();
-            FhPush push{};
-            state.Check(fh.fh_stream_push(state.stream, state.engine, static_cast<u32>(slot),
-                                          pts, &push), "fh_stream_push");
-
-            const size_t count = push.ready ? wanted : 0;
-            std::array<std::vector<u8>, MAX_GENERATIONS> frames;
-            for (size_t i = 0; i < count; ++i) {
-                const float t = static_cast<float>(i + 1) / static_cast<float>(count + 1);
-                const u32 out = static_cast<u32>(i);
-                const int generated = fh.fh_stream_generate(state.stream, state.engine, t, out);
-                state.Check(generated, "fh_stream_generate");
-                if (generated == 0) {
-                    Fail("FlyHigh did not write an intermediate frame");
-                }
-                frames[i].resize(bytes);
-                const int written = fh.fh_stream_read_rgba(state.stream, state.engine, out,
-                                                           frames[i].data(), frames[i].size());
-                state.Check(written, "fh_stream_read_rgba");
-                if (static_cast<size_t>(written) != bytes) {
-                    Fail("FlyHigh returned an incomplete frame");
+    try {
+        if (worker->late.valid()) {
+            if (worker->late.wait_for(0s) != std::future_status::ready) {
+                // Frames go by without it: the next pair would span them.
+                reset_pending = true;
+                return skip(std::chrono::steady_clock::now());
+            }
+            // Its in-betweens are of an older pair. Its copies out still signaled.
+            const size_t signaled = worker->late.get().made;
+            for (size_t i = 0; interop && i < signaled; ++i) {
+                interop->signaled[i] = true;
+            }
+        }
+        const bool shared = interop != nullptr;
+        if (shared) {
+            // A binary semaphore is signaled once until waited on: wait on any left over.
+            for (size_t i = 0; i < MAX_GENERATIONS; ++i) {
+                if (std::exchange(interop->signaled[i], false)) {
+                    scheduler.Flush({}, *interop->outputs_ready[i]);
                 }
             }
-            return std::pair{count, std::move(frames)};
+        }
+
+        scheduler.RequestOutsideRenderPassOperationContext();
+        scheduler.Record([source, staging_image = *staging,
+                          buffer = shared ? *interop->buffers[0] : *readback,
+                          row_length = shared ? interop->pitch / 4 : 0,
+                          family = shared ? interop->family : VK_QUEUE_FAMILY_IGNORED,
+                          extent = extent, shared](vk::CommandBuffer cmdbuf) {
+            const std::array before{
+                Transition(source, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_SHADER_WRITE_BIT,
+                           VK_ACCESS_TRANSFER_READ_BIT, VK_IMAGE_LAYOUT_GENERAL,
+                           VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL),
+                Transition(staging_image, 0, VK_ACCESS_TRANSFER_WRITE_BIT, VK_IMAGE_LAYOUT_UNDEFINED,
+                           VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL),
+            };
+            cmdbuf.PipelineBarrier(VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT |
+                                       VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT |
+                                       VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                   VK_PIPELINE_STAGE_TRANSFER_BIT, 0, {}, {}, before);
+            cmdbuf.BlitImage(source, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, staging_image,
+                             VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, WholeBlit(extent),
+                             VK_FILTER_NEAREST);
+            const std::array after{
+                Transition(source, VK_ACCESS_TRANSFER_READ_BIT, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+                           VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL),
+                Transition(staging_image, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT,
+                           VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                           VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL),
+            };
+            cmdbuf.PipelineBarrier(VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                   VK_PIPELINE_STAGE_TRANSFER_BIT |
+                                       VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+                                   0, {}, {}, after);
+            cmdbuf.CopyImageToBuffer(staging_image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, buffer,
+                                     RowsCopy(extent, row_length));
+            if (shared) {
+                // Released to FlyHigh's device; the semaphore signal after it carries the writes.
+                cmdbuf.PipelineBarrier(VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                       VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0,
+                                       BufferBarrier(buffer, VK_ACCESS_TRANSFER_WRITE_BIT, 0,
+                                                     family, VK_QUEUE_FAMILY_EXTERNAL));
+            } else {
+                cmdbuf.PipelineBarrier(VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT,
+                                       0,
+                                       BufferBarrier(buffer, VK_ACCESS_TRANSFER_WRITE_BIT,
+                                                     VK_ACCESS_HOST_READ_BIT,
+                                                     VK_QUEUE_FAMILY_IGNORED,
+                                                     VK_QUEUE_FAMILY_IGNORED));
+            }
         });
-    for (size_t i = 0; i < made; ++i) {
-        std::ranges::copy(frames[i], uploads[i].Mapped().begin());
-        uploads[i].Flush();
+
+        std::vector<u8> source_bytes;
+        if (shared) {
+            // FlyHigh's copy in waits on a binary semaphore: the signal must be submitted first.
+            scheduler.Flush(*interop->input_ready);
+            scheduler.WaitWorker();
+        } else {
+            scheduler.Finish();
+            readback.Invalidate();
+            const auto mapped = readback.Mapped().first(static_cast<size_t>(buffer_size));
+            source_bytes.assign(mapped.begin(), mapped.end());
+        }
+
+        const auto budget = !generated_once && generations != 0 ? 2s : 50ms;
+        const auto deadline = std::chrono::steady_clock::now() + budget;
+        auto result = worker->Post(
+            [shared, reset = std::exchange(reset_pending, false), input = std::move(source_bytes),
+             wanted = std::min(generations, MAX_GENERATIONS),
+             bytes = static_cast<size_t>(buffer_size)](Worker::Engine& state) -> Worker::Outcome {
+                const auto& fh = state.fh;
+                if (reset) {
+                    state.Check(fh.fh_stream_reset(state.stream), "fh_stream_reset");
+                }
+                const int slot = fh.fh_stream_next_input(state.stream, nullptr, 0);
+                state.Check(slot, "fh_stream_next_input");
+                if (shared) {
+                    state.Check(fh.fh_stream_copy_in(state.stream, state.engine,
+                                                     static_cast<u32>(slot), state.input,
+                                                     state.pitch, state.input_ready, 0),
+                                "fh_stream_copy_in");
+                } else {
+                    state.Check(fh.fh_stream_write_rgba(state.stream, state.engine,
+                                                        static_cast<u32>(slot), input.data(),
+                                                        input.size()),
+                                "fh_stream_write_rgba");
+                }
+                const double pts = std::chrono::duration<double, std::milli>(
+                                       std::chrono::steady_clock::now() - state.start).count();
+                FhPush push{};
+                state.Check(fh.fh_stream_push(state.stream, state.engine, static_cast<u32>(slot),
+                                              pts, &push), "fh_stream_push");
+
+                Worker::Outcome outcome;
+                const size_t count = push.ready ? wanted : 0;
+                for (size_t i = 0; i < count; ++i) {
+                    const float t = static_cast<float>(i + 1) / static_cast<float>(count + 1);
+                    const int written = fh.fh_stream_generate(state.stream, state.engine, t,
+                                                              static_cast<u32>(i));
+                    state.Check(written, "fh_stream_generate");
+                    if (written == 0) {
+                        // The source frame is enough for this interval: nothing in between.
+                        return outcome;
+                    }
+                }
+                for (size_t i = 0; i < count; ++i) {
+                    const u32 out = static_cast<u32>(i);
+                    if (shared) {
+                        state.Check(fh.fh_stream_copy_out(state.stream, state.engine, out,
+                                                          state.outputs[i], state.pitch,
+                                                          state.outputs_ready[i], 0),
+                                    "fh_stream_copy_out");
+                    } else {
+                        outcome.frames[i].resize(bytes);
+                        const int copied = fh.fh_stream_read_rgba(state.stream, state.engine, out,
+                                                                  outcome.frames[i].data(),
+                                                                  outcome.frames[i].size());
+                        state.Check(copied, "fh_stream_read_rgba");
+                        if (static_cast<size_t>(copied) != bytes) {
+                            Fail("FlyHigh returned an incomplete frame");
+                        }
+                    }
+                    outcome.made = i + 1;
+                }
+                return outcome;
+            });
+        if (result.wait_until(deadline) != std::future_status::ready) {
+            // Its results are dropped when it ends; the next frames wait for that.
+            worker->late = std::move(result);
+            return skip(std::chrono::steady_clock::now());
+        }
+        Worker::Outcome outcome = result.get();
+        late_frames = 0;
+        for (size_t i = 0; i < outcome.made; ++i) {
+            if (shared) {
+                interop->signaled[i] = true;
+            } else {
+                std::ranges::copy(outcome.frames[i], uploads[i].Mapped().begin());
+                uploads[i].Flush();
+            }
+        }
+        generated_once |= outcome.made != 0;
+        return outcome.made;
+    } catch (const std::runtime_error&) {
+        // The caller drops FlyHigh next: nothing the GPU still runs may use its objects.
+        scheduler.Finish();
+        throw;
     }
-    generated_once |= made != 0;
-    return made;
 }
 
 void FlyHighFrameGen::Generate(Scheduler& scheduler, VkImage destination, size_t generation) {
+    const bool shared = interop != nullptr;
+    if (shared && std::exchange(interop->signaled[generation], false)) {
+        // Submitted after FlyHigh's copy out signaled it. The wait holds the scheduler's wait
+        // stages of everything after it; the barrier below chains the copy to those.
+        scheduler.Flush({}, *interop->outputs_ready[generation]);
+    }
     scheduler.RequestOutsideRenderPassOperationContext();
-    scheduler.Record([destination, staging_image = *staging, buffer = *uploads[generation],
-                      extent = extent](vk::CommandBuffer cmdbuf) {
+    scheduler.Record([destination, staging_image = *staging,
+                      buffer = shared ? *interop->buffers[1 + generation] : *uploads[generation],
+                      row_length = shared ? interop->pitch / 4 : 0,
+                      family = shared ? interop->family : VK_QUEUE_FAMILY_IGNORED,
+                      extent = extent, shared](vk::CommandBuffer cmdbuf) {
+        if (shared) {
+            // Acquired from FlyHigh's device.
+            cmdbuf.PipelineBarrier(VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+                                   VK_PIPELINE_STAGE_TRANSFER_BIT, 0,
+                                   BufferBarrier(buffer, 0, VK_ACCESS_TRANSFER_READ_BIT,
+                                                 VK_QUEUE_FAMILY_EXTERNAL, family));
+        }
         cmdbuf.PipelineBarrier(
             VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0,
             Transition(staging_image, 0, VK_ACCESS_TRANSFER_WRITE_BIT, VK_IMAGE_LAYOUT_UNDEFINED,
                        VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL));
         cmdbuf.CopyBufferToImage(buffer, staging_image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                                 RowsCopy(extent));
+                                 RowsCopy(extent, row_length));
         const std::array before{
             Transition(staging_image, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT,
                        VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL),

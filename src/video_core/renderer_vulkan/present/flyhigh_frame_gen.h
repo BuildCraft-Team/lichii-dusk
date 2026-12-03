@@ -4,6 +4,7 @@
 #pragma once
 
 #include <array>
+#include <chrono>
 #include <memory>
 
 #include "common/common_types.h"
@@ -28,13 +29,23 @@ public:
     FlyHighFrameGen& operator=(const FlyHighFrameGen&) = delete;
 
     /// Hands the frame in source (GENERAL layout) to FlyHigh and asks for `generations`
-    /// in-betweens of it and the frame before. Returns how many it made.
+    /// in-betweens of it and the frame before. Returns how many it made: 0 while FlyHigh is late.
+    /// Throws std::runtime_error once it fails or stays late.
     [[nodiscard]] size_t Process(Scheduler& scheduler, VkImage source, size_t generations);
 
     /// Copies in-between `generation` into destination, left in GENERAL layout.
     void Generate(Scheduler& scheduler, VkImage destination, size_t generation);
+
+    /// The next Process starts a new history, as after a seek (frame generation paused).
+    void Reset();
 private:
     struct Worker;
+    struct Interop;
+
+    /// Sets up zero-copy frames through Vulkan; throws std::runtime_error with the reason when
+    /// this device or library can't.
+    void StartInterop(const Device& device, bool engine_interop,
+                      const std::array<u8, VK_UUID_SIZE>& engine_uuid);
 
     VkExtent2D extent;
     VkDeviceSize buffer_size{};
@@ -42,7 +53,12 @@ private:
     vk::Image staging;
     vk::Buffer readback;
     std::array<vk::Buffer, MAX_GENERATIONS> uploads;
+    std::unique_ptr<Interop> interop;
     bool generated_once{};
+    bool reset_pending{};
+    u32 late_frames{};
+    std::chrono::steady_clock::time_point late_since{};
+    std::chrono::steady_clock::time_point late_logged{};
     std::shared_ptr<Worker> worker;
 };
 

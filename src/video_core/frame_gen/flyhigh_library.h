@@ -32,20 +32,40 @@ namespace VideoCore::FrameGen {
     X(fh_stream_generate)                                                                          \
     X(fh_stream_warm_up)                                                                           \
     X(fh_stream_write_rgba)                                                                        \
-    X(fh_stream_read_rgba)
+    X(fh_stream_read_rgba)                                                                         \
+    X(fh_stream_reset)
+
+// Frames through the host's own Vulkan device, without the CPU: optional, null when the library
+// has none of them.
+#define FLYHIGH_VULKAN_INTEROP_FUNCTIONS(X)                                                        \
+    X(fh_engine_vulkan_interop)                                                                    \
+    X(fh_vk_row_pitch)                                                                             \
+    X(fh_vk_buffer_import)                                                                         \
+    X(fh_vk_buffer_destroy)                                                                        \
+    X(fh_vk_semaphore_import)                                                                      \
+    X(fh_vk_semaphore_destroy)                                                                     \
+    X(fh_stream_copy_in)                                                                           \
+    X(fh_stream_copy_out)
 
 struct FlyHighLibrary {
 #define FLYHIGH_POINTER(name) decltype(&::name) name{};
     FLYHIGH_FUNCTIONS(FLYHIGH_POINTER)
+    FLYHIGH_VULKAN_INTEROP_FUNCTIONS(FLYHIGH_POINTER)
 #undef FLYHIGH_POINTER
 
     [[nodiscard]] std::string LastError() const {
         return fh_last_error ? std::string{fh_last_error()} : std::string{};
     }
+
+    [[nodiscard]] bool HasVulkanInterop() const {
+#define FLYHIGH_LOADED(name) &&name != nullptr
+        return true FLYHIGH_VULKAN_INTEROP_FUNCTIONS(FLYHIGH_LOADED);
+#undef FLYHIGH_LOADED
+    }
 };
 
 /// The library beside the executable, loaded on the first call. Null when it is missing or is a
-/// version without every function above; the log says which.
+/// version without every function in FLYHIGH_FUNCTIONS; the log says which.
 [[nodiscard]] const FlyHighLibrary* LoadFlyHighLibrary();
 
 } // namespace VideoCore::FrameGen
