@@ -106,7 +106,7 @@ When the status bar shows **"vX is available — press Stop to install"**, choos
 
 Updated to the latest upstream [zortos293/Lichii](https://github.com/zortos293/Lichii) ([`build-457`](https://github.com/zortos293/Lichii/releases/tag/build-457)), bringing new features and fixes for The Duskbloods, including:
 
-- Frame generation support: **FlyHigh**, **Lichii Optical Flow**, and **Lossless Scaling (LSFG)** *(NVIDIA DLSS Frame Generation is not supported for this game yet)*
+- Two new Frame Generation engines: **FlyHigh** and **Lichii Optical Flow** (replacing the old FSR 3), alongside **Lossless Scaling (LSFG)** *(NVIDIA DLSS Frame Generation is not supported for this game yet)*
 - GPU fixes (specifically **GTX 10-series** and **AMD** cards), lower VRAM usage, and out-of-memory recovery instead of sudden crashes
 - Improvements to **HDR**, audio, networking, shaders, save-file safety to protect against corruption, and lower idle CPU usage when no game is running
 

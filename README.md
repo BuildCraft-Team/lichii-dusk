@@ -107,7 +107,7 @@
 
 تم تحديث المشروع لأحدث نسخة من المشروع الأصل [zortos293/Lichii](https://github.com/zortos293/Lichii) (تحديث [`build-457`](https://github.com/zortos293/Lichii/releases/tag/build-457))، وهذا التحديث ينعكس على The Duskbloods بدعم وإصلاحات عدة مثل:
 
-- دعم توليد الإطارات: **FlyHigh** و **Lichii Optical Flow** و **Lossless Scaling (LSFG)** *(NVIDIA DLSS Frame Generation غير مدعوم للعبة حاليًا)*
+- إضافة محرّكي توليد إطارات جديدين: **FlyHigh** و **Lichii Optical Flow** (بديل FSR 3 القديم)، مع بقاء **Lossless Scaling (LSFG)** *(NVIDIA DLSS Frame Generation غير مدعوم للعبة حاليًا)*
 - إصلاحات لمشاكل كروت الشاشة (تحديدًا **GTX 10-series** وكروت **AMD**)، وتقليل استهلاك الـ VRAM مع التعافي من نفاد الذاكرة بدل إغلاق اللعبة فجأة
 - تحسينات على **HDR** والصوت والشبكة والشيدرز وأمان ملفات الحفظ لحمايتها من التلف، وتقليل استهلاك المعالج عندما لا تكون هناك لعبة شغّالة
 
