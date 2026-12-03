@@ -209,6 +209,10 @@ public:
                                    std::optional<std::array<u32, 2>> render_region,
                                    bool depth_from_draws) override;
     std::optional<DuskDrawTargets> TakeDuskDrawTargets() override;
+    /// The game's motion vectors and depth kept for frame generation.
+    [[nodiscard]] const FrameGenGameInputs& FrameGenInputs() const noexcept {
+        return texture_cache_runtime.frame_gen_inputs;
+    }
     void DropDuskDrawTargets() override;
     VideoCommon::OotNetwork::BypassState* OotNetworkBypass() override;
     Tegra::Engines::AccelerateDMAInterface& AccessAccelerateDMA() override;

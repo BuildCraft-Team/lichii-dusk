@@ -4,21 +4,40 @@ layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
 
 layout(binding = 0) uniform sampler2D CurrentFrame;
 layout(binding = 1) uniform sampler2D PreviousFrame;
+// Motion to the previous frame, in this image's pixels (half the frame's).
 layout(binding = 2) uniform sampler2D MotionVectors;
 layout(binding = 3) uniform writeonly image2D OutGeneratedFrame;
+// With the game's motion (game_motion): the current frame's motion moved to this frame's time
+// (frame_gen_splat.comp), the depth bits + 1 of the surface that landed (0: none), and depth.
+layout(binding = 4, r32ui) uniform readonly uimage2D SplatKey;
+layout(binding = 5) uniform sampler2D SplatMotion;
+layout(binding = 6) uniform sampler2D CurrentDepth;
+layout(binding = 7) uniform sampler2D PreviousDepth;
+// a: frames in a row the pixel kept its colour, / 255 (frame_gen_static.comp).
+layout(binding = 8) uniform sampler2D StaticAnchor;
 
 layout(push_constant) uniform PushConstants {
     vec2 inv_render_size;
     vec2 render_size;
+    vec2 motion_size;
     float blend_factor; // timestamp between 0.0 and 1.0
-    float flow_scale;
+    int game_motion;
 };
 
-// Mean absolute RGB difference under which a pixel counts as unchanged between the frames.
-const float STATIC_THRESHOLD = 0.012;
+// Pixels that kept their colour for this many frames (the HUD, still scenery) stay in place.
+const float STATIC_FRAMES = 4.0;
+// A surface counts as hidden in the previous frame where that frame's depth there is this much
+// nearer (reversed depth: larger is nearer; camera motion changes depth a little every frame).
+const float DEPTH_TOLERANCE = 0.1;
 
 float ColorDistance(vec4 a, vec4 b) {
     return dot(abs(a.rgb - b.rgb), vec3(1.0 / 3.0));
+}
+
+bool IsStatic(vec2 uv) {
+    const ivec2 last = ivec2(render_size) - 1;
+    const ivec2 pixel = clamp(ivec2(uv * render_size), ivec2(0), last);
+    return texelFetch(StaticAnchor, pixel, 0).a * 255.0 >= STATIC_FRAMES - 0.5;
 }
 
 // ── Optimized 3×3 motion vector median using textureGather ──────────
@@ -56,10 +75,11 @@ vec2 sampleMotionMedian(vec2 uv) {
     // Extract 9 unique samples from overlapping 2×2 quads
     // gatherN.w=TL, .z=TR, .x=BL, .y=BR of each quad
     // 3×3 grid: row0=[gx0.w, gx0.z/gx1.w, gx1.z]
-    //           row1=[gx0.x/gx2.w, center, gx1.y/gx3.z]
+    //           row1=[gx0.x/gx2.w, gx0.y (centre), gx1.y/gx3.z]
     //           row2=[gx2.x, gx2.y/gx3.x, gx3.y]
-    float xs[9] = float[](gx0.w, gx1.w, gx1.z, gx0.x, texture(MotionVectors, uv).x, gx1.y, gx2.x, gx3.x, gx3.y);
-    float ys[9] = float[](gy0.w, gy1.w, gy1.z, gy0.x, texture(MotionVectors, uv).y, gy1.y, gy2.x, gy3.x, gy3.y);
+    // The centre is the TL quad's BR texel, unfiltered like the other eight.
+    float xs[9] = float[](gx0.w, gx1.w, gx1.z, gx0.x, gx0.y, gx1.y, gx2.x, gx3.x, gx3.y);
+    float ys[9] = float[](gy0.w, gy1.w, gy1.z, gy0.x, gy0.y, gy1.y, gy2.x, gy3.x, gy3.y);
 
     // Partial sort: only need to find element [4] (median)
     // Use two passes of 5-element insertion sort on the lower half
@@ -85,16 +105,53 @@ void main() {
 
     vec2 uv = (vec2(pixel_coord) + 0.5) * inv_render_size;
 
-    // Median-filtered motion vector (reduces outlier jitter)
-    vec2 motion = sampleMotionMedian(uv) / vec2(textureSize(MotionVectors, 0));
-
-    // Pixels that didn't change (the HUD, or what the camera follows) stay in place instead of
-    // warping with the motion around them.
+    // Pixels that kept their colour for a few frames (the HUD, or what the camera follows) stay in
+    // place instead of warping with the motion around them.
     const vec4 previous_here = texture(PreviousFrame, uv);
     const vec4 current_here = texture(CurrentFrame, uv);
-    if (ColorDistance(previous_here, current_here) < STATIC_THRESHOLD) {
+    if (IsStatic(uv)) {
         imageStore(OutGeneratedFrame, pixel_coord, mix(previous_here, current_here, blend_factor));
         return;
+    }
+
+    vec2 motion;
+    // With the game's motion: the surface here comes from the current frame, or nothing from the
+    // current frame lands here (covered by it; the previous frame shows what is here).
+    bool covered = false;
+    bool has_depth = false;
+    float surface_depth = 0.0;
+    if (game_motion != 0) {
+        const ivec2 last = ivec2(motion_size) - 1;
+        const ivec2 cell = clamp(ivec2(uv * motion_size), ivec2(0), last);
+        uint key = imageLoad(SplatKey, cell).r;
+        ivec2 at = cell;
+        if (key == 0u) {
+            // Being covered: take the farthest surface around (the background the nearer one
+            // moves over), up to 4 motion pixels away.
+            uint farthest = 0xFFFFFFFFu;
+            for (int y = -2; y <= 2; ++y) {
+                for (int x = -2; x <= 2; ++x) {
+                    const ivec2 near_cell = clamp(cell + ivec2(x, y) * 2, ivec2(0), last);
+                    const uint near_key = imageLoad(SplatKey, near_cell).r;
+                    if (near_key != 0u && near_key < farthest) {
+                        farthest = near_key;
+                        at = near_cell;
+                    }
+                }
+            }
+            covered = farthest != 0xFFFFFFFFu;
+            key = covered ? farthest : 0u;
+        }
+        if (key != 0u) {
+            motion = texelFetch(SplatMotion, at, 0).rg / motion_size;
+            surface_depth = uintBitsToFloat(key - 1u);
+            has_depth = true;
+        } else {
+            motion = texelFetch(MotionVectors, cell, 0).rg / motion_size;
+        }
+    } else {
+        // Median-filtered motion vector (reduces outlier jitter)
+        motion = sampleMotionMedian(uv) / motion_size;
     }
 
     const vec2 forward_unclamped = uv + motion * blend_factor;
@@ -104,28 +161,40 @@ void main() {
     const vec4 forward_color = texture(PreviousFrame, forward_uv);
     const vec4 backward_color = texture(CurrentFrame, backward_uv);
 
-    // A sample is unusable off screen (content entering or leaving exists in one frame only) or,
-    // for a moving pixel, on static content seen through the motion. Use the other one then.
+    // A sample is unusable off screen (content entering or leaving exists in one frame only).
     bool forward_valid = forward_unclamped == forward_uv;
     bool backward_valid = backward_unclamped == backward_uv;
+    if (has_depth) {
+        if (covered) {
+            backward_valid = false;
+        } else {
+            // Hidden behind something nearer in the previous frame (uncovered since): only the
+            // current frame shows it.
+            const ivec2 last = ivec2(motion_size) - 1;
+            const ivec2 previous_cell = clamp(ivec2(forward_uv * motion_size), ivec2(0), last);
+            const float previous_depth = texelFetch(PreviousDepth, previous_cell, 0).r;
+            if (previous_depth > surface_depth * (1.0 + DEPTH_TOLERANCE) + 1.0e-6) {
+                forward_valid = false;
+            }
+        }
+    }
+    // For a moving pixel, static content (the HUD) seen through the motion belongs to neither
+    // frame's version of it.
     if (length(motion * render_size) > 1.0) {
-        forward_valid = forward_valid &&
-                        ColorDistance(forward_color, texture(CurrentFrame, forward_uv)) >=
-                            STATIC_THRESHOLD;
-        backward_valid = backward_valid &&
-                         ColorDistance(texture(PreviousFrame, backward_uv), backward_color) >=
-                             STATIC_THRESHOLD;
+        forward_valid = forward_valid && !IsStatic(forward_uv);
+        backward_valid = backward_valid && !IsStatic(backward_uv);
     }
 
     vec4 interpolated;
     if (forward_valid != backward_valid) {
         interpolated = forward_valid ? forward_color : backward_color;
     } else {
-        // Where the two warped samples disagree, the motion doesn't describe this pixel (an
-        // animation frame changed, or something was uncovered). Blending them ghosts both
-        // versions, so show the nearer real frame there instead.
+        // Where the two warped samples disagree, the motion doesn't describe this pixel (particles,
+        // an animation frame changed). Blending them ghosts both versions, so lean towards the
+        // warped sample nearer in time there; the unwarped frame would stand out from its warped
+        // neighbours.
         interpolated = mix(forward_color, backward_color, blend_factor);
-        const vec4 nearest = blend_factor < 0.5 ? previous_here : current_here;
+        const vec4 nearest = blend_factor < 0.5 ? forward_color : backward_color;
         interpolated = mix(interpolated, nearest,
                            smoothstep(0.04, 0.12, ColorDistance(forward_color, backward_color)));
     }

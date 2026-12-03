@@ -1,0 +1,37 @@
+// SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+#version 460 core
+
+// Per pixel, for how many frames in a row it has kept the colour it had when the count started.
+// Frame generation shows pixels kept for a few frames (the HUD, still scenery) unwarped. Counting
+// against that colour, not the last frame's, keeps slowly moving dark walls out: they change
+// little from one frame to the next, but soon drift from the colour they started at.
+
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(binding = 0) uniform sampler2D CurrentFrame;
+layout(binding = 1, rgba8) uniform image2D Anchor; // rgb: the colour, a: frames kept / 255
+
+layout(push_constant) uniform PushConstants {
+    ivec2 size;
+    int reset;
+};
+
+// Mean absolute RGB difference under which a pixel still has its colour.
+const float STILL_THRESHOLD = 0.008;
+
+void main() {
+    const ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(p, size))) {
+        return;
+    }
+    const vec3 current = texelFetch(CurrentFrame, p, 0).rgb;
+    vec4 anchor = imageLoad(Anchor, p);
+    if (reset == 0 && dot(abs(anchor.rgb - current), vec3(1.0 / 3.0)) < STILL_THRESHOLD) {
+        anchor.a = min(anchor.a + 1.0 / 255.0, 1.0);
+    } else {
+        anchor = vec4(current, 0.0);
+    }
+    imageStore(Anchor, p, anchor);
+}

@@ -1,0 +1,42 @@
+// SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+#version 460 core
+
+// Moves the current frame's motion to where each pixel is at the generated frame's time, the
+// nearest surface winning where several land on one pixel: the first pass keeps the nearest depth
+// per pixel, the second writes the motion of the pixel that has it. Pixels nothing lands on are
+// being covered by the current frame and come from the previous one.
+
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(binding = 0) uniform sampler2D Motion; // to the previous frame, in this image's pixels
+layout(binding = 1) uniform sampler2D Depth;  // reversed: larger is nearer
+layout(binding = 2, r32ui) uniform uimage2D Key; // depth bits + 1, 0 where nothing landed
+layout(binding = 3, rg16f) uniform writeonly image2D SplatMotion;
+
+layout(push_constant) uniform PushConstants {
+    ivec2 size;
+    float to_current; // 1 - the generated frame's time
+    int pass_index;
+};
+
+void main() {
+    const ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(p, size))) {
+        return;
+    }
+    const vec2 motion = texelFetch(Motion, p, 0).rg;
+    // At time t a pixel of the current frame is (1 - t) of its motion back towards the previous.
+    const ivec2 at = ivec2(floor(vec2(p) + 0.5 + motion * to_current));
+    if (any(lessThan(at, ivec2(0))) || any(greaterThanEqual(at, size))) {
+        return;
+    }
+    // Positive floats order like their bits.
+    const uint key = floatBitsToUint(max(texelFetch(Depth, p, 0).r, 0.0)) + 1u;
+    if (pass_index == 0) {
+        imageAtomicMax(Key, at, key);
+    } else if (imageLoad(Key, at).r == key) {
+        imageStore(SplatMotion, at, vec4(motion, 0.0, 0.0));
+    }
+}

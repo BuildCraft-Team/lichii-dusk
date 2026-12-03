@@ -24,6 +24,7 @@
 #endif
 #include "video_core/renderer_vulkan/vk_render_pass_cache.h"
 #include "video_core/renderer_vulkan/pass_label.h"
+#include "video_core/renderer_vulkan/present/frame_gen_game_inputs.h"
 #include "video_core/renderer_vulkan/vk_staging_buffer_pool.h"
 #include "video_core/render_trace.h"
 #include "video_core/texture_cache/depth_image_reuse.h"
@@ -330,6 +331,13 @@ public:
     std::optional<std::chrono::steady_clock::time_point> fsr3_last_evaluation;
     /// Smoothed time between upscales: a gap of 4 of these (at least 250 ms) resets the history.
     f32 upscale_interval_ms = 1000.0f / 30.0f;
+    /// The Duskbloods' motion vectors and depth, kept for frame generation (FrameGenGameInputs).
+    FrameGenGameInputs frame_gen_inputs;
+    /// Copies an evaluation's motion vectors and depth (render_size of them) into
+    /// frame_gen_inputs.
+    void CaptureFrameGenInputs(ImageView& motion_vectors, ImageView& depth,
+                               std::array<u32, 2> render_size, std::array<f32, 2> motion_scale,
+                               std::array<u32, 2> max_render_size, bool reset);
 
     /// Draws an upscaler's RGBA16F output (source_size of it) over the DLSS output and returns it
     /// to GENERAL.

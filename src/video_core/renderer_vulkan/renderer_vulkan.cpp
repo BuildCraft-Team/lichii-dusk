@@ -593,7 +593,24 @@ void RendererVulkan::Composite(std::span<const Tegra::FramebufferConfig> framebu
 
     // Before Process: a paused gate also skips the frame generation GPU work.
     const bool gate_open = FrameGenGateOpen(frame_gen.FrameInterval());
-    frame_gen.Process(device, frame, frame->image_format, GuestExtent(framebuffers), gate_open);
+    // Where the game's image lies in the frame, for frame generation with its motion vectors.
+    FrameGenScreen game_screen{};
+    if (framebuffers.size() == 1 && framebuffers.front().width != 0 &&
+        framebuffers.front().height != 0) {
+        const Tegra::FramebufferConfig& framebuffer = framebuffers.front();
+        const auto screen = render_window.GetFramebufferLayout().screen;
+        const auto crop =
+            Tegra::NormalizeCrop(framebuffer, framebuffer.width, framebuffer.height);
+        game_screen = FrameGenScreen{
+            .rect{
+                .offset = {static_cast<s32>(screen.left), static_cast<s32>(screen.top)},
+                .extent = {screen.GetWidth(), screen.GetHeight()},
+            },
+            .crop = {crop.left, crop.top, crop.right, crop.bottom},
+        };
+    }
+    frame_gen.Process(device, frame, frame->image_format, GuestExtent(framebuffers), gate_open,
+                      rasterizer.FrameGenInputs(), game_screen);
 
     const size_t generated_frames = frame_gen.GeneratedFrameCount();
     perf_generated = generated_frames;

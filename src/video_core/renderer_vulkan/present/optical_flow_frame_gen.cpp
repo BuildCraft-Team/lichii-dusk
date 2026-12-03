@@ -10,9 +10,12 @@
 #include "video_core/renderer_vulkan/vk_shader_util.h"
 #include "video_core/vulkan_common/vulkan_device.h"
 
+#include "video_core/host_shaders/frame_gen_game_motion_comp_spv.h"
 #include "video_core/host_shaders/frame_gen_interpolation_comp_spv.h"
 #include "video_core/host_shaders/frame_gen_flow_search_comp_spv.h"
 #include "video_core/host_shaders/frame_gen_luma_downsample_comp_spv.h"
+#include "video_core/host_shaders/frame_gen_splat_comp_spv.h"
+#include "video_core/host_shaders/frame_gen_static_comp_spv.h"
 
 namespace Vulkan {
 
@@ -154,8 +157,40 @@ struct InterpPushConstants {
     float inv_render_h;
     float render_w;
     float render_h;
+    float motion_w;
+    float motion_h;
     float blend_factor;
-    float flow_scale;
+    s32 game_motion;
+};
+
+struct GameMotionPushConstants {
+    float screen_x;
+    float screen_y;
+    float screen_w;
+    float screen_h;
+    float crop_x;
+    float crop_y;
+    float crop_w;
+    float crop_h;
+    float motion_scale_x;
+    float motion_scale_y;
+    s32 width;
+    s32 height;
+    s32 render_width;
+    s32 render_height;
+};
+
+struct SplatPushConstants {
+    s32 width;
+    s32 height;
+    float to_current;
+    s32 pass_index;
+};
+
+struct StaticPushConstants {
+    s32 width;
+    s32 height;
+    s32 reset;
 };
 
 namespace {
@@ -163,13 +198,16 @@ namespace {
 /// Full search radius at the coarsest level, in its pixels (32 frame pixels each).
 constexpr s32 COARSE_SEARCH_RADIUS = 6;
 
-vk::DescriptorSetLayout CreateComputeSetLayout(const Device& device, u32 samplers) {
+constexpr VkDescriptorType SAMPLED = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+constexpr VkDescriptorType STORAGE = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+
+vk::DescriptorSetLayout CreateSetLayout(const Device& device,
+                                        std::span<const VkDescriptorType> types) {
     std::vector<VkDescriptorSetLayoutBinding> bindings;
-    for (u32 binding = 0; binding <= samplers; ++binding) {
+    for (u32 binding = 0; binding < types.size(); ++binding) {
         bindings.push_back(VkDescriptorSetLayoutBinding{
             .binding = binding,
-            .descriptorType = binding < samplers ? VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER
-                                                 : VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
+            .descriptorType = types[binding],
             .descriptorCount = 1,
             .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT,
             .pImmutableSamplers = nullptr,
@@ -182,6 +220,13 @@ vk::DescriptorSetLayout CreateComputeSetLayout(const Device& device, u32 sampler
         .bindingCount = static_cast<u32>(bindings.size()),
         .pBindings = bindings.data(),
     });
+}
+
+/// `samplers` sampled images, then one storage image.
+vk::DescriptorSetLayout CreateComputeSetLayout(const Device& device, u32 samplers) {
+    std::vector<VkDescriptorType> types(samplers, SAMPLED);
+    types.push_back(STORAGE);
+    return CreateSetLayout(device, types);
 }
 
 vk::PipelineLayout CreateComputePipelineLayout(const Device& device,
@@ -239,6 +284,55 @@ u32 GroupCount(u32 size) {
     return (size + 15) / 16;
 }
 
+/// Descriptor writes for a set written each use; holds the image infos they point to.
+class SetWriter {
+public:
+    explicit SetWriter(VkDescriptorSet set_) : set{set_} {
+        infos.reserve(16);
+    }
+
+    void Sampled(VkSampler sampler, VkImageView view) {
+        writes.push_back(CreateWriteDescriptorSet(infos, sampler, view, set, binding++));
+    }
+
+    void Storage(VkImageView view) {
+        infos.push_back(VkDescriptorImageInfo{
+            .sampler = VK_NULL_HANDLE,
+            .imageView = view,
+            .imageLayout = VK_IMAGE_LAYOUT_GENERAL,
+        });
+        writes.push_back(VkWriteDescriptorSet{
+            .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+            .pNext = nullptr,
+            .dstSet = set,
+            .dstBinding = binding++,
+            .dstArrayElement = 0,
+            .descriptorCount = 1,
+            .descriptorType = STORAGE,
+            .pImageInfo = &infos.back(),
+            .pBufferInfo = nullptr,
+            .pTexelBufferView = nullptr,
+        });
+    }
+
+    VkDescriptorSet Write(const Device& device) {
+        device.GetLogical().UpdateDescriptorSets(writes, {});
+        return set;
+    }
+
+private:
+    VkDescriptorSet set;
+    u32 binding{};
+    std::vector<VkDescriptorImageInfo> infos;
+    std::vector<VkWriteDescriptorSet> writes;
+};
+
+constexpr std::array INTERP_BINDINGS{SAMPLED, SAMPLED, SAMPLED, STORAGE, STORAGE,
+                                     SAMPLED, SAMPLED, SAMPLED, SAMPLED};
+constexpr std::array GAME_MOTION_BINDINGS{SAMPLED, SAMPLED, STORAGE, STORAGE};
+constexpr std::array SPLAT_BINDINGS{SAMPLED, SAMPLED, STORAGE, STORAGE};
+constexpr std::array STATIC_BINDINGS{SAMPLED, STORAGE};
+
 } // Anonymous namespace
 
 OpticalFlowFrameGen::OpticalFlowFrameGen(const Device& device, MemoryAllocator& memory_allocator,
@@ -254,7 +348,9 @@ OpticalFlowFrameGen::OpticalFlowFrameGen(const Device& device, MemoryAllocator& 
 OpticalFlowFrameGen::~OpticalFlowFrameGen() = default;
 
 void OpticalFlowFrameGen::CreateResources(const Device& device) {
-    m_linear_sampler = CreateBilinearSampler(device);
+    // Clamped to the edge: a border colour pulled motion and colour at the frame's edges to black.
+    m_linear_sampler = CreateBilinearSampler(device, VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE);
+    m_nearest_sampler = CreateNearestNeighborSampler(device);
 
     m_history_image = CreateWrappedImage(m_allocator, m_extent, m_format);
     m_history_view = CreateWrappedImageView(device, m_history_image, m_format);
@@ -295,6 +391,21 @@ void OpticalFlowFrameGen::CreateResources(const Device& device) {
         level.motion_view = CreateWrappedImageView(device, level.motion, VK_FORMAT_R16G16_SFLOAT);
     }
 
+    const VkExtent2D motion_extent = m_levels[0].extent;
+    for (size_t parity = 0; parity < 2; ++parity) {
+        m_depth[parity] = CreateWrappedImage(m_allocator, motion_extent, VK_FORMAT_R32_SFLOAT);
+        m_depth_view[parity] =
+            CreateWrappedImageView(device, m_depth[parity], VK_FORMAT_R32_SFLOAT);
+    }
+    m_splat_key = CreateWrappedImage(m_allocator, motion_extent, VK_FORMAT_R32_UINT);
+    m_splat_key_view = CreateWrappedImageView(device, m_splat_key, VK_FORMAT_R32_UINT);
+    m_splat_motion = CreateWrappedImage(m_allocator, motion_extent, VK_FORMAT_R16G16_SFLOAT);
+    m_splat_motion_view =
+        CreateWrappedImageView(device, m_splat_motion, VK_FORMAT_R16G16_SFLOAT);
+    m_static_anchor = CreateWrappedImage(m_allocator, m_extent, VK_FORMAT_R8G8B8A8_UNORM);
+    m_static_anchor_view =
+        CreateWrappedImageView(device, m_static_anchor, VK_FORMAT_R8G8B8A8_UNORM);
+
     constexpr u32 SETS = 2 * 2 * FLOW_LEVELS;
     const std::array pool_sizes{
         VkDescriptorPoolSize{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 2 * 4 * FLOW_LEVELS},
@@ -313,7 +424,14 @@ void OpticalFlowFrameGen::CreateResources(const Device& device) {
 void OpticalFlowFrameGen::CreateShaders(const Device& device) {
     m_downsample_shader = BuildShader(device, FRAME_GEN_LUMA_DOWNSAMPLE_COMP_SPV);
     m_search_shader = BuildShader(device, FRAME_GEN_FLOW_SEARCH_COMP_SPV);
-    m_interp_shader = BuildShader(device, FRAME_GEN_INTERPOLATION_COMP_SPV);
+}
+
+void OpticalFlowFrameGen::CreatePass(const Device& device, Pass& pass, std::span<const u32> code,
+                                     std::span<const VkDescriptorType> bindings, u32 push_size) {
+    pass.shader = BuildShader(device, code);
+    pass.set_layout = CreateSetLayout(device, bindings);
+    pass.pipeline_layout = CreateComputePipelineLayout(device, pass.set_layout, push_size);
+    pass.pipeline = CreateComputePipeline(device, pass.pipeline_layout, pass.shader);
 }
 
 void OpticalFlowFrameGen::CreatePipelines(const Device& device) {
@@ -328,16 +446,36 @@ void OpticalFlowFrameGen::CreatePipelines(const Device& device) {
                                                        sizeof(SearchPushConstants));
     m_search_pipeline = CreateComputePipeline(device, m_search_pipe_layout, m_search_shader);
 
-    m_interp_desc_layout = CreateComputeSetLayout(device, 3);
-    m_interp_pipe_layout = CreateComputePipelineLayout(device, m_interp_desc_layout,
-                                                       sizeof(InterpPushConstants));
-    m_interp_pipeline = CreateComputePipeline(device, m_interp_pipe_layout, m_interp_shader);
+    CreatePass(device, m_interp, FRAME_GEN_INTERPOLATION_COMP_SPV, INTERP_BINDINGS,
+               sizeof(InterpPushConstants));
+    CreatePass(device, m_game_pass, FRAME_GEN_GAME_MOTION_COMP_SPV, GAME_MOTION_BINDINGS,
+               sizeof(GameMotionPushConstants));
+    CreatePass(device, m_splat, FRAME_GEN_SPLAT_COMP_SPV, SPLAT_BINDINGS,
+               sizeof(SplatPushConstants));
+    CreatePass(device, m_static, FRAME_GEN_STATIC_COMP_SPV, STATIC_BINDINGS,
+               sizeof(StaticPushConstants));
 
     std::vector<VkDescriptorSetLayout> downsample_layouts(2 * FLOW_LEVELS,
                                                           *m_downsample_desc_layout);
     std::vector<VkDescriptorSetLayout> search_layouts(2 * FLOW_LEVELS, *m_search_desc_layout);
     m_downsample_desc_sets = CreateWrappedDescriptorSets(m_desc_pool, downsample_layouts);
     m_search_desc_sets = CreateWrappedDescriptorSets(m_desc_pool, search_layouts);
+}
+
+void OpticalFlowFrameGen::EnsureDescriptorAllocators(const Device& device, Scheduler& scheduler) {
+    if (m_pass_pool) {
+        return;
+    }
+    m_pass_pool.emplace(device, scheduler);
+    const auto allocator = [&](Pass& pass, u32 textures, u32 images) {
+        pass.allocator = m_pass_pool->Allocator(
+            device, scheduler, *pass.set_layout,
+            DescriptorBankInfo{.textures = textures, .images = images});
+    };
+    allocator(m_interp, 7, 2);
+    allocator(m_game_pass, 2, 2);
+    allocator(m_splat, 2, 2);
+    allocator(m_static, 1, 1);
 }
 
 void OpticalFlowFrameGen::WriteFlowDescriptors(const Device& device) {
@@ -388,6 +526,24 @@ void OpticalFlowFrameGen::WriteFlowDescriptors(const Device& device) {
     device.GetLogical().UpdateDescriptorSets(updates, {});
 }
 
+VkDescriptorSet OpticalFlowFrameGen::WriteGameMotionSet(const Device& device,
+                                                        const OpticalFlowGameMotion& game,
+                                                        u32 parity) {
+    SetWriter writer{m_game_pass.allocator.Commit()};
+    writer.Sampled(*m_nearest_sampler, game.motion);
+    writer.Sampled(*m_nearest_sampler, game.depth);
+    writer.Storage(*m_levels[0].motion_view);
+    writer.Storage(*m_depth_view[parity]);
+    return writer.Write(device);
+}
+
+VkDescriptorSet OpticalFlowFrameGen::WriteStaticSet(const Device& device) {
+    SetWriter writer{m_static.allocator.Commit()};
+    writer.Sampled(*m_nearest_sampler, *m_current_view);
+    writer.Storage(*m_static_anchor_view);
+    return writer.Write(device);
+}
+
 void OpticalFlowFrameGen::RecordFlow(vk::CommandBuffer cmdbuf, u32 parity, bool search) const {
     ComputeToComputeBarrier(cmdbuf);
     cmdbuf.BindPipeline(VK_PIPELINE_BIND_POINT_COMPUTE, *m_downsample_pipeline);
@@ -426,106 +582,215 @@ void OpticalFlowFrameGen::RecordFlow(vk::CommandBuffer cmdbuf, u32 parity, bool 
     }
 }
 
+void OpticalFlowFrameGen::RecordStatic(vk::CommandBuffer cmdbuf, VkDescriptorSet set,
+                                       bool reset) const {
+    // The last generated frames read the counts.
+    ComputeToComputeBarrier(cmdbuf);
+    cmdbuf.BindPipeline(VK_PIPELINE_BIND_POINT_COMPUTE, *m_static.pipeline);
+    cmdbuf.BindDescriptorSets(VK_PIPELINE_BIND_POINT_COMPUTE, *m_static.pipeline_layout, 0, set,
+                              {});
+    cmdbuf.PushConstants(*m_static.pipeline_layout, VK_SHADER_STAGE_COMPUTE_BIT,
+                         StaticPushConstants{
+                             .width = static_cast<s32>(m_extent.width),
+                             .height = static_cast<s32>(m_extent.height),
+                             .reset = reset ? 1 : 0,
+                         });
+    cmdbuf.Dispatch(GroupCount(m_extent.width), GroupCount(m_extent.height), 1);
+    ComputeToComputeBarrier(cmdbuf);
+}
+
 void OpticalFlowFrameGen::Process(const Device& device, Scheduler& scheduler, VkImage current_frame,
-                                  VkImageView, u64 frame_count) {
+                                  VkImageView, u64 frame_count, const OpticalFlowGameMotion* game) {
+    EnsureDescriptorAllocators(device, scheduler);
     if (frame_count == 0) {
         m_has_history = false;
         m_flow_valid = false;
     }
+    if (m_has_history && frame_count == m_last_frame_count) {
+        return;
+    }
     const u32 parity = m_parity;
     m_parity ^= 1;
+
+    const VkDescriptorSet static_set = WriteStaticSet(device);
+    VkDescriptorSet game_set = VK_NULL_HANDLE;
+    GameMotionPushConstants game_constants{};
+    if (game) {
+        game_set = WriteGameMotionSet(device, *game, parity);
+        // The game's image region in the motion image's pixels (half the frame's).
+        const VkExtent2D motion_extent = m_levels[0].extent;
+        const float to_motion_x =
+            static_cast<float>(motion_extent.width) / static_cast<float>(m_extent.width);
+        const float to_motion_y =
+            static_cast<float>(motion_extent.height) / static_cast<float>(m_extent.height);
+        game_constants = GameMotionPushConstants{
+            .screen_x = static_cast<float>(game->screen.offset.x) * to_motion_x,
+            .screen_y = static_cast<float>(game->screen.offset.y) * to_motion_y,
+            .screen_w = static_cast<float>(game->screen.extent.width) * to_motion_x,
+            .screen_h = static_cast<float>(game->screen.extent.height) * to_motion_y,
+            .crop_x = game->crop[0],
+            .crop_y = game->crop[1],
+            .crop_w = game->crop[2] - game->crop[0],
+            .crop_h = game->crop[3] - game->crop[1],
+            .motion_scale_x = game->motion_scale[0],
+            .motion_scale_y = game->motion_scale[1],
+            .width = static_cast<s32>(motion_extent.width),
+            .height = static_cast<s32>(motion_extent.height),
+            .render_width = static_cast<s32>(game->render_size.width),
+            .render_height = static_cast<s32>(game->render_size.height),
+        };
+    }
+    // The motion: from the game's vectors and depth, or searched for in the luma pyramid.
+    const auto record_motion = [this, parity, game_set, game_constants](vk::CommandBuffer cmdbuf,
+                                                                        bool search) {
+        if (game_set == VK_NULL_HANDLE) {
+            RecordFlow(cmdbuf, parity, search);
+            return;
+        }
+        // The last generated frames read the motion and depth images.
+        ComputeToComputeBarrier(cmdbuf);
+        cmdbuf.BindPipeline(VK_PIPELINE_BIND_POINT_COMPUTE, *m_game_pass.pipeline);
+        cmdbuf.BindDescriptorSets(VK_PIPELINE_BIND_POINT_COMPUTE,
+                                  *m_game_pass.pipeline_layout, 0, game_set, {});
+        cmdbuf.PushConstants(*m_game_pass.pipeline_layout, VK_SHADER_STAGE_COMPUTE_BIT,
+                             game_constants);
+        cmdbuf.Dispatch(GroupCount(static_cast<u32>(game_constants.width)),
+                        GroupCount(static_cast<u32>(game_constants.height)), 1);
+        ComputeToComputeBarrier(cmdbuf);
+    };
+
     if (!m_has_history) {
-        // First frame: populate history, the current-frame copy and this frame's luma pyramid.
-        scheduler.Record([this, current_frame, parity](vk::CommandBuffer cmdbuf) {
+        // First frame: populate history, the current-frame copy and this frame's motion inputs
+        // (its luma pyramid, or with the game's motion its depth).
+        scheduler.Record([this, current_frame, static_set, record_motion](vk::CommandBuffer cmdbuf) {
             CopyImageToTwo(cmdbuf, current_frame, *m_history_image, *m_current_image, m_extent);
+            // Generated frames of the last frames before a restart may still read these.
             std::vector<VkImageMemoryBarrier> barriers;
+            const auto discard = [&](const vk::Image& image) {
+                barriers.push_back(MakeBarrier(*image, 0, VK_ACCESS_SHADER_WRITE_BIT,
+                                               VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL));
+            };
             for (const FlowLevel& level : m_levels) {
-                barriers.push_back(MakeBarrier(*level.luma[0], 0, VK_ACCESS_SHADER_WRITE_BIT,
-                                               VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL));
-                barriers.push_back(MakeBarrier(*level.luma[1], 0, VK_ACCESS_SHADER_WRITE_BIT,
-                                               VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL));
-                barriers.push_back(MakeBarrier(*level.motion, 0, VK_ACCESS_SHADER_WRITE_BIT,
-                                               VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL));
+                discard(level.luma[0]);
+                discard(level.luma[1]);
+                discard(level.motion);
             }
-            cmdbuf.PipelineBarrier(VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+            discard(m_depth[0]);
+            discard(m_depth[1]);
+            discard(m_splat_key);
+            discard(m_splat_motion);
+            discard(m_static_anchor);
+            cmdbuf.PipelineBarrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT |
+                                       VK_PIPELINE_STAGE_TRANSFER_BIT,
                                    VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, {}, {}, barriers);
-            RecordFlow(cmdbuf, parity, false);
+            RecordStatic(cmdbuf, static_set, true);
+            record_motion(cmdbuf, false);
         });
         m_has_history = true;
         m_last_frame_count = frame_count;
-        return;
-    }
-
-    if (frame_count == m_last_frame_count) {
-        m_parity ^= 1;
+        m_game_motion = game != nullptr;
+        m_motion_parity = parity;
         return;
     }
     m_last_frame_count = frame_count;
 
-    scheduler.Record([this, current_frame, parity](vk::CommandBuffer cmdbuf) {
+    scheduler.Record([this, current_frame, static_set, record_motion](vk::CommandBuffer cmdbuf) {
         CopyImageToImage(cmdbuf, *m_current_image, *m_history_image, m_extent);
         CopyImageToImage(cmdbuf, current_frame, *m_current_image, m_extent);
-        RecordFlow(cmdbuf, parity, true);
+        RecordStatic(cmdbuf, static_set, false);
+        record_motion(cmdbuf, true);
     });
 
     m_flow_valid = true;
+    m_game_motion = game != nullptr;
+    m_motion_parity = parity;
 }
 
 void OpticalFlowFrameGen::Generate(const Device& device, Scheduler& scheduler, VkImage destination,
-                                   VkImageView destination_storage_view, float blend_factor,
-                                   float flow_scale) {
+                                   VkImageView destination_storage_view, float blend_factor) {
     if (!m_has_history || !m_flow_valid) {
         return;
     }
+    const VkImageView current_depth = *m_depth_view[m_motion_parity];
+    const VkImageView previous_depth = *m_depth_view[m_motion_parity ^ 1];
 
-    // ── Descriptor caching for interpolation ───────────────────────────
-    if (!m_interp_pool) {
-        m_interp_pool.emplace(device, scheduler);
-        m_interp_allocator = m_interp_pool->Allocator(device, scheduler, *m_interp_desc_layout,
-                                                      DescriptorBankInfo{.textures = 3, .images = 1});
+    SetWriter interp{m_interp.allocator.Commit()};
+    interp.Sampled(*m_linear_sampler, *m_current_view);
+    interp.Sampled(*m_linear_sampler, *m_history_view);
+    interp.Sampled(*m_linear_sampler, *m_levels[0].motion_view);
+    interp.Storage(destination_storage_view);
+    interp.Storage(*m_splat_key_view);
+    interp.Sampled(*m_nearest_sampler, *m_splat_motion_view);
+    interp.Sampled(*m_nearest_sampler, current_depth);
+    interp.Sampled(*m_nearest_sampler, previous_depth);
+    interp.Sampled(*m_nearest_sampler, *m_static_anchor_view);
+    const VkDescriptorSet interp_set = interp.Write(device);
+
+    VkDescriptorSet splat_set = VK_NULL_HANDLE;
+    if (m_game_motion) {
+        SetWriter splat{m_splat.allocator.Commit()};
+        splat.Sampled(*m_nearest_sampler, *m_levels[0].motion_view);
+        splat.Sampled(*m_nearest_sampler, current_depth);
+        splat.Storage(*m_splat_key_view);
+        splat.Storage(*m_splat_motion_view);
+        splat_set = splat.Write(device);
     }
-    const VkDescriptorSet set = m_interp_allocator.Commit();
-    std::vector<VkDescriptorImageInfo> image_infos;
-    image_infos.reserve(4);
-    std::vector<VkWriteDescriptorSet> updates{
-        CreateWriteDescriptorSet(image_infos, *m_linear_sampler, *m_current_view, set, 0),
-        CreateWriteDescriptorSet(image_infos, *m_linear_sampler, *m_history_view, set, 1),
-        CreateWriteDescriptorSet(image_infos, *m_linear_sampler, *m_levels[0].motion_view, set, 2),
-    };
-
-    const VkDescriptorImageInfo dest_info{
-        .imageView = destination_storage_view,
-        .imageLayout = VK_IMAGE_LAYOUT_GENERAL,
-    };
-    updates.push_back(VkWriteDescriptorSet{
-        .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
-        .dstSet = set,
-        .dstBinding = 3,
-        .descriptorCount = 1,
-        .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
-        .pImageInfo = &dest_info,
-    });
-    device.GetLogical().UpdateDescriptorSets(updates, {});
 
     // Interpolation dispatches at full resolution
     const u32 out_w = m_extent.width;
     const u32 out_h = m_extent.height;
+    const VkExtent2D motion_extent = m_levels[0].extent;
     const InterpPushConstants constants{
         .inv_render_w = 1.0f / static_cast<float>(out_w),
         .inv_render_h = 1.0f / static_cast<float>(out_h),
         .render_w = static_cast<float>(out_w),
         .render_h = static_cast<float>(out_h),
+        .motion_w = static_cast<float>(motion_extent.width),
+        .motion_h = static_cast<float>(motion_extent.height),
         .blend_factor = blend_factor,
-        .flow_scale = flow_scale,
+        .game_motion = m_game_motion ? 1 : 0,
     };
 
-    scheduler.Record([this, constants, out_w, out_h, set, destination](vk::CommandBuffer cmdbuf) {
+    scheduler.Record([this, constants, out_w, out_h, interp_set, splat_set, motion_extent,
+                      destination](vk::CommandBuffer cmdbuf) {
+        if (splat_set != VK_NULL_HANDLE) {
+            // Each generated frame splats at its own time into a cleared image; the last one may
+            // still be reading it.
+            const VkImage key = *m_splat_key;
+            const VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+            cmdbuf.PipelineBarrier(
+                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0,
+                MakeBarrier(key, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,
+                            VK_ACCESS_TRANSFER_WRITE_BIT, VK_IMAGE_LAYOUT_GENERAL,
+                            VK_IMAGE_LAYOUT_GENERAL));
+            cmdbuf.ClearColorImage(key, VK_IMAGE_LAYOUT_GENERAL, VkClearColorValue{}, range);
+            cmdbuf.PipelineBarrier(
+                VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0,
+                MakeBarrier(key, VK_ACCESS_TRANSFER_WRITE_BIT,
+                            VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,
+                            VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL));
+            cmdbuf.BindPipeline(VK_PIPELINE_BIND_POINT_COMPUTE, *m_splat.pipeline);
+            cmdbuf.BindDescriptorSets(VK_PIPELINE_BIND_POINT_COMPUTE, *m_splat.pipeline_layout, 0,
+                                      splat_set, {});
+            for (s32 pass_index = 0; pass_index < 2; ++pass_index) {
+                cmdbuf.PushConstants(*m_splat.pipeline_layout, VK_SHADER_STAGE_COMPUTE_BIT,
+                                     SplatPushConstants{
+                                         .width = static_cast<s32>(motion_extent.width),
+                                         .height = static_cast<s32>(motion_extent.height),
+                                         .to_current = 1.0f - constants.blend_factor,
+                                         .pass_index = pass_index,
+                                     });
+                cmdbuf.Dispatch(GroupCount(motion_extent.width), GroupCount(motion_extent.height),
+                                1);
+                ComputeToComputeBarrier(cmdbuf);
+            }
+        }
         DiscardForComputeWrite(cmdbuf, destination);
-        cmdbuf.BindPipeline(VK_PIPELINE_BIND_POINT_COMPUTE, *m_interp_pipeline);
-        cmdbuf.BindDescriptorSets(VK_PIPELINE_BIND_POINT_COMPUTE, *m_interp_pipe_layout, 0,
-                                  set, {});
-        cmdbuf.PushConstants(*m_interp_pipe_layout, VK_SHADER_STAGE_COMPUTE_BIT, constants);
-        cmdbuf.Dispatch((out_w + 15) / 16, (out_h + 15) / 16, 1);
+        cmdbuf.BindPipeline(VK_PIPELINE_BIND_POINT_COMPUTE, *m_interp.pipeline);
+        cmdbuf.BindDescriptorSets(VK_PIPELINE_BIND_POINT_COMPUTE, *m_interp.pipeline_layout, 0,
+                                  interp_set, {});
+        cmdbuf.PushConstants(*m_interp.pipeline_layout, VK_SHADER_STAGE_COMPUTE_BIT, constants);
+        cmdbuf.Dispatch(GroupCount(out_w), GroupCount(out_h), 1);
     });
 }
 
