@@ -30,7 +30,10 @@ public:
     explicit FrameGen(MemoryAllocator& memory_allocator, Scheduler& scheduler);
     ~FrameGen();
 
-    void Process(const Device& device, Frame* frame, VkFormat format, VkExtent2D guest_extent);
+    /// gate_open: false while the FPS gate (FrameGenGateOpen) pauses frame generation; then no
+    /// frame generation work runs and the warm-up starts over on resume.
+    void Process(const Device& device, Frame* frame, VkFormat format, VkExtent2D guest_extent,
+                 bool gate_open);
 
     /// free_frames: the present frames free now (PresentManager::FreeFrames).
     /// blocked: the time the renderer waited for the present thread since the last call.

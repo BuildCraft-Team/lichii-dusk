@@ -259,7 +259,7 @@ FrameGen::FrameGen(MemoryAllocator& memory_allocator_, Scheduler& scheduler_)
 FrameGen::~FrameGen() = default;
 
 void FrameGen::Process(const Device& device, Frame* frame, VkFormat format,
-                       VkExtent2D guest_extent) {
+                       VkExtent2D guest_extent, bool gate_open) {
     generated = false;
 
     const Settings::FrameGenType chosen = Settings::values.frame_gen_type.GetValue();
@@ -324,6 +324,17 @@ void FrameGen::Process(const Device& device, Frame* frame, VkFormat format,
     }
     SetState(flyhigh_blocked ? VideoCore::FrameGenState::MissingFlyHigh
                              : VideoCore::FrameGenState::Running, format);
+
+    if (!gate_open) {
+        // Paused: no flow, model or LSFG pass on the GPU and no generated frames counted. The
+        // warm-up starts over on resume as after a rebuild (count 0 re-primes the optical flow
+        // history), so the first generated frame is made from fresh frames, never from one held
+        // since before the pause.
+        frame_count = 0;
+        warm_streak = 0;
+        LogActivity();
+        return;
+    }
 
     const u64 count = frame_count++;
     last_count = count;
@@ -461,7 +472,8 @@ void FrameGen::LogActivity() {
         if (activity.generated == 0) {
             LOG_INFO(Render_Vulkan,
                      "Frame generation ({}) idle: {:.0f} game FPS, no frames generated. It waits "
-                     "while the game is below 10 FPS, after hitches, once the target is met and "
+                     "while the game is below the FPS gate (EDEN_NX2_FG_MIN_FPS), after hitches, "
+                     "once the target is met and "
                      "while the display takes no more presents",
                      ModeText(built_type), static_cast<f32>(activity.frames) / seconds);
         } else {

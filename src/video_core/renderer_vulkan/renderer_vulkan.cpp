@@ -150,22 +150,43 @@ VkSurfaceFormatKHR ChooseOutputFormat(const vk::PhysicalDevice& physical, VkSurf
 
 /// Frame generation shows its frames only while the real frame rate is at least
 /// EDEN_NX2_FG_MIN_FPS (default 40; 0 always): below it the generated frames carry large
-/// interpolation errors and add latency. It opens again 10 FPS higher, so it does not flap.
+/// interpolation errors and add latency. It pauses once the rate stays below that for 0.5 s and
+/// resumes once it stays 10 FPS higher for 2 s, so it does not flap (v4.6 test logs: 108 flips
+/// in 240 s, every 0.1-1.5 s). While the rate is unknown (the pacer resets it after a hitch) the
+/// gate keeps its state: a hitch is no reason to resume.
 bool FrameGenGateOpen(f32 interval_s) {
+    using Clock = std::chrono::steady_clock;
+    constexpr Clock::duration PAUSE_AFTER = std::chrono::milliseconds(500);
+    constexpr Clock::duration RESUME_AFTER = std::chrono::seconds(2);
     static const f32 min_fps = [] {
         const char* const value = std::getenv("EDEN_NX2_FG_MIN_FPS");
         return value ? static_cast<f32>(std::strtod(value, nullptr)) : 40.0f;
     }();
     static bool open = true;
-    if (min_fps <= 0.0f || interval_s <= 0.0f) {
+    // When the rate first stood on the other side of the gate, while it still does.
+    static std::optional<Clock::time_point> crossed_since;
+    if (min_fps <= 0.0f) {
         return open = true;
+    }
+    if (interval_s <= 0.0f) {
+        return open;
     }
     const f32 fps = 1.0f / interval_s;
     const bool next = open ? fps >= min_fps : fps >= min_fps + 10.0f;
-    if (next != open) {
-        LOG_INFO(Render_Vulkan, "Frame generation {} at {:.1f} real FPS (gate {:.0f}-{:.0f} FPS)",
-                 next ? "resumes" : "pauses", fps, min_fps, min_fps + 10.0f);
+    if (next == open) {
+        crossed_since.reset();
+        return open;
     }
+    const Clock::time_point now = Clock::now();
+    if (!crossed_since) {
+        crossed_since = now;
+    }
+    if (now - *crossed_since < (open ? PAUSE_AFTER : RESUME_AFTER)) {
+        return open;
+    }
+    crossed_since.reset();
+    LOG_INFO(Render_Vulkan, "Frame generation {} at {:.1f} real FPS (gate {:.0f}-{:.0f} FPS)",
+             next ? "resumes" : "pauses", fps, min_fps, min_fps + 10.0f);
     return open = next;
 }
 
@@ -570,10 +591,11 @@ void RendererVulkan::Composite(std::span<const Tegra::FramebufferConfig> framebu
                                      present_manager.FreeFrames(),
                                      present_manager.TakeBlockedTime()));
 
-    frame_gen.Process(device, frame, frame->image_format, GuestExtent(framebuffers));
+    // Before Process: a paused gate also skips the frame generation GPU work.
+    const bool gate_open = FrameGenGateOpen(frame_gen.FrameInterval());
+    frame_gen.Process(device, frame, frame->image_format, GuestExtent(framebuffers), gate_open);
 
-    const size_t generated_frames =
-        FrameGenGateOpen(frame_gen.FrameInterval()) ? frame_gen.GeneratedFrameCount() : 0;
+    const size_t generated_frames = frame_gen.GeneratedFrameCount();
     perf_generated = generated_frames;
     // Each generated frame keeps the screen for an equal share of the real frame interval. Sent
     // back to back, a high refresh rate display shows it for one refresh only.
