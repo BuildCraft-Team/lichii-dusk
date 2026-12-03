@@ -132,11 +132,14 @@ struct FlyHighFrameGen::Worker {
         FhEngine* engine{};
         FhModel* model{};
         FhStream* stream{};
-        // Vulkan interop: the host's buffers and semaphores as the engine imported them.
-        FhVkBuffer* input{};
-        std::array<FhVkBuffer*, MAX_GENERATIONS> outputs{};
-        FhVkSemaphore* input_ready{};
-        std::array<FhVkSemaphore*, MAX_GENERATIONS> outputs_ready{};
+        // Vulkan interop: the host's ring-buffered buffers and semaphores as the engine imported them.
+        struct ImportedSlot {
+            FhVkBuffer* input{};
+            std::array<FhVkBuffer*, MAX_GENERATIONS> outputs{};
+            FhVkSemaphore* input_ready{};
+            std::array<FhVkSemaphore*, MAX_GENERATIONS> outputs_ready{};
+        };
+        std::array<ImportedSlot, INTEROP_SLOTS> slots{};
         u32 pitch{};
         std::chrono::steady_clock::time_point start{std::chrono::steady_clock::now()};
 
@@ -161,28 +164,34 @@ struct FlyHighFrameGen::Worker {
 
         /// Semaphores first: destroying one waits for the engine's queue, which may still copy.
         void DropInterop() {
-            for (FhVkSemaphore*& semaphore : outputs_ready) {
-                if (semaphore) {
-                    fh.fh_vk_semaphore_destroy(std::exchange(semaphore, nullptr));
+            for (ImportedSlot& imported : slots) {
+                for (FhVkSemaphore*& semaphore : imported.outputs_ready) {
+                    if (semaphore) {
+                        fh.fh_vk_semaphore_destroy(std::exchange(semaphore, nullptr));
+                    }
+                }
+                if (imported.input_ready) {
+                    fh.fh_vk_semaphore_destroy(std::exchange(imported.input_ready, nullptr));
                 }
             }
-            if (input_ready) {
-                fh.fh_vk_semaphore_destroy(std::exchange(input_ready, nullptr));
-            }
-            for (FhVkBuffer*& buffer : outputs) {
-                if (buffer) {
-                    fh.fh_vk_buffer_destroy(std::exchange(buffer, nullptr));
+            for (ImportedSlot& imported : slots) {
+                for (FhVkBuffer*& buffer : imported.outputs) {
+                    if (buffer) {
+                        fh.fh_vk_buffer_destroy(std::exchange(buffer, nullptr));
+                    }
                 }
-            }
-            if (input) {
-                fh.fh_vk_buffer_destroy(std::exchange(input, nullptr));
+                if (imported.input) {
+                    fh.fh_vk_buffer_destroy(std::exchange(imported.input, nullptr));
+                }
             }
         }
     };
 
-    /// What a frame's job made: in-betweens, and with CPU staging their bytes.
+    /// What a frame's job made: in-betweens, its interop ring slot, and with CPU staging their bytes.
     struct Outcome {
         size_t made{};
+        size_t slot_index{};
+        bool drain_signaled{};
         std::array<std::vector<u8>, MAX_GENERATIONS> frames;
     };
 
@@ -259,20 +268,31 @@ struct FlyHighFrameGen::Worker {
     }
 };
 
-/// Zero-copy frames: buffers and binary semaphores this device exports and FlyHigh imports.
+/// Zero-copy frames: ring-buffered buffers and binary semaphores this device exports and FlyHigh
+/// imports so pipelined frames (FRAMES_AHEAD=2) never race on shared buffers or binary semaphores.
 struct FlyHighFrameGen::Interop {
     using RawBuffer = vk::Handle<VkBuffer, VkDevice, vk::DeviceDispatch>;
 
+    struct Slot {
+        // Memory before buffers: members go in reverse, so each buffer goes before its memory.
+        std::array<vk::DeviceMemory, 1 + MAX_GENERATIONS> memory;
+        /// [0] the source frame, [1 + i] in-between i.
+        std::array<RawBuffer, 1 + MAX_GENERATIONS> buffers;
+        vk::Semaphore input_ready;
+        std::array<vk::Semaphore, MAX_GENERATIONS> outputs_ready;
+        /// FlyHigh's copy out or fh_vk_signal signaled it and no host submission waited yet.
+        std::array<bool, MAX_GENERATIONS> signaled{};
+        /// Highest Host scheduler tick touching this slot (input submit, output read, or drain).
+        u64 host_read_tick{};
+        /// True once buffers[0] has been released to VK_QUEUE_FAMILY_EXTERNAL.
+        bool input_external{};
+    };
+
     u32 pitch{};
     u32 family{};
-    // Memory before buffers: members go in reverse, so each buffer goes before its memory.
-    std::array<vk::DeviceMemory, 1 + MAX_GENERATIONS> memory;
-    /// [0] the source frame, [1 + i] in-between i.
-    std::array<RawBuffer, 1 + MAX_GENERATIONS> buffers;
-    vk::Semaphore input_ready;
-    std::array<vk::Semaphore, MAX_GENERATIONS> outputs_ready;
-    /// FlyHigh's copy out signaled it and no submission waited on it yet.
-    std::array<bool, MAX_GENERATIONS> signaled{};
+    size_t cursor{};
+    size_t active_slot{};
+    std::array<Slot, INTEROP_SLOTS> slots;
 };
 
 FlyHighFrameGen::FlyHighFrameGen(const Device& device, MemoryAllocator& memory_allocator,
@@ -372,8 +392,8 @@ FlyHighFrameGen::FlyHighFrameGen(const Device& device, MemoryAllocator& memory_a
         throw;
     }
     if (interop) {
-        LOG_INFO(Render_Vulkan, "FlyHigh Vulkan interop at {}x{}: {}", extent.width,
-                 extent.height, started.info);
+        LOG_INFO(Render_Vulkan, "FlyHigh Vulkan interop ({} slots) at {}x{}: {}", INTEROP_SLOTS,
+                 extent.width, extent.height, started.info);
         return;
     }
     buffer_size = static_cast<VkDeviceSize>(extent.width) * extent.height * 4;
@@ -455,51 +475,11 @@ void FlyHighFrameGen::StartInterop(const Device& device, bool engine_interop,
         .queueFamilyIndexCount = 0,
         .pQueueFamilyIndices = nullptr,
     };
-    std::array<FhVkMemory, 1 + MAX_GENERATIONS> exported{};
-    for (size_t i = 0; i < exported.size(); ++i) {
-        VkBuffer buffer{};
-        vk::Check(dld.vkCreateBuffer(*logical, &buffer_ci, nullptr, &buffer));
-        shared->buffers[i] = Interop::RawBuffer{buffer, *logical, dld};
-        const VkMemoryRequirements requirements = logical.GetBufferMemoryRequirements(buffer);
-        u32 type = VK_MAX_MEMORY_TYPES;
-        for (u32 candidate = 0; candidate < memory_types.memoryTypeCount; ++candidate) {
-            if ((requirements.memoryTypeBits & (1U << candidate)) != 0 &&
-                (memory_types.memoryTypes[candidate].propertyFlags &
-                 VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) != 0) {
-                type = candidate;
-                break;
-            }
-        }
-        if (type == VK_MAX_MEMORY_TYPES) {
-            Fail("no device-local memory type can hold the shared buffers");
-        }
-        const VkMemoryDedicatedAllocateInfo dedicated{
-            .sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO,
-            .pNext = nullptr,
-            .image = VK_NULL_HANDLE,
-            .buffer = buffer,
-        };
-        const VkExportMemoryAllocateInfo export_memory{
-            .sType = VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO,
-            .pNext = &dedicated,
-            .handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_BIT,
-        };
-        shared->memory[i] = logical.AllocateMemory(VkMemoryAllocateInfo{
-            .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
-            .pNext = &export_memory,
-            .allocationSize = requirements.size,
-            .memoryTypeIndex = type,
-        });
-        vk::Check(dld.vkBindBufferMemory(*logical, buffer, *shared->memory[i], 0));
-        const HANDLE handle = shared->memory[i].GetMemoryWin32HandleKHR();
-        handles.push_back(handle);
-        exported[i] = FhVkMemory{
-            .handle = reinterpret_cast<intptr_t>(handle),
-            .allocation_size = requirements.size,
-            .memory_type_index = type,
-        };
-    }
-
+    struct ExportedSlot {
+        std::array<FhVkMemory, 1 + MAX_GENERATIONS> buffers{};
+        intptr_t input_ready{};
+        std::array<intptr_t, MAX_GENERATIONS> outputs_ready{};
+    };
     const VkExportSemaphoreCreateInfo export_semaphore{
         .sType = VK_STRUCTURE_TYPE_EXPORT_SEMAPHORE_CREATE_INFO,
         .pNext = nullptr,
@@ -522,18 +502,65 @@ void FlyHighFrameGen::StartInterop(const Device& device, bool engine_interop,
         handles.push_back(handle);
         return reinterpret_cast<intptr_t>(handle);
     };
-    // Binary semaphores: the scheduler signals and waits on those only.
-    shared->input_ready = logical.CreateSemaphore(semaphore_ci);
-    const intptr_t input_ready = export_handle(shared->input_ready);
-    std::array<intptr_t, MAX_GENERATIONS> outputs_ready{};
-    for (size_t i = 0; i < MAX_GENERATIONS; ++i) {
-        shared->outputs_ready[i] = logical.CreateSemaphore(semaphore_ci);
-        outputs_ready[i] = export_handle(shared->outputs_ready[i]);
+
+    std::array<ExportedSlot, INTEROP_SLOTS> exported{};
+    for (size_t s = 0; s < INTEROP_SLOTS; ++s) {
+        Interop::Slot& ring_slot = shared->slots[s];
+        ExportedSlot& dst = exported[s];
+        for (size_t i = 0; i < dst.buffers.size(); ++i) {
+            VkBuffer buffer{};
+            vk::Check(dld.vkCreateBuffer(*logical, &buffer_ci, nullptr, &buffer));
+            ring_slot.buffers[i] = Interop::RawBuffer{buffer, *logical, dld};
+            const VkMemoryRequirements requirements = logical.GetBufferMemoryRequirements(buffer);
+            u32 type = VK_MAX_MEMORY_TYPES;
+            for (u32 candidate = 0; candidate < memory_types.memoryTypeCount; ++candidate) {
+                if ((requirements.memoryTypeBits & (1U << candidate)) != 0 &&
+                    (memory_types.memoryTypes[candidate].propertyFlags &
+                     VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) != 0) {
+                    type = candidate;
+                    break;
+                }
+            }
+            if (type == VK_MAX_MEMORY_TYPES) {
+                Fail("no device-local memory type can hold the shared buffers");
+            }
+            const VkMemoryDedicatedAllocateInfo dedicated{
+                .sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO,
+                .pNext = nullptr,
+                .image = VK_NULL_HANDLE,
+                .buffer = buffer,
+            };
+            const VkExportMemoryAllocateInfo export_memory{
+                .sType = VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO,
+                .pNext = &dedicated,
+                .handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_BIT,
+            };
+            ring_slot.memory[i] = logical.AllocateMemory(VkMemoryAllocateInfo{
+                .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+                .pNext = &export_memory,
+                .allocationSize = requirements.size,
+                .memoryTypeIndex = type,
+            });
+            vk::Check(dld.vkBindBufferMemory(*logical, buffer, *ring_slot.memory[i], 0));
+            const HANDLE handle = ring_slot.memory[i].GetMemoryWin32HandleKHR();
+            handles.push_back(handle);
+            dst.buffers[i] = FhVkMemory{
+                .handle = reinterpret_cast<intptr_t>(handle),
+                .allocation_size = requirements.size,
+                .memory_type_index = type,
+            };
+        }
+        // Binary semaphores: the scheduler signals and waits on those only.
+        ring_slot.input_ready = logical.CreateSemaphore(semaphore_ci);
+        dst.input_ready = export_handle(ring_slot.input_ready);
+        for (size_t i = 0; i < MAX_GENERATIONS; ++i) {
+            ring_slot.outputs_ready[i] = logical.CreateSemaphore(semaphore_ci);
+            dst.outputs_ready[i] = export_handle(ring_slot.outputs_ready[i]);
+        }
     }
 
     worker->Run(std::chrono::steady_clock::now() + START_DEADLINE,
-                [exported, input_ready, outputs_ready, size,
-                 pitch = shared->pitch](Worker::Engine& state) {
+                [exported, size, pitch = shared->pitch](Worker::Engine& state) {
                     const auto& lib = state.fh;
                     const auto import_buffer = [&](const FhVkMemory& memory) {
                         FhVkBuffer* const buffer = lib.fh_vk_buffer_import(state.engine, &memory, size);
@@ -551,13 +578,17 @@ void FlyHighFrameGen::StartInterop(const Device& device, bool engine_interop,
                         return semaphore;
                     };
                     try {
-                        state.input = import_buffer(exported[0]);
-                        for (size_t i = 0; i < MAX_GENERATIONS; ++i) {
-                            state.outputs[i] = import_buffer(exported[1 + i]);
-                        }
-                        state.input_ready = import_semaphore(input_ready);
-                        for (size_t i = 0; i < MAX_GENERATIONS; ++i) {
-                            state.outputs_ready[i] = import_semaphore(outputs_ready[i]);
+                        for (size_t s = 0; s < INTEROP_SLOTS; ++s) {
+                            auto& dst = state.slots[s];
+                            const auto& src = exported[s];
+                            dst.input = import_buffer(src.buffers[0]);
+                            for (size_t i = 0; i < MAX_GENERATIONS; ++i) {
+                                dst.outputs[i] = import_buffer(src.buffers[1 + i]);
+                            }
+                            dst.input_ready = import_semaphore(src.input_ready);
+                            for (size_t i = 0; i < MAX_GENERATIONS; ++i) {
+                                dst.outputs_ready[i] = import_semaphore(src.outputs_ready[i]);
+                            }
                         }
                         state.pitch = pitch;
                     } catch (...) {
@@ -614,28 +645,43 @@ size_t FlyHighFrameGen::Process(Scheduler& scheduler, VkImage source, size_t gen
                 reset_pending = true;
                 return skip(std::chrono::steady_clock::now());
             }
-            // Its in-betweens are of an older pair. Its copies out still signaled.
-            const size_t signaled = worker->late.get().made;
-            for (size_t i = 0; interop && i < signaled; ++i) {
-                interop->signaled[i] = true;
-            }
-        }
-        const bool shared = interop != nullptr;
-        if (shared) {
-            // A binary semaphore is signaled once until waited on: wait on any left over.
-            for (size_t i = 0; i < MAX_GENERATIONS; ++i) {
-                if (std::exchange(interop->signaled[i], false)) {
-                    scheduler.Flush({}, *interop->outputs_ready[i]);
+            // Its in-betweens are of an older pair. Its copies out or drain still signaled.
+            const Worker::Outcome late_outcome = worker->late.get();
+            if (interop) {
+                Interop::Slot& late_slot = interop->slots[late_outcome.slot_index];
+                for (size_t i = 0; i < late_outcome.made; ++i) {
+                    late_slot.signaled[i] = true;
+                }
+                if (late_outcome.drain_signaled) {
+                    late_slot.signaled[0] = true;
                 }
             }
         }
+        const bool shared = interop != nullptr;
+        const size_t slot_index = shared ? interop->cursor : 0;
+        if (shared) {
+            Interop::Slot& ring_slot = interop->slots[slot_index];
+            // Drain any leftover binary semaphore signals (from a late or unconsumed frame) before
+            // reusing this ring slot, then ensure prior Host+FlyHigh GPU work on this slot is done.
+            for (size_t i = 0; i < MAX_GENERATIONS; ++i) {
+                if (std::exchange(ring_slot.signaled[i], false)) {
+                    ring_slot.host_read_tick =
+                        (std::max)(ring_slot.host_read_tick,
+                                   scheduler.Flush({}, *ring_slot.outputs_ready[i]));
+                }
+            }
+            if (ring_slot.host_read_tick != 0 && !scheduler.IsFree(ring_slot.host_read_tick)) {
+                scheduler.Wait(ring_slot.host_read_tick);
+            }
+        }
 
+        const bool acquire_input = shared && interop->slots[slot_index].input_external;
         scheduler.RequestOutsideRenderPassOperationContext();
         scheduler.Record([source, staging_image = *staging,
-                          buffer = shared ? *interop->buffers[0] : *readback,
+                          buffer = shared ? *interop->slots[slot_index].buffers[0] : *readback,
                           row_length = shared ? interop->pitch / 4 : 0,
                           family = shared ? interop->family : VK_QUEUE_FAMILY_IGNORED,
-                          extent = extent, shared](vk::CommandBuffer cmdbuf) {
+                          extent = extent, shared, acquire_input](vk::CommandBuffer cmdbuf) {
             const std::array before{
                 Transition(source, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_SHADER_WRITE_BIT,
                            VK_ACCESS_TRANSFER_READ_BIT, VK_IMAGE_LAYOUT_GENERAL,
@@ -661,6 +707,13 @@ size_t FlyHighFrameGen::Process(Scheduler& scheduler, VkImage source, size_t gen
                                    VK_PIPELINE_STAGE_TRANSFER_BIT |
                                        VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
                                    0, {}, {}, after);
+            if (acquire_input) {
+                // Re-acquire shared input buffer from FlyHigh's device before overwriting.
+                cmdbuf.PipelineBarrier(VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                       VK_PIPELINE_STAGE_TRANSFER_BIT, 0,
+                                       BufferBarrier(buffer, 0, VK_ACCESS_TRANSFER_WRITE_BIT,
+                                                     VK_QUEUE_FAMILY_EXTERNAL, family));
+            }
             cmdbuf.CopyImageToBuffer(staging_image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, buffer,
                                      RowsCopy(extent, row_length));
             if (shared) {
@@ -681,9 +734,14 @@ size_t FlyHighFrameGen::Process(Scheduler& scheduler, VkImage source, size_t gen
 
         std::vector<u8> source_bytes;
         if (shared) {
+            Interop::Slot& ring_slot = interop->slots[slot_index];
+            ring_slot.input_external = true;
             // FlyHigh's copy in waits on a binary semaphore: the signal must be submitted first.
-            scheduler.Flush(*interop->input_ready);
+            const u64 input_tick = scheduler.Flush(*ring_slot.input_ready);
             scheduler.WaitWorker();
+            ring_slot.host_read_tick = (std::max)(ring_slot.host_read_tick, input_tick);
+            interop->active_slot = slot_index;
+            interop->cursor = (slot_index + 1) % INTEROP_SLOTS;
         } else {
             scheduler.Finish();
             readback.Invalidate();
@@ -694,34 +752,36 @@ size_t FlyHighFrameGen::Process(Scheduler& scheduler, VkImage source, size_t gen
         const auto budget = !generated_once && generations != 0 ? 2s : 50ms;
         const auto deadline = std::chrono::steady_clock::now() + budget;
         auto result = worker->Post(
-            [shared, reset = std::exchange(reset_pending, false), input = std::move(source_bytes),
-             wanted = std::min(generations, MAX_GENERATIONS),
+            [shared, slot_index, reset = std::exchange(reset_pending, false),
+             input = std::move(source_bytes), wanted = std::min(generations, MAX_GENERATIONS),
              bytes = static_cast<size_t>(buffer_size)](Worker::Engine& state) -> Worker::Outcome {
                 const auto& fh = state.fh;
                 if (reset) {
                     state.Check(fh.fh_stream_reset(state.stream), "fh_stream_reset");
                 }
-                const int slot = fh.fh_stream_next_input(state.stream, nullptr, 0);
-                state.Check(slot, "fh_stream_next_input");
+                const int input_slot = fh.fh_stream_next_input(state.stream, nullptr, 0);
+                state.Check(input_slot, "fh_stream_next_input");
                 if (shared) {
+                    const auto& imported = state.slots[slot_index];
                     state.Check(fh.fh_stream_copy_in(state.stream, state.engine,
-                                                     static_cast<u32>(slot), state.input,
-                                                     state.pitch, state.input_ready, 0),
+                                                     static_cast<u32>(input_slot), imported.input,
+                                                     state.pitch, imported.input_ready, 0),
                                 "fh_stream_copy_in");
                 } else {
                     state.Check(fh.fh_stream_write_rgba(state.stream, state.engine,
-                                                        static_cast<u32>(slot), input.data(),
+                                                        static_cast<u32>(input_slot), input.data(),
                                                         input.size()),
                                 "fh_stream_write_rgba");
                 }
                 const double pts = std::chrono::duration<double, std::milli>(
                                        std::chrono::steady_clock::now() - state.start).count();
                 FhPush push{};
-                state.Check(fh.fh_stream_push(state.stream, state.engine, static_cast<u32>(slot),
-                                              pts, &push), "fh_stream_push");
+                state.Check(fh.fh_stream_push(state.stream, state.engine,
+                                              static_cast<u32>(input_slot), pts, &push),
+                            "fh_stream_push");
 
-                Worker::Outcome outcome;
-                const size_t count = push.ready ? wanted : 0;
+                Worker::Outcome outcome{.slot_index = slot_index};
+                size_t count = push.ready ? wanted : 0;
                 for (size_t i = 0; i < count; ++i) {
                     const float t = static_cast<float>(i + 1) / static_cast<float>(count + 1);
                     const int written = fh.fh_stream_generate(state.stream, state.engine, t,
@@ -729,15 +789,17 @@ size_t FlyHighFrameGen::Process(Scheduler& scheduler, VkImage source, size_t gen
                     state.Check(written, "fh_stream_generate");
                     if (written == 0) {
                         // The source frame is enough for this interval: nothing in between.
-                        return outcome;
+                        count = 0;
+                        break;
                     }
                 }
                 for (size_t i = 0; i < count; ++i) {
                     const u32 out = static_cast<u32>(i);
                     if (shared) {
+                        const auto& imported = state.slots[slot_index];
                         state.Check(fh.fh_stream_copy_out(state.stream, state.engine, out,
-                                                          state.outputs[i], state.pitch,
-                                                          state.outputs_ready[i], 0),
+                                                          imported.outputs[i], state.pitch,
+                                                          imported.outputs_ready[i], 0),
                                     "fh_stream_copy_out");
                     } else {
                         outcome.frames[i].resize(bytes);
@@ -751,6 +813,15 @@ size_t FlyHighFrameGen::Process(Scheduler& scheduler, VkImage source, size_t gen
                     }
                     outcome.made = i + 1;
                 }
+                if (shared && outcome.made == 0) {
+                    // Signal outputs_ready[0] once copy_in + push finish on FlyHigh's queue so the
+                    // host can track slot completion without blocking the CPU even across streaks
+                    // of 0-generation frames.
+                    state.Check(
+                        fh.fh_vk_signal(state.engine, state.slots[slot_index].outputs_ready[0], 0),
+                        "fh_vk_signal");
+                    outcome.drain_signaled = true;
+                }
                 return outcome;
             });
         if (result.wait_until(deadline) != std::future_status::ready) {
@@ -760,10 +831,20 @@ size_t FlyHighFrameGen::Process(Scheduler& scheduler, VkImage source, size_t gen
         }
         Worker::Outcome outcome = result.get();
         late_frames = 0;
-        for (size_t i = 0; i < outcome.made; ++i) {
-            if (shared) {
-                interop->signaled[i] = true;
-            } else {
+        if (shared) {
+            Interop::Slot& ring_slot = interop->slots[slot_index];
+            for (size_t i = 0; i < outcome.made; ++i) {
+                ring_slot.signaled[i] = true;
+            }
+            if (outcome.drain_signaled) {
+                // Non-blocking GPU wait so the slot's host_read_tick proves FlyHigh's copy_in
+                // completed before this slot wraps around 3 frames later.
+                ring_slot.host_read_tick =
+                    (std::max)(ring_slot.host_read_tick,
+                               scheduler.Flush({}, *ring_slot.outputs_ready[0]));
+            }
+        } else {
+            for (size_t i = 0; i < outcome.made; ++i) {
                 std::ranges::copy(outcome.frames[i], uploads[i].Mapped().begin());
                 uploads[i].Flush();
             }
@@ -777,22 +858,29 @@ size_t FlyHighFrameGen::Process(Scheduler& scheduler, VkImage source, size_t gen
     }
 }
 
-void FlyHighFrameGen::Generate(Scheduler& scheduler, VkImage destination, size_t generation) {
+VkSemaphore FlyHighFrameGen::Generate(Scheduler& scheduler, VkImage destination,
+                                      size_t generation) {
     const bool shared = interop != nullptr;
-    if (shared && std::exchange(interop->signaled[generation], false)) {
-        // Submitted after FlyHigh's copy out signaled it. The wait holds the scheduler's wait
-        // stages of everything after it; the barrier below chains the copy to those.
-        scheduler.Flush({}, *interop->outputs_ready[generation]);
+    VkSemaphore wait_semaphore = VK_NULL_HANDLE;
+    VkBuffer source_buffer = VK_NULL_HANDLE;
+    if (shared) {
+        Interop::Slot& ring_slot = interop->slots[interop->active_slot];
+        source_buffer = *ring_slot.buffers[1 + generation];
+        if (std::exchange(ring_slot.signaled[generation], false)) {
+            wait_semaphore = *ring_slot.outputs_ready[generation];
+        }
+    } else {
+        source_buffer = *uploads[generation];
     }
     scheduler.RequestOutsideRenderPassOperationContext();
-    scheduler.Record([destination, staging_image = *staging,
-                      buffer = shared ? *interop->buffers[1 + generation] : *uploads[generation],
+    scheduler.Record([destination, staging_image = *staging, buffer = source_buffer,
                       row_length = shared ? interop->pitch / 4 : 0,
                       family = shared ? interop->family : VK_QUEUE_FAMILY_IGNORED,
                       extent = extent, shared](vk::CommandBuffer cmdbuf) {
         if (shared) {
-            // Acquired from FlyHigh's device.
-            cmdbuf.PipelineBarrier(VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+            // Acquired from FlyHigh's device; the caller's Flush waits on outputs_ready at
+            // VK_PIPELINE_STAGE_TRANSFER_BIT directly.
+            cmdbuf.PipelineBarrier(VK_PIPELINE_STAGE_TRANSFER_BIT,
                                    VK_PIPELINE_STAGE_TRANSFER_BIT, 0,
                                    BufferBarrier(buffer, 0, VK_ACCESS_TRANSFER_READ_BIT,
                                                  VK_QUEUE_FAMILY_EXTERNAL, family));
@@ -820,6 +908,14 @@ void FlyHighFrameGen::Generate(Scheduler& scheduler, VkImage destination, size_t
             Transition(destination, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_MEMORY_READ_BIT,
                        VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL));
     });
+    return wait_semaphore;
+}
+
+void FlyHighFrameGen::NoteSubmittedTick(u64 tick) {
+    if (interop) {
+        Interop::Slot& ring_slot = interop->slots[interop->active_slot];
+        ring_slot.host_read_tick = (std::max)(ring_slot.host_read_tick, tick);
+    }
 }
 
 } // namespace Vulkan

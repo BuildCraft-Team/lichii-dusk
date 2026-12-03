@@ -51,7 +51,9 @@ public:
         return pacer.SmoothedInterval();
     }
 
-    void GenerateInto(const Device& device, Frame* destination, size_t generation);
+    [[nodiscard]] VkSemaphore GenerateInto(const Device& device, Frame* destination,
+                                           size_t generation);
+    void NoteGeneratedSubmitTick(u64 tick);
     void DrainFlyHighSubmissions();
 
     [[nodiscard]] VideoCore::FrameGenStatus CurrentStatus() const {

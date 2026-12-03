@@ -44,6 +44,7 @@ namespace VideoCore::FrameGen {
     X(fh_vk_buffer_destroy)                                                                        \
     X(fh_vk_semaphore_import)                                                                      \
     X(fh_vk_semaphore_destroy)                                                                     \
+    X(fh_vk_signal)                                                                                \
     X(fh_stream_copy_in)                                                                           \
     X(fh_stream_copy_out)
 

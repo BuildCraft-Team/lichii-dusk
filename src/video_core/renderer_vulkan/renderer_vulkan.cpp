@@ -635,8 +635,9 @@ void RendererVulkan::Composite(std::span<const Tegra::FramebufferConfig> framebu
         generated->present_spacing = spacing;
         generated->game_frame_presents = game_frame_presents;
         blit_swapchain.PrepareFrame(device, generated, render_window.GetFramebufferLayout());
-        frame_gen.GenerateInto(device, generated, generation);
-        scheduler.Flush(*generated->render_ready);
+        const VkSemaphore wait_semaphore = frame_gen.GenerateInto(device, generated, generation);
+        const u64 submit_tick = scheduler.Flush(*generated->render_ready, wait_semaphore);
+        frame_gen.NoteGeneratedSubmitTick(submit_tick);
         present_manager.Present(generated);
     }
 #endif

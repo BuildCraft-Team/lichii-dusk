@@ -19,6 +19,9 @@ class Scheduler;
 class FlyHighFrameGen {
 public:
     static constexpr size_t MAX_GENERATIONS = 3;
+    /// Ring-buffered interop slots so FRAMES_AHEAD=2 pipelining never races on shared buffers or
+    /// binary semaphores between Host GPU reads and FlyHigh's separate Vulkan device writes.
+    static constexpr size_t INTEROP_SLOTS = 3;
 
     /// Throws std::runtime_error with the reason when FlyHigh can't run on this device.
     explicit FlyHighFrameGen(const Device& device, MemoryAllocator& memory_allocator,
@@ -33,8 +36,13 @@ public:
     /// Throws std::runtime_error once it fails or stays late.
     [[nodiscard]] size_t Process(Scheduler& scheduler, VkImage source, size_t generations);
 
-    /// Copies in-between `generation` into destination, left in GENERAL layout.
-    void Generate(Scheduler& scheduler, VkImage destination, size_t generation);
+    /// Copies in-between `generation` into destination, left in GENERAL layout. Returns the binary
+    /// semaphore the caller's Flush must wait on (VK_NULL_HANDLE on CPU staging).
+    [[nodiscard]] VkSemaphore Generate(Scheduler& scheduler, VkImage destination,
+                                       size_t generation);
+
+    /// Records the scheduler submission tick of the Flush that consumed Generate's semaphore.
+    void NoteSubmittedTick(u64 tick);
 
     /// The next Process starts a new history, as after a seek (frame generation paused).
     void Reset();

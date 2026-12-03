@@ -557,13 +557,12 @@ size_t FrameGen::GeneratedFrameCount() const {
     return generated ? last_generations : 0;
 }
 
-void FrameGen::GenerateInto(const Device& device, Frame* destination, size_t generation) {
+VkSemaphore FrameGen::GenerateInto(const Device& device, Frame* destination, size_t generation) {
     const bool use_optical_flow = built_type == Settings::FrameGenType::OpticalFlow;
 
 #ifdef HAS_FLYHIGH
     if (flyhigh) {
-        flyhigh->Generate(scheduler, *destination->image, generation);
-        return;
+        return flyhigh->Generate(scheduler, *destination->image, generation);
     }
 #endif
     if (use_optical_flow && optical_flow_chain) {
@@ -586,6 +585,17 @@ void FrameGen::GenerateInto(const Device& device, Frame* destination, size_t gen
                                       extent);
         });
     }
+    return VK_NULL_HANDLE;
+}
+
+void FrameGen::NoteGeneratedSubmitTick(u64 tick) {
+#ifdef HAS_FLYHIGH
+    if (flyhigh) {
+        flyhigh->NoteSubmittedTick(tick);
+    }
+#else
+    (void)tick;
+#endif
 }
 
 bool FrameGen::FlyHighBlocked(VkColorSpaceKHR color_space) const {
