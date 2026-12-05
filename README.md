@@ -33,7 +33,7 @@
 
 ## التحميل (ملفّان منفصلان)
 
-1. **المحاكي:** **[حمّل الإصدار 4.5 (`Lichii-Duskbloods.zip`)](https://github.com/BuildCraft-Team/lichii-dusk/releases/tag/duskbloods-v4.5)** — ([كل الإصدارات](https://github.com/BuildCraft-Team/lichii-dusk/releases))
+1. **المحاكي:** **[حمّل الإصدار 4.6 (`Lichii-Duskbloods.zip`)](https://github.com/BuildCraft-Team/lichii-dusk/releases/tag/duskbloods-v4.6)** — ([كل الإصدارات](https://github.com/BuildCraft-Team/lichii-dusk/releases))
 2. **المشغّل (مطلوب ومنفصل):** **[حمّل `Play.Duskbloods.exe`](https://github.com/sikoGD/playDB-CNT/releases/latest)** وضعه بجانب `lichii.exe`.
 
 > **🛡️ تحذير Windows Defender (إنذار كاذب):** قد يحظر Defender المشغّل باسم مثل `Trojan:Win32/Wacatac.B!ml` لأنه ملف Python محزوم بـ PyInstaller وغير موقّع رقميًا (كوده مفتوح في [playDB-CNT](https://github.com/sikoGD/playDB-CNT)، وملفات Lichii نفسها نظيفة). لاستعادته: **Windows Security > Virus & threat protection > Protection history** ← اختر الملف ← **Actions > Allow / Restore**.
@@ -103,12 +103,29 @@
 
 ---
 
+## أبرز ما الجديد في v4.6
+
+تم تحديث المشروع لأحدث نسخة من المشروع الأصل [zortos293/Lichii](https://github.com/zortos293/Lichii) (تحديث [`build-457`](https://github.com/zortos293/Lichii/releases/tag/build-457))، وهذا التحديث ينعكس على The Duskbloods بدعم وإصلاحات عدة مثل:
+
+- إضافة محرّكي توليد إطارات جديدين: **FlyHigh** و **Lichii Optical Flow** (بديل FSR 3 القديم)، مع بقاء **Lossless Scaling (LSFG)** *(NVIDIA DLSS Frame Generation غير مدعوم للعبة حاليًا)*
+- إصلاحات لمشاكل كروت الشاشة (تحديدًا **GTX 10-series** وكروت **AMD**)، وتقليل استهلاك الـ VRAM مع التعافي من نفاد الذاكرة بدل إغلاق اللعبة فجأة
+- تحسينات على **HDR** والصوت والشبكة والشيدرز وأمان ملفات الحفظ لحمايتها من التلف، وتقليل استهلاك المعالج عندما لا تكون هناك لعبة شغّالة
+
+بالإضافة إلى تحسينات نسختنا في `v4.6`:
+
+- تحسين في الأداء وسلاسة أعلى مقارنة بـ `v4.5`؛ بناءً على اختباراتنا المزدوجة في المشاهد الثقيلة رصدنا تحسّنًا من **+3% إلى +7.8%** في الإطارات (بمتوسط **~+4.5%**)، وتحسّنًا من **-3% إلى -6.4%** في `P99`، وانخفاضًا بنحو **7–10%** في حمل خيط `GPUBack`، مع إقلاع أسرع لكاش الشيدرز دون الحاجة لإعادة بنائه
+- إصلاح وميض الخامات على **GPU accuracy: Low** بدون الحاجة لتبديل إعدادات الدقة
+- ترقية توليد الإطارات خصيصًا لـ *The Duskbloods*: **Lichii Optical Flow** صار يعتمد على بيانات الحركة والعمق الحقيقية للعبة، و**FlyHigh** صار يعمل بمشاركة مباشرة على كرت الشاشة بدون نسخ عبر المعالج مع ثبات أعلى
+- دعم يد **Nintendo Switch 2 Pro Controller** عبر **USB** و **Bluetooth LE** مع الاهتزاز والحركة *(للاتصال عبر BLE: لا تقرنها من إعدادات بلوتوث Windows، فقط اضغط زر الاقتران والمحاكي مفتوح)*
+
+---
+
 ## البناء من الكود المصدري
 
 الفرع [`dusk-v4`](https://github.com/BuildCraft-Team/lichii-dusk/tree/dusk-v4) (الإصدارات الأقدم: [`dusk-v3r`](https://github.com/BuildCraft-Team/lichii-dusk/tree/dusk-v3r)، [`dusk-v2`](https://github.com/BuildCraft-Team/lichii-dusk/tree/dusk-v2)، [`dusk-frizti`](https://github.com/BuildCraft-Team/lichii-dusk/tree/dusk-frizti)). يُبنى بـ MSYS2 UCRT64 + clang مثل Lichii الأصلي.
 
 ## الشكر والترخيص
 
-مبني على [zortos293/Lichii](https://github.com/zortos293/Lichii) و[Frizti/Lichii](https://github.com/Frizti/Lichii). الترخيص: GPL-3.0-or-later ([LICENSE.txt](LICENSE.txt)). يعمل NVIDIA DLSS عبر NVIDIA Streamline (ترخيص MIT) ويحمّل المستخدم ملفات NVIDIA بنفسه.
+مبني على [zortos293/Lichii](https://github.com/zortos293/Lichii) و[Frizti/Lichii](https://github.com/Frizti/Lichii). الترخيص: GPL-3.0-or-later ([LICENSE.txt](LICENSE.txt)). يعمل NVIDIA DLSS عبر NVIDIA Streamline (ترخيص MIT) ويحمّل المستخدم ملفات NVIDIA بنفسه، كما تتضمّن الحزمة إشعارات ترخيص **FlyHigh** داخل `licenses/flyhigh/`.
 
 </div>

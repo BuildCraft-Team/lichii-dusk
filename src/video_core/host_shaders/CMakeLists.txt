@@ -99,8 +99,12 @@ set(SHADER_FILES
     ${CMAKE_CURRENT_SOURCE_DIR}/sgsr1_shader.vert
     ${CMAKE_CURRENT_SOURCE_DIR}/sgsr1_shader_mobile.frag
     ${CMAKE_CURRENT_SOURCE_DIR}/sgsr1_shader_mobile_edge_direction.frag
-    ${CMAKE_CURRENT_SOURCE_DIR}/fsr3_optical_flow.comp
-    ${CMAKE_CURRENT_SOURCE_DIR}/fsr3_frame_interpolation.comp
+    ${CMAKE_CURRENT_SOURCE_DIR}/frame_gen_luma_downsample.comp
+    ${CMAKE_CURRENT_SOURCE_DIR}/frame_gen_flow_search.comp
+    ${CMAKE_CURRENT_SOURCE_DIR}/frame_gen_interpolation.comp
+    ${CMAKE_CURRENT_SOURCE_DIR}/frame_gen_game_motion.comp
+    ${CMAKE_CURRENT_SOURCE_DIR}/frame_gen_splat.comp
+    ${CMAKE_CURRENT_SOURCE_DIR}/frame_gen_static.comp
     ${CMAKE_CURRENT_SOURCE_DIR}/dlss_network_probe.comp
     ${CMAKE_CURRENT_SOURCE_DIR}/ocarina_camera_motion.comp
     ${CMAKE_CURRENT_SOURCE_DIR}/ocarina_actor_motion.vert
@@ -176,7 +180,9 @@ foreach(SOURCE_FILE IN ITEMS ${SHADER_FILES})
     # Skip compiling to SPIR-V OpenGL exclusive files
     if (NOT ${FILENAME} MATCHES "opengl.*")
         set(SPIRV_DEPENDENCIES)
-        if (FILENAME STREQUAL "convert_abgr8_to_x8d24.frag" OR
+        if (FILENAME MATCHES "^smaa_")
+            list(APPEND SPIRV_DEPENDENCIES ${CMAKE_CURRENT_SOURCE_DIR}/opengl_smaa.glsl)
+        elseif (FILENAME STREQUAL "convert_abgr8_to_x8d24.frag" OR
             FILENAME STREQUAL "convert_x8d24_to_abgr8.frag")
             list(APPEND SPIRV_DEPENDENCIES ${CMAKE_CURRENT_SOURCE_DIR}/x8d24_conversion.glsl)
         endif()
@@ -271,7 +277,7 @@ set(FSR3_VARIANTS
     "rcas|rcas|none"
 )
 
-foreach(FSR3_PROFILE IN ITEMS hdr ldr)
+foreach(FSR3_PROFILE IN ITEMS hdr ldr std)
 foreach(VARIANT IN ITEMS ${FSR3_VARIANTS})
     string(REPLACE "|" ";" VARIANT_PARTS "${VARIANT}")
     list(GET VARIANT_PARTS 0 FSR3_NAME)
@@ -288,6 +294,11 @@ foreach(VARIANT IN ITEMS ${FSR3_VARIANTS})
         set(FSR3_PROFILE_FLAGS -DFFX_FSR3UPSCALER_OPTION_HDR_COLOR_INPUT=0
                                -DFFX_FSR3UPSCALER_OPTION_INVERTED_DEPTH=0)
         string(APPEND FSR3_NAME "_ldr")
+    elseif (FSR3_PROFILE STREQUAL "std")
+        # HDR colour with standard (not reversed) depth: Fast Fusion.
+        set(FSR3_PROFILE_FLAGS -DFFX_FSR3UPSCALER_OPTION_HDR_COLOR_INPUT=1
+                               -DFFX_FSR3UPSCALER_OPTION_INVERTED_DEPTH=0)
+        string(APPEND FSR3_NAME "_std")
     else()
         set(FSR3_PROFILE_FLAGS -DFFX_FSR3UPSCALER_OPTION_HDR_COLOR_INPUT=1
                                -DFFX_FSR3UPSCALER_OPTION_INVERTED_DEPTH=1)

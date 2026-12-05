@@ -1096,9 +1096,17 @@ void EmitContext::DefineGlobalMemoryFunctions(const IR::Program& program) {
     // accesses select among their own candidate buffers, and runs them when every access selects
     // among all bound buffers. The candidate routes exist for ANV's compile time (#1756), and
     // select_global_memory_buffer is on for the NVIDIA proprietary driver only.
-    if (!profile.select_global_memory_buffer) {
+    if (!profile.select_global_memory_buffer || profile.route_single_candidates) {
         global_memory_functions.resize(program.global_memory_routes.size() + 1);
-        global_memory_route = program.global_memory_route;
+        if (!profile.select_global_memory_buffer) {
+            global_memory_route = program.global_memory_route;
+        } else {
+            for (const auto& [inst, route] : program.global_memory_route) {
+                if (program.global_memory_routes[route].size() == 1) {
+                    global_memory_route.emplace(inst, route);
+                }
+            }
+        }
     } else {
         global_memory_functions.resize(1);
     }
@@ -1220,14 +1228,14 @@ void EmitContext::DefineGlobalMemoryFunctions(const IR::Program& program) {
     // search is one function that is not inlined, and the accesses stay inlined. Task and mesh
     // programs search inline: as calls, the first of two consecutive loads in Ocarina's tree task
     // program returned 0 on NVIDIA, so every tree cell drew its 256-record cap (upstream #907).
+    // Pascal and older search inline in every stage (has_broken_global_memory_search_call).
     Id search_function{};
-    const bool search_call{profile.select_global_memory_buffer && stage != Stage::Task &&
-                           stage != Stage::Mesh};
+    bool selects_all_buffers{};
     const auto define_body{[&](DefPtr ssbo_member, Id addr, const StorageTypeDefinition& type_def,
-                               u32 shift, Id result_type, Id fallback, Routing routing,
-                               auto&& callback) -> Id {
+                               u32 shift, Id result_type, Id fallback,
+                               [[maybe_unused]] Routing routing, auto&& callback) -> Id {
         const Id header_label{AddLabel()};
-        const bool select{routing != Routing::PerBuffer && profile.select_global_memory_buffer};
+        const bool select{selects_all_buffers};
         Route found_route;
         if (select && ValidId(search_function)) {
             for (const u32 index : buffers) {
@@ -1245,41 +1253,45 @@ void EmitContext::DefineGlobalMemoryFunctions(const IR::Program& program) {
         }
         const auto& [candidates, route, route_base] = found_route;
         const bool has_value{result_type.value != void_id.value};
-        if (routing != Routing::PerBuffer && profile.select_global_memory_buffer) {
+        if (select) {
             if (candidates.empty()) {
                 return fallback;
             }
-            AddCapability(spv::Capability::VariablePointersStorageBuffer);
-            Id ssbo_id{ssbos[candidates[0]].*ssbo_member};
-            for (size_t i = 0; i < candidates.size(); ++i) {
-                const Id routed{OpIEqual(U1, route, Const(candidates[i]))};
-                ssbo_id = OpSelect(type_def.array, routed, ssbos[candidates[i]].*ssbo_member,
-                                   ssbo_id);
-            }
-            Decorate(ssbo_id, spv::Decoration::NonUniform);
-            non_uniform_ids.insert(ssbo_id.value);
-            const Id found{OpINotEqual(U1, route, Const(~0U))};
-            // The offset is the same for every candidate: route_base is the routed buffer's base.
+            // Dispatch through a single OpSwitch instead of OpSelect on variable storage buffer
+            // pointers. Declaring VariablePointersStorageBuffer hangs NVIDIA's driver on large
+            // compute shaders, even without variable pointer instructions.
             const Id offset{OpUConvert(U32[1], OpISub(U64, addr, route_base))};
-            const Id ssbo_index{
-                OpSelect(U32[1], found, OpShiftRightLogical(U32[1], offset, Const(shift)), zero)};
-            if (routing == Routing::Load) {
-                // An address no buffer holds reads element 0 of the first one and returns fallback.
+            const Id ssbo_index{OpShiftRightLogical(U32[1], offset, Const(shift))};
+            const Id merge_label{OpLabel()};
+            std::vector<Sirit::Literal> literals;
+            std::vector<Id> labels;
+            literals.reserve(candidates.size());
+            labels.reserve(candidates.size());
+            for (const u32 candidate : candidates) {
+                literals.push_back(Sirit::Literal{candidate});
+                labels.push_back(OpLabel());
+            }
+            OpSelectionMerge(merge_label, spv::SelectionControlMask::MaskNone);
+            OpSwitch(route, merge_label, literals, labels);
+            std::vector<Id> phi_operands;
+            if (has_value) {
+                phi_operands.reserve((candidates.size() + 1) * 2);
+                phi_operands.push_back(fallback);
+                phi_operands.push_back(header_label);
+            }
+            for (size_t i = 0; i < candidates.size(); ++i) {
+                AddLabel(labels[i]);
+                const Id ssbo_id{ssbos[candidates[i]].*ssbo_member};
                 const Id result{
                     callback(element(type_def.element, ssbo_id, ssbo_index), ssbo_id, ssbo_index)};
-                return OpSelect(result_type, found, result, fallback);
+                OpBranch(merge_label);
+                if (has_value) {
+                    phi_operands.push_back(result);
+                    phi_operands.push_back(labels[i]);
+                }
             }
-            const Id then_label{OpLabel()};
-            const Id merge_label{OpLabel()};
-            OpSelectionMerge(merge_label, spv::SelectionControlMask::MaskNone);
-            OpBranchConditional(found, then_label, merge_label);
-            AddLabel(then_label);
-            const Id result{
-                callback(element(type_def.element, ssbo_id, ssbo_index), ssbo_id, ssbo_index)};
-            OpBranch(merge_label);
             AddLabel(merge_label);
-            return has_value ? OpPhi(result_type, result, then_label, fallback, header_label)
-                             : Id{};
+            return has_value ? OpPhi(result_type, std::span<const Id>(phi_operands)) : Id{};
         }
         Id value{fallback};
         Id predecessor{header_label};
@@ -1525,6 +1537,10 @@ void EmitContext::DefineGlobalMemoryFunctions(const IR::Program& program) {
     for (size_t route = 0; route < global_memory_functions.size(); ++route) {
         buffers = route == 0 ? std::span<const u32>{every_buffer}
                              : std::span<const u32>{program.global_memory_routes[route - 1]};
+        selects_all_buffers = profile.select_global_memory_buffer && route == 0;
+        if (profile.select_global_memory_buffer && route != 0 && buffers.size() != 1) {
+            continue;
+        }
         functions = &global_memory_functions[route];
         const Uses& use{uses[route]};
         // Every access through all buffers gets its functions; the 64 and 128-bit ones read and
@@ -1532,7 +1548,8 @@ void EmitContext::DefineGlobalMemoryFunctions(const IR::Program& program) {
         const bool all{route == 0};
         const bool words{!profile.support_descriptor_aliasing &&
                          (use.accesses[1] || use.accesses[2])};
-        if (search_call) {
+        if (selects_all_buffers && !profile.has_broken_global_memory_search_call &&
+            stage != Stage::Task && stage != Stage::Mesh) {
             search_function = OpFunction(U32[3], spv::FunctionControlMask::DontInline,
                                          TypeFunction(U32[3], U64));
             const Id addr{OpFunctionParameter(U64)};
@@ -2068,8 +2085,11 @@ void EmitContext::DefineInputs(const IR::Program& program) {
         std::ranges::any_of(info.interpolation, [](Interpolation mode) {
             return mode == Interpolation::NoPerspective;
         })};
+    const bool quantized_frag_depth{stage == Stage::Fragment && info.stores_frag_depth &&
+                                    runtime_info.quantize_frag_depth_d24};
     if (loads.AnyComponent(IR::Attribute::PositionX) ||
-        info.passthrough.AnyComponent(IR::Attribute::PositionX) || noperspective_as_smooth) {
+        info.passthrough.AnyComponent(IR::Attribute::PositionX) || noperspective_as_smooth ||
+        quantized_frag_depth) {
         const bool is_fragment{stage == Stage::Fragment};
         if (!is_fragment && profile.has_broken_spirv_position_input) {
             need_input_position_indirect = true;

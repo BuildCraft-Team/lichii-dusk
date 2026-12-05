@@ -157,9 +157,13 @@ if (ENABLE_LIBUSB)
     add_subdirectory(libusb)
 endif()
 
-# The prebuilt Windows SDL3 has no libusb, which SDL's Switch 2 controller driver needs
-if (MSVC AND ENABLE_LIBUSB AND LICHII_USE_BUNDLED_SDL3)
+# The prebuilt Windows SDL3 (CI and MSYS2) has no libusb, which SDL's Switch 2 controller driver needs
+if (WIN32 AND ENABLE_LIBUSB AND LICHII_USE_BUNDLED_SDL3)
     message(STATUS "Building SDL3 with libusb for Switch 2 controllers")
+    set(SDL3_EXTRA_OPTIONS)
+    if (LICHII_BUILD_PRESET STREQUAL "v3" OR LICHII_BUILD_PRESET STREQUAL "generic" OR LICHII_BUILD_PRESET STREQUAL "zen2")
+        list(APPEND SDL3_EXTRA_OPTIONS "SDL_AVX512F OFF")
+    endif()
     AddJsonPackage(NAME sdl3 FORCE_BUNDLED_PACKAGE ON OPTIONS
         "SDL_SHARED OFF"
         "SDL_STATIC ON"
@@ -167,7 +171,8 @@ if (MSVC AND ENABLE_LIBUSB AND LICHII_USE_BUNDLED_SDL3)
         "SDL_TEST_LIBRARY OFF"
         "SDL_HIDAPI ON"
         "SDL_HIDAPI_LIBUSB ON"
-        "SDL_HIDAPI_LIBUSB_SHARED OFF")
+        "SDL_HIDAPI_LIBUSB_SHARED OFF"
+        ${SDL3_EXTRA_OPTIONS})
 elseif (NOT LICHII_USE_BUNDLED_SDL3)
     if (NOT WIN32)
         # Yuzu itself needs: Atomic Audio Events Joystick Haptic Sensor Threads Timers

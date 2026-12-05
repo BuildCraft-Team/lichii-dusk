@@ -21,6 +21,13 @@ namespace Vulkan {
 
     class Device;
 
+/// The image memory admitted over the dense limit that is alive right now, and the hooks that keep
+/// that count true: an admitted allocation is marked when it is made, and gives its bytes back when
+/// the image that owns it is destroyed.
+[[nodiscard]] void* AdmittedImageMarker() noexcept;
+void NoteAdmittedImage(VmaAllocator allocator, VmaAllocation allocation) noexcept;
+void NoteImageFreed(VmaAllocator allocator, VmaAllocation allocation) noexcept;
+
 /// Hints and requirements for the backing memory type of a commit
     enum class MemoryUsage {
         DeviceLocal, ///< Requests device local host visible buffer, falling back to device local memory.
@@ -109,7 +116,7 @@ namespace Vulkan {
         /// images would otherwise leave holes in the shared blocks).
         vk::Image CreateImage(const VkImageCreateInfo &ci, bool dedicated = false) const;
 
-        /// CreateImage, but a null image instead of an exception when there is no memory for it.
+        /// Returns a backed image, or a null image when memory is unavailable.
         vk::Image TryCreateImage(const VkImageCreateInfo &ci, bool dedicated = false) const;
 
         /// A sparse resident image with nothing bound (reads return zero, writes are dropped), or
@@ -118,12 +125,6 @@ namespace Vulkan {
         vk::Image CreateUnbackedImage(const VkImageCreateInfo &ci, bool aliased = false) const;
 
         /// Device memory to bind to part of a sparse resource. Null when there is none left.
-        /// Device-local buffers in their own VMA pool; false when it doesn't apply or failed.
-        bool CreateBufferInSeparatePool(const VkBufferCreateInfo& ci, MemoryUsage usage,
-                                        const VmaAllocationCreateInfo& alloc_ci, VkBuffer& handle,
-                                        VmaAllocation& allocation,
-                                        VmaAllocationInfo& alloc_info) const;
-
         VmaAllocation AllocateSparseMemory(const VkMemoryRequirements &requirements,
                                            VkDeviceMemory &memory, VkDeviceSize &offset) const;
 
@@ -182,7 +183,7 @@ namespace Vulkan {
         }
 
         /// CreateImage's fallbacks; the image is left null when the result is an error.
-        /// may_fail: the caller handles VK_ERROR_OUT_OF_DEVICE_MEMORY (see UsesUnbackedFallback).
+        /// may_fail: the caller handles out-of-memory errors and only accepts backed images.
         VkResult AllocateImage(const VkImageCreateInfo &ci, bool dedicated, bool may_fail,
                                vk::Image &image) const;
 
@@ -190,6 +191,12 @@ namespace Vulkan {
         /// min_alignment over 1 aligns the allocation and skips the separate buffer pool.
         VkResult AllocateBuffer(const VkBufferCreateInfo &ci, MemoryUsage usage,
                                 VkDeviceSize min_alignment, vk::Buffer &buffer) const;
+
+        /// Device-local buffers in their own VMA pool; false when it doesn't apply or failed.
+        bool CreateBufferInSeparatePool(const VkBufferCreateInfo& ci,
+                                        const VmaAllocationCreateInfo& alloc_ci, VkBuffer& handle,
+                                        VmaAllocation& allocation,
+                                        VmaAllocationInfo& alloc_info) const;
 
         /// A device-local image or buffer that VMA quietly placed in host memory because the
         /// device heap was over its budget (VMA picks another memory type instead of failing).

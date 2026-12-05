@@ -36,6 +36,17 @@ EDEN_NX2_FENCE_BATCH=1
 # Drop reactive-flushing read traps on Switch 2 programs (opt-in; can reduce FPS from 29 to 24 in MKW).
 #EDEN_NX2_NO_REACTIVE=1
 
+# Bluetooth trouble with a Switch 2 controller connected (buggy Bluetooth driver)? Turn off the
+# Bluetooth LE scan for Switch 2 controllers; USB ones keep working.
+#EDEN_NX2_SWITCH2_BLE=0
+
+# Optical Flow frame generation on The Duskbloods: guess motion from the picture (old way)
+# instead of using the game's own motion vectors and depth.
+#EDEN_NX2_FG_GAME_MV=0
+
+# FlyHigh frame generation: copy frames through the CPU instead of sharing them on the GPU.
+#EDEN_NX2_FLYHIGH_INTEROP=0
+
 #EDEN_NX2_MME_JIT=0
 #EDEN_NX2_PBFLUSH=0
 #EDEN_NX2_SKIP_SAME=0

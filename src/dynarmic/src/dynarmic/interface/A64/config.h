@@ -9,6 +9,7 @@
 #pragma once
 
 #include <array>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -372,6 +373,10 @@ struct UserConfig {
     /// x64 only. When non-null (with wall_clock_cntpct), EmitA64GetCNTPCT reads RDTSC inline
     /// and multiplies high by *inline_cntpct_rdtsc_factor instead of making a C++ HostCall.
     const std::uint64_t* inline_cntpct_rdtsc_factor = nullptr;
+    /// x64 wall-clock counter fallback: use the high half of fenced RDTSC times this Q0.64 scale.
+    /// A null factor or nonzero mode uses GetCNTPCT instead.
+    const std::atomic<std::uint64_t>* inline_cntpct_factor = nullptr;
+    const std::atomic<std::uint32_t>* inline_cntpct_mode = nullptr;
     std::uint64_t* inline_cntpct_last = nullptr;
     std::uint64_t inline_cntpct_spin_ticks = 0;
     std::uint32_t inline_cntpct_pause_streak = 8;
@@ -399,7 +404,6 @@ struct UserConfig {
     /// GetSetElimination extras on top of upstream: SetW->GetX, S/D/Q cross-width forwarding,
     /// TPIDR read caching and the lane-0 extract fold. False restores upstream behaviour.
     bool getset_cross_width_forwarding = true;
-
     /// This allows accurately emulating protection fault handlers. If true, we check
     /// for exit after every data memory access by the emulated program.
     bool check_halt_on_memory_access = false;

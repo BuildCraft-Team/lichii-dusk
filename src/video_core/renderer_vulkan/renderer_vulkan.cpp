@@ -25,6 +25,7 @@
 #include "video_core/capture.h"
 #include "video_core/gpu.h"
 #include "video_core/dlss_mode.h"
+#include "video_core/gpu_split.h"
 #include "video_core/nx2_perf.h"
 #include "video_core/nx2_profile.h"
 #include "video_core/present.h"
@@ -148,23 +149,52 @@ VkSurfaceFormatKHR ChooseOutputFormat(const vk::PhysicalDevice& physical, VkSurf
 }
 
 /// Frame generation shows its frames only while the real frame rate is at least
-/// EDEN_NX2_FG_MIN_FPS (default 40; 0 always): below it the generated frames carry large
-/// interpolation errors and add latency. It opens again 10 FPS higher, so it does not flap.
+/// EDEN_NX2_FG_MIN_FPS (default 30; 0 always): below it the generated frames carry large
+/// interpolation errors and add latency. Uses its own slower EMA (~12 frames) and pauses once the
+/// rate stays below min_fps for 1.0 s, resuming once it stays 5 FPS higher for 1.5 s so mid-match
+/// dips never flap or trap frame generation off while loading screens still pause cleanly. While
+/// the rate is unknown (the pacer resets it after a hitch) the gate keeps its state and resets any
+/// pending transition timer: a hitch is no reason to resume or pause early.
 bool FrameGenGateOpen(f32 interval_s) {
+    using Clock = std::chrono::steady_clock;
+    constexpr f32 GATE_SMOOTHING = 0.08f;
+    constexpr f32 HYSTERESIS_FPS = 5.0f;
+    constexpr Clock::duration PAUSE_AFTER = std::chrono::milliseconds(1000);
+    constexpr Clock::duration RESUME_AFTER = std::chrono::milliseconds(1500);
     static const f32 min_fps = [] {
         const char* const value = std::getenv("EDEN_NX2_FG_MIN_FPS");
-        return value ? static_cast<f32>(std::strtod(value, nullptr)) : 40.0f;
+        return value ? static_cast<f32>(std::strtod(value, nullptr)) : 30.0f;
     }();
     static bool open = true;
-    if (min_fps <= 0.0f || interval_s <= 0.0f) {
+    static f32 gate_interval = 0.0f;
+    // When the rate first stood on the other side of the gate, while it still does.
+    static std::optional<Clock::time_point> crossed_since;
+    if (min_fps <= 0.0f) {
         return open = true;
     }
-    const f32 fps = 1.0f / interval_s;
-    const bool next = open ? fps >= min_fps : fps >= min_fps + 10.0f;
-    if (next != open) {
-        LOG_INFO(Render_Vulkan, "Frame generation {} at {:.1f} real FPS (gate {:.0f}-{:.0f} FPS)",
-                 next ? "resumes" : "pauses", fps, min_fps, min_fps + 10.0f);
+    if (interval_s <= 0.0f) {
+        crossed_since.reset();
+        return open;
     }
+    gate_interval = gate_interval > 0.0f
+                        ? gate_interval + (interval_s - gate_interval) * GATE_SMOOTHING
+                        : interval_s;
+    const f32 fps = 1.0f / gate_interval;
+    const bool next = open ? fps >= min_fps : fps >= min_fps + HYSTERESIS_FPS;
+    if (next == open) {
+        crossed_since.reset();
+        return open;
+    }
+    const Clock::time_point now = Clock::now();
+    if (!crossed_since) {
+        crossed_since = now;
+    }
+    if (now - *crossed_since < (open ? PAUSE_AFTER : RESUME_AFTER)) {
+        return open;
+    }
+    crossed_since.reset();
+    LOG_INFO(Render_Vulkan, "Frame generation {} at {:.1f} real FPS (gate {:.0f}-{:.0f} FPS)",
+             next ? "resumes" : "pauses", fps, min_fps, min_fps + HYSTERESIS_FPS);
     return open = next;
 }
 
@@ -510,10 +540,17 @@ try
 RendererVulkan::~RendererVulkan() {
     LogRunSummary();
     scheduler.RegisterOnSubmit([] {});
+#ifdef HAS_FLYHIGH
+    frame_gen.DrainFlyHighSubmissions();
+#endif
     void(device.GetLogical().WaitIdle());
 }
 
 void RendererVulkan::Composite(std::span<const Tegra::FramebufferConfig> framebuffers) {
+    if (VideoCommon::GpuSplit::LendsToRender()) [[unlikely]] {
+        VideoCommon::GpuSplit::Get().LendRender([&] { Composite(framebuffers); });
+        return;
+    }
     const bool trace = Common::DkbFrameTrace::Enabled();
     const auto entered = trace ? std::chrono::steady_clock::now()
                                : std::chrono::steady_clock::time_point{};
@@ -562,10 +599,28 @@ void RendererVulkan::Composite(std::span<const Tegra::FramebufferConfig> framebu
                                      present_manager.FreeFrames(),
                                      present_manager.TakeBlockedTime()));
 
-    frame_gen.Process(device, frame, frame->image_format, GuestExtent(framebuffers));
+    // Before Process: a paused gate also skips the frame generation GPU work.
+    const bool gate_open = FrameGenGateOpen(frame_gen.FrameInterval());
+    // Where the game's image lies in the frame, for frame generation with its motion vectors.
+    FrameGenScreen game_screen{};
+    if (framebuffers.size() == 1 && framebuffers.front().width != 0 &&
+        framebuffers.front().height != 0) {
+        const Tegra::FramebufferConfig& framebuffer = framebuffers.front();
+        const auto screen = render_window.GetFramebufferLayout().screen;
+        const auto crop =
+            Tegra::NormalizeCrop(framebuffer, framebuffer.width, framebuffer.height);
+        game_screen = FrameGenScreen{
+            .rect{
+                .offset = {static_cast<s32>(screen.left), static_cast<s32>(screen.top)},
+                .extent = {screen.GetWidth(), screen.GetHeight()},
+            },
+            .crop = {crop.left, crop.top, crop.right, crop.bottom},
+        };
+    }
+    frame_gen.Process(device, frame, frame->image_format, GuestExtent(framebuffers), gate_open,
+                      rasterizer.FrameGenInputs(), game_screen);
 
-    const size_t generated_frames =
-        FrameGenGateOpen(frame_gen.FrameInterval()) ? frame_gen.GeneratedFrameCount() : 0;
+    const size_t generated_frames = frame_gen.GeneratedFrameCount();
     perf_generated = generated_frames;
     // Each generated frame keeps the screen for an equal share of the real frame interval. Sent
     // back to back, a high refresh rate display shows it for one refresh only.
@@ -580,8 +635,9 @@ void RendererVulkan::Composite(std::span<const Tegra::FramebufferConfig> framebu
         generated->present_spacing = spacing;
         generated->game_frame_presents = game_frame_presents;
         blit_swapchain.PrepareFrame(device, generated, render_window.GetFramebufferLayout());
-        frame_gen.GenerateInto(device, generated, generation);
-        scheduler.Flush(*generated->render_ready);
+        const VkSemaphore wait_semaphore = frame_gen.GenerateInto(device, generated, generation);
+        const u64 submit_tick = scheduler.Flush(*generated->render_ready, wait_semaphore);
+        frame_gen.NoteGeneratedSubmitTick(submit_tick);
         present_manager.Present(generated);
     }
 #endif
@@ -776,6 +832,11 @@ void RendererVulkan::RenderScreenshot(std::span<const Tegra::FramebufferConfig> 
 }
 
 std::vector<u8> RendererVulkan::GetAppletCaptureBuffer() {
+    if (VideoCommon::GpuSplit::LendsToRender()) [[unlikely]] {
+        std::vector<u8> lent;
+        VideoCommon::GpuSplit::Get().LendRender([&] { lent = GetAppletCaptureBuffer(); });
+        return lent;
+    }
     using namespace VideoCore::Capture;
 
     std::vector<u8> out(VideoCore::Capture::TiledSize);

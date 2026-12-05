@@ -8,11 +8,12 @@
 #include <algorithm>
 #include <bit>
 #include <climits>
-#include <unordered_map>
-#include <vector>
 
 #include "common/alignment.h"
 #include "common/common_types.h"
+#include "video_core/buffer_cache/command_arena.h"
+#include "video_core/renderer_vulkan/vk_staging_buffer_entries.h"
+#include "video_core/renderer_vulkan/vk_stream_ring.h"
 
 #include "video_core/vulkan_common/vulkan_memory_allocator.h"
 #include "video_core/vulkan_common/vulkan_wrapper.h"
@@ -37,8 +38,12 @@ public:
     static constexpr size_t NUM_SYNCS = 16;
     static constexpr VkDeviceSize MAX_ALIGNMENT = 256;
 
+    /// clock: the buffer side's pool (EDEN_NX2_BUFFER_ARENA) tags its memory with the arena's
+    /// stamps instead of scheduler ticks. Two pools share one stream buffer's size (divisor 2).
     explicit StagingBufferPool(const Device& device, MemoryAllocator& memory_allocator,
-                               Scheduler& scheduler);
+                               Scheduler& scheduler,
+                               const VideoCommon::ArenaClock* clock = nullptr,
+                               u32 stream_divisor = 1);
     ~StagingBufferPool();
 
     [[nodiscard]]
@@ -49,12 +54,8 @@ public:
 #endif
     StagingBufferRef Request(size_t size, MemoryUsage usage, bool deferred = false) {
         if (!deferred && usage == MemoryUsage::Upload) [[likely]] {
-            const size_t next = iterator + size;
-            if (next < region_end_limit) [[likely]] {
-                const size_t offset = iterator;
-                used_iterator = offset;
-                free_iterator = (std::max)(free_iterator, next);
-                iterator = Common::AlignUp(next, static_cast<size_t>(MAX_ALIGNMENT));
+            size_t offset = 0;
+            if (stream_ring.TryAllocateFast(size, offset)) [[likely]] {
                 return StagingBufferRef{
                     .buffer = stream_buffer_handle,
                     .device_address = stream_buffer_address,
@@ -65,13 +66,13 @@ public:
                     .index{},
                 };
             }
-            if (size <= region_size) [[likely]] {
-                return GetStreamBufferSlow(size);
+            if (size <= stream_ring.RegionSize()) [[likely]] {
+                return GetStreamBuffer(size);
             }
         }
         return GetStagingBuffer(size, usage, deferred);
     }
-    void FreeDeferred(StagingBufferRef& ref);
+    void FreeDeferred(StagingBufferRef& ref) noexcept;
 
     [[nodiscard]] VkBuffer StreamBuf() const noexcept {
         return stream_buffer_handle;
@@ -100,6 +101,7 @@ private:
         u32 log2_level;
         u64 index;
         u64 tick = 0;
+        bool retired{};
 
         StagingBufferRef Ref() const noexcept {
             return {
@@ -114,22 +116,17 @@ private:
         }
     };
 
-    struct StagingBuffers {
-        std::vector<StagingBuffer> entries;
-        /// Handed out deferred, by index, until FreeDeferred: lookups don't scan them. Tens of
-        /// thousands of copies of GPU-written command list pages stay held in Hyrule Warriors:
-        /// Age of Imprisonment fights, which made each dispatch's copies scan them all.
-        std::unordered_map<u64, StagingBuffer> deferred;
-        size_t delete_index = 0;
-        size_t iterate_index = 0;
-    };
-
     static constexpr size_t NUM_LEVELS = sizeof(size_t) * CHAR_BIT;
+    using StagingBuffers = StagingBufferEntries<StagingBuffer>;
     using StagingBuffersCache = std::array<StagingBuffers, NUM_LEVELS>;
 
-    StagingBufferRef GetStreamBufferSlow(size_t size);
+    StagingBufferRef GetStreamBuffer(size_t size);
 
-    bool AreRegionsActive(size_t region_begin, size_t region_end) const;
+    /// Calls `f` with a predicate saying whether the GPU is past a stream buffer region's tick.
+    /// Without an arena clock it reads the GPU's tick once for the whole scan; with one it asks
+    /// the clock per region.
+    template <typename F>
+    auto WithRegionFree(F&& f) const;
 
     StagingBufferRef GetStagingBuffer(size_t size, MemoryUsage usage, bool deferred = false);
 
@@ -146,32 +143,21 @@ private:
     void ReleaseIdleBuffers();
 
     void ReleaseLevel(StagingBuffersCache& cache, size_t log2);
-    size_t Region(size_t iter) const noexcept {
-        return region_is_pow2 ? (iter >> region_shift) : (iter / region_size);
-    }
-    void UpdateRegionEndLimit() noexcept {
-        const size_t limit = (Region(used_iterator) + 1) * static_cast<size_t>(region_size);
-        region_end_limit = (std::min)(limit, static_cast<size_t>(stream_buffer_size));
-    }
+    [[nodiscard]] u64 Now() const noexcept;
+    [[nodiscard]] bool IsFree(u64 tick) const noexcept;
 
     const Device& device;
     MemoryAllocator& memory_allocator;
     Scheduler& scheduler;
+    const VideoCommon::ArenaClock* clock;
 
     vk::Buffer stream_buffer;
     VkBuffer stream_buffer_handle{VK_NULL_HANDLE};
     VkDeviceAddress stream_buffer_address{};
     std::span<u8> stream_pointer;
     VkDeviceSize stream_buffer_size;
-    VkDeviceSize region_size;
-    size_t region_end_limit = 0;
-    u32 region_shift = 0;
-    bool region_is_pow2 = false;
 
-    size_t iterator = 0;
-    size_t used_iterator = 0;
-    size_t free_iterator = 0;
-    std::array<u64, NUM_SYNCS> sync_ticks{};
+    StreamRing<NUM_SYNCS> stream_ring;
 
     StagingBuffersCache device_local_cache;
     StagingBuffersCache upload_cache;

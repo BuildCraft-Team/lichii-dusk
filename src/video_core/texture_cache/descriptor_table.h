@@ -51,6 +51,10 @@ public:
         return index <= current_limit && index < bound_ids.size();
     }
 
+    void Retry(u32 index) noexcept {
+        read_descriptors[index / 64] &= ~(1ULL << (index % 64));
+    }
+
     template <class MemoryManager>
     void SyncHostSerial(const MemoryManager& gpu_memory) noexcept {
         if constexpr (requires {

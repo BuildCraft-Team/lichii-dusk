@@ -94,6 +94,7 @@ public:
     Xbyak::Label* AddPendingIcMiss(InlineCacheEntry* slot);
     void GenMemory128Accessors();
     void GenFastmemFallbacks();
+    void GenCntpctFallback();
     void GenTerminalHandlers();
 
     void (*GetReadFallback(bool ordered, size_t bitsize, int vaddr_idx, int value_idx))();
@@ -263,6 +264,7 @@ public:
     const void* terminal_handler_fast_dispatch_hint_rax = nullptr;
     const void* terminal_handler_fast_dispatch_hint_rbx = nullptr;
     const void* terminal_handler_fast_dispatch_ic_miss = nullptr;
+    const void* cntpct_fallback = nullptr;
     FastDispatchEntry& (*fast_dispatch_table_lookup)(u64) = nullptr;
     A64::Jit* jit_interface = nullptr;
     void (*memory_read_128)() = nullptr;

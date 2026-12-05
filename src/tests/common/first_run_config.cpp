@@ -3,10 +3,12 @@
 #include <algorithm>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
 #include <map>
 #include <random>
 #include <sstream>
 #include <type_traits>
+#include <vector>
 #include <catch2/catch_test_macros.hpp>
 #include <fmt/format.h>
 #include "common/fs/path_util.h"
@@ -173,6 +175,9 @@ TEST_CASE("Absent global config receives the first-run profile and persists it",
         config = std::make_unique<FileConfig>(
             std::make_optional(Common::FS::PathToUTF8String(directory.path / u8"新用户-é.ini")));
     }
+    // When the last section ends by an exception, Catch runs the case once more with no section
+    // entered: there is no config then, and the checks below would read through a null pointer.
+    REQUIRE(config);
     CheckFreshProfile();
     CheckUnchangedProfile();
     CSimpleIniA saved;
@@ -321,6 +326,32 @@ TEST_CASE("Missing per-game and input profiles are not seeded", "[config]") {
     FileConfig input{std::string{"controller"}, Config::ConfigType::InputProfile};
     CHECK_FALSE(input.Exists("Renderer", "scaling_filter"));
     CheckFreshProfile();
+}
+
+TEST_CASE("Input profiles with non-ASCII names keep their name on disk", "[config]") {
+    ConfigDirectory directory;
+    const std::string name = "Handger\xC3\xA4t";
+    const auto file_name = Common::FS::ToU8String(name + ".ini");
+    {
+        FileConfig input{name, Config::ConfigType::InputProfile};
+        CHECK(input.GetConfigFilePath() ==
+              Common::FS::PathToUTF8String(directory.path / "input" / file_name));
+    }
+    CHECK(std::filesystem::exists(directory.path / "input" / file_name));
+
+    std::vector<std::string> listed;
+    for (const auto& entry : std::filesystem::directory_iterator{directory.path / "input"}) {
+        auto filename = entry.path().filename();
+        listed.push_back(Common::FS::PathToUTF8String(filename.replace_extension()));
+    }
+    REQUIRE(listed.size() == 1);
+    CHECK(listed.front() == name);
+
+    {
+        FileConfig again{listed.front(), Config::ConfigType::InputProfile};
+    }
+    CHECK(std::distance(std::filesystem::directory_iterator{directory.path / "input"},
+                        std::filesystem::directory_iterator{}) == 1);
 }
 
 namespace {
@@ -609,4 +640,38 @@ TEST_CASE("DLSS config round-trips choices and publishes per-game overrides",
     Settings::values.nvidia_dlss_preset.SetGlobal(true);
     Settings::RefreshNvidiaDlssRuntimeSettings();
     CHECK(Settings::GetNvidiaDlssRuntimeSettings().preset == Settings::NvidiaDlssPreset::K);
+}
+
+TEST_CASE("Precompile All Shaders sets only that game's precache to Always", "[config]") {
+    ConfigDirectory directory;
+    {
+        FileConfig global{std::string{"qt-config"}};
+        Settings::values.precache_shaders.SetValue(Settings::PrecacheShaders::Ask);
+        global.SaveValues();
+        FileConfig other{std::string{"0100000000000002"}, Config::ConfigType::PerGameConfig};
+    }
+    Settings::RestoreGlobalState(false);
+    const auto global_file = ReadText(directory.path / "qt-config.ini");
+    const auto other_file = ReadText(directory.path / "custom" / "0100000000000002.ini");
+
+    Config::SaveGameValue("0100000000000001", Settings::values.precache_shaders,
+                          std::to_string(static_cast<u32>(Settings::PrecacheShaders::Always)));
+
+    CHECK(ReadText(directory.path / "qt-config.ini") == global_file);
+    CHECK(ReadText(directory.path / "custom" / "0100000000000002.ini") == other_file);
+    CHECK(Settings::values.precache_shaders.UsingGlobal());
+    CHECK(Settings::values.precache_shaders.GetValue() == Settings::PrecacheShaders::Ask);
+    {
+        FileConfig game{std::string{"0100000000000001"}, Config::ConfigType::PerGameConfig};
+        CHECK_FALSE(Settings::values.precache_shaders.UsingGlobal());
+        CHECK(Settings::values.precache_shaders.GetValue() == Settings::PrecacheShaders::Always);
+        CHECK(Settings::values.precache_shaders.GetValue(true) == Settings::PrecacheShaders::Ask);
+    }
+    Settings::RestoreGlobalState(false);
+    {
+        FileConfig other{std::string{"0100000000000002"}, Config::ConfigType::PerGameConfig};
+        CHECK(Settings::values.precache_shaders.UsingGlobal());
+        CHECK(Settings::values.precache_shaders.GetValue() == Settings::PrecacheShaders::Ask);
+    }
+    Settings::RestoreGlobalState(false);
 }

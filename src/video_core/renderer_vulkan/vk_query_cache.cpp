@@ -874,21 +874,7 @@ public:
 private:
     template <typename Func>
     void ApplyBankOp(VideoCommon::HostQueryBase* query, Func&& func) {
-        size_t size_slots = query->size_slots;
-        if (size_slots == 0) {
-            return;
-        }
-        size_t bank_id = query->start_bank_id;
-        size_t banks_set = query->size_banks;
-        size_t start_slot = query->start_slot;
-        for (size_t i = 0; i < banks_set; i++) {
-            auto& the_bank = bank_pool.GetBank(bank_id);
-            size_t amount = (std::min)(the_bank.Size() - start_slot, size_slots);
-            func(&the_bank, start_slot, amount);
-            bank_id = the_bank.next_bank - 1;
-            start_slot = 0;
-            size_slots -= amount;
-        }
+        bank_pool.ForEachBankOf(*query, std::forward<Func>(func));
     }
     TextureCache& texture_cache;
     template <bool is_ordered, typename Func>
@@ -945,10 +931,8 @@ private:
     }
 
     void ReserveBank() {
-        current_bank_id =
-            bank_pool.ReserveBank([this](std::deque<SamplesQueryBank>& queue, size_t index) {
-                queue.emplace_back(device, scheduler, index);
-            });
+        current_bank_id = bank_pool.ReserveBank(
+            [this](auto& queue, size_t index) { queue.emplace_back(device, scheduler, index); });
         if (current_bank) {
             current_bank->next_bank = current_bank_id + 1;
         }
@@ -1179,6 +1163,7 @@ public:
 
     void Sync(StagingBufferRef& stagging_buffer, size_t extra_offset, size_t start, size_t size) {
         scheduler.RequestOutsideRenderPassOperationContext();
+        Scheduler::CountCopy();
         scheduler.Record([this, dst_buffer = stagging_buffer.buffer, extra_offset, start,
                           size](vk::CommandBuffer cmdbuf) {
             std::array<VkBufferCopy, 1> copy{VkBufferCopy{
@@ -1550,10 +1535,9 @@ private:
 
     std::pair<size_t, size_t> ProduceCounterBuffer(size_t slot_index) {
         if (current_bank == nullptr || current_bank->IsClosed()) {
-            current_bank_id =
-                bank_pool.ReserveBank([this](std::deque<TFBQueryBank>& queue, size_t index) {
-                    queue.emplace_back(scheduler, memory_allocator, index);
-                });
+            current_bank_id = bank_pool.ReserveBank([this](auto& queue, size_t index) {
+                queue.emplace_back(scheduler, memory_allocator, index);
+            });
             current_bank = &bank_pool.GetBank(current_bank_id);
         }
         auto [dont_care, other] = current_bank->Reserve();
@@ -1573,6 +1557,7 @@ private:
             .dstAccessMask = VK_ACCESS_MEMORY_READ_BIT,
         };
         scheduler.RequestOutsideRenderPassOperationContext();
+        Scheduler::CountCopy();
         scheduler.Record([dst_buffer = current_bank->GetBuffer(),
                           src_buffer = counter_buffers[slot_index],
                           src_offset = offsets[slot_index],
@@ -2378,29 +2363,34 @@ void QueryCacheRuntime::SyncValues(std::span<SyncValuesType> values, VkBuffer ba
     if (values.size() == 0) {
         return;
     }
-    std::scoped_lock lk(impl->buffer_cache.mutex);
-    if constexpr (SyncValuesType::GeneratesBaseBuffer) {
-        impl->filtered_sync_values.clear();
-        for (const auto& sync_val : values) {
-            if (impl->buffer_cache.IsRegionRegistered(sync_val.address, sync_val.size)) {
-                impl->filtered_sync_values.push_back(sync_val);
+    const bool playing_unlent_sync =
+        VideoCommon::GpuSplit::PlayingUnlent() && VideoCommon::GpuSplit::QuerySyncEnabled();
+    std::unique_lock lk(impl->buffer_cache.mutex, std::defer_lock);
+    if (!playing_unlent_sync) {
+        lk.lock();
+        if constexpr (SyncValuesType::GeneratesBaseBuffer) {
+            impl->filtered_sync_values.clear();
+            for (const auto& sync_val : values) {
+                if (impl->buffer_cache.IsRegionRegistered(sync_val.address, sync_val.size)) {
+                    impl->filtered_sync_values.push_back(sync_val);
+                }
             }
-        }
-        if (impl->filtered_sync_values.empty()) {
-            return;
-        }
-        values = std::span<SyncValuesType>{impl->filtered_sync_values};
-    } else if (!force_host_sync && !impl->hcr_ever_used) {
-        impl->filtered_host_sync_values.clear();
-        for (const auto& sync_val : values) {
-            if (impl->buffer_cache.IsRegionRegistered(sync_val.address, sync_val.size)) {
-                impl->filtered_host_sync_values.push_back(sync_val);
+            if (impl->filtered_sync_values.empty()) {
+                return;
             }
+            values = std::span<SyncValuesType>{impl->filtered_sync_values};
+        } else if (!force_host_sync && !impl->hcr_ever_used) {
+            impl->filtered_host_sync_values.clear();
+            for (const auto& sync_val : values) {
+                if (impl->buffer_cache.IsRegionRegistered(sync_val.address, sync_val.size)) {
+                    impl->filtered_host_sync_values.push_back(sync_val);
+                }
+            }
+            if (impl->filtered_host_sync_values.empty()) {
+                return;
+            }
+            values = std::span<SyncValuesType>{impl->filtered_host_sync_values};
         }
-        if (impl->filtered_host_sync_values.empty()) {
-            return;
-        }
-        values = std::span<SyncValuesType>{impl->filtered_host_sync_values};
     }
     impl->redirect_cache.clear();
     impl->little_cache.clear();
@@ -2438,20 +2428,45 @@ void QueryCacheRuntime::SyncValues(std::span<SyncValuesType> values, VkBuffer ba
     }
 
     // Vulkan part.
-    impl->buffer_cache.BufferOperations([&] {
+    if (playing_unlent_sync) {
+        // EDEN_NX2_RENDER_QUERY_SYNC_E: outside a lent call, into the buffers the back obtained
+        // for this op (and outdated the read downloads of); the back's cache is not entered.
         impl->buffers_to_upload_to.clear();
-        for (auto& pair : impl->little_cache) {
-            static constexpr auto sync_info = VideoCommon::ObtainBufferSynchronize::FullSynchronize;
-            const auto post_op = VideoCommon::ObtainBufferOperation::DoNothing;
-            const auto [buffer, offset] = impl->buffer_cache.ObtainCPUBuffer(
-                pair.first, static_cast<u32>(pair.second - pair.first), sync_info, post_op);
-            impl->buffers_to_upload_to.emplace_back(buffer->Handle(), offset);
+        for (const auto& [begin, end] : impl->little_cache) {
+            const QuerySyncTarget* target = nullptr;
+            if (t_query_sync_targets != nullptr) {
+                for (const QuerySyncTarget& candidate : *t_query_sync_targets) {
+                    if (candidate.begin <= begin && end <= candidate.begin + candidate.bytes) {
+                        target = &candidate;
+                        break;
+                    }
+                }
+            }
+            if (target == nullptr) [[unlikely]] {
+                VideoCommon::GpuSplit::Get().NoteQuerySyncMissing();
+                return;
+            }
+            impl->buffers_to_upload_to.emplace_back(target->buffer,
+                                                    target->offset + (begin - target->begin));
         }
-    });
-    // The copies below are GPU writes the buffer cache doesn't record: reads taken before them
-    // must not keep the bytes they downloaded as the newest.
-    for (const auto& value : values) {
-        impl->buffer_cache.OutdateReadDownloads(value.address, value.size);
+    } else {
+        impl->buffer_cache.BufferOperations([&] {
+            impl->buffers_to_upload_to.clear();
+            for (auto& pair : impl->little_cache) {
+                static constexpr auto sync_info =
+                    VideoCommon::ObtainBufferSynchronize::FullSynchronize;
+                const auto post_op = VideoCommon::ObtainBufferOperation::DoNothing;
+                const auto [buffer, offset] = impl->buffer_cache.ObtainCPUBuffer(
+                    pair.first, static_cast<u32>(pair.second - pair.first), sync_info, post_op);
+                impl->buffers_to_upload_to.emplace_back(buffer->Handle(), offset);
+            }
+        });
+        // The copies below are GPU writes the buffer cache doesn't record: reads taken before
+        // them must not keep the bytes they downloaded as the newest.
+        for (const auto& value : values) {
+            impl->buffer_cache.OutdateReadDownloads(value.address, value.size);
+        }
+        lk.unlock();
     }
 
     VkBuffer src_buffer;
@@ -2494,6 +2509,7 @@ void QueryCacheRuntime::SyncValues(std::span<SyncValuesType> values, VkBuffer ba
     }
 
     impl->scheduler.RequestOutsideRenderPassOperationContext();
+    Scheduler::CountCopy(impl->buffers_to_upload_to.size());
     if (impl->buffers_to_upload_to.size() == 1 && impl->copies_setup[0].size() <= 4) [[likely]] {
         struct SingleSyncCopy {
             VkBuffer src;

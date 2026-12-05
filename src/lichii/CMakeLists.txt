@@ -14,16 +14,25 @@ endif()
 
 find_package(Qt6 REQUIRED COMPONENTS Widgets)
 
+option(LICHII_USE_PENDING_RELEASE_NOTES "Show the staged What's new notes for this build" OFF)
+
 if(LICHII_TESTS)
-    add_subdirectory(../tests/qt_compatibility ${CMAKE_BINARY_DIR}/qt_compatibility_tests)
-    add_subdirectory(../tests/qt_iidb ${CMAKE_BINARY_DIR}/qt_iidb_tests)
+    # The bundled Qt has no Test module
+    find_package(Qt6 QUIET OPTIONAL_COMPONENTS Test)
+    if(TARGET Qt6::Test)
+        add_subdirectory(../tests/qt_compatibility ${CMAKE_BINARY_DIR}/qt_compatibility_tests)
+        add_subdirectory(../tests/qt_iidb ${CMAKE_BINARY_DIR}/qt_iidb_tests)
+        add_subdirectory(../tests/qt_nup ${CMAKE_BINARY_DIR}/qt_nup_tests)
+        add_subdirectory(../tests/qt_whats_new ${CMAKE_BINARY_DIR}/qt_whats_new_tests)
+    else()
+        message(STATUS "Qt6Test not found: skipping the Qt frontend tests")
+    endif()
 endif()
 
 add_executable(lichii
     Info.plist
     about_dialog.cpp
     about_dialog.h
-    aboutdialog.ui
     compatibility_report.cpp
     compatibility_report.h
     applets/qt_amiibo_settings.cpp
@@ -126,6 +135,12 @@ add_executable(lichii
     configuration/configure_per_game_addons.cpp
     configuration/configure_per_game_addons.h
     configuration/configure_per_game_addons.ui
+    mod_store/mod_store_client.cpp
+    mod_store/mod_store_client.h
+    mod_store/mod_store_dialog.cpp
+    mod_store/mod_store_dialog.h
+    mod_store/mod_store_install.cpp
+    mod_store/mod_store_install.h
     configuration/configure_profile_manager.cpp
     configuration/configure_profile_manager.h
     configuration/configure_profile_manager.ui
@@ -183,7 +198,6 @@ add_executable(lichii
     install_dialog.h
     loading_screen.cpp
     loading_screen.h
-    loading_screen.ui
 
     main.cpp
     nx2_switches.h
@@ -237,6 +251,7 @@ add_executable(lichii
     user_data_migration.h user_data_migration.cpp
 
     lichii.qrc
+    whats_new.qrc
     lichii.rc
     migration_dialog.h migration_dialog.cpp
     nup_dialogs.h nup_dialogs.cpp
@@ -247,16 +262,37 @@ add_executable(lichii
     migration_worker.h migration_worker.cpp
     libqt_common.h libqt_common.cpp
 
-    deps_dialog.cpp deps_dialog.h deps_dialog.ui
+    deps_dialog.cpp deps_dialog.h
 
-    data_dialog.h data_dialog.cpp data_dialog.ui
-    data_widget.ui
-    ryujinx_dialog.h ryujinx_dialog.cpp ryujinx_dialog.ui
+    spotlight/theme.cpp spotlight/theme.h
+    spotlight/hero.cpp spotlight/hero.h
+    spotlight/hero_art.cpp spotlight/hero_art.h
+    spotlight/launcher.cpp spotlight/launcher.h
+    spotlight/library_header.cpp spotlight/library_header.h
+    spotlight/menu.cpp spotlight/menu.h
+    spotlight/notice.cpp spotlight/notice.h
+    spotlight/nextendo_live.cpp spotlight/nextendo_live.h
+    spotlight/settings_page.cpp spotlight/settings_page.h
+    spotlight/settings_get_started.cpp spotlight/settings_get_started.h
+    spotlight/top_bar.cpp spotlight/top_bar.h
+    spotlight/widgets.cpp spotlight/widgets.h
+    spotlight/confirm.cpp spotlight/confirm.h
+    spotlight/dialog.cpp spotlight/dialog.h
+    spotlight/fullscreen_hint.cpp spotlight/fullscreen_hint.h
+    spotlight/ingame_bar.cpp spotlight/ingame_bar.h
+    spotlight/ingame_menu.cpp spotlight/ingame_menu.h
+    spotlight/shader_chip.cpp spotlight/shader_chip.h
+    spotlight/startup_prompt.cpp spotlight/startup_prompt.h
+    spotlight/stopping_overlay.cpp spotlight/stopping_overlay.h
+    spotlight/style.cpp spotlight/style.h
+
+    data_dialog.h data_dialog.cpp
+    ryujinx_dialog.h ryujinx_dialog.cpp
     main_window.h main_window.cpp main.ui
 
     configuration/system/new_user_dialog.h configuration/system/new_user_dialog.cpp configuration/system/new_user_dialog.ui
     configuration/system/profile_avatar_dialog.h configuration/system/profile_avatar_dialog.cpp
-    configuration/addon/mod_select_dialog.h configuration/addon/mod_select_dialog.cpp configuration/addon/mod_select_dialog.ui
+    configuration/addon/mod_select_dialog.h configuration/addon/mod_select_dialog.cpp
 
     render/performance_overlay.h render/performance_overlay.cpp
     game/common.h
@@ -264,6 +300,8 @@ add_executable(lichii
 )
 
 set_target_properties(lichii PROPERTIES OUTPUT_NAME "lichii")
+target_compile_definitions(lichii PRIVATE
+    LICHII_USE_PENDING_RELEASE_NOTES=$<BOOL:${LICHII_USE_PENDING_RELEASE_NOTES}>)
 
 set(_nx2_switches "${PROJECT_SOURCE_DIR}/dist/nx2_switches.txt")
 if (APPLE)
@@ -452,11 +490,11 @@ endif()
 
 target_link_libraries(lichii PRIVATE nlohmann_json::nlohmann_json)
 target_link_libraries(lichii PRIVATE common core input_common frontend_common network video_core qt_common)
-target_link_libraries(lichii PRIVATE Boost::headers Qt6::Widgets Qt6::Concurrent Qt6::Network)
+target_link_libraries(lichii PRIVATE Boost::headers Qt6::Widgets Qt6::Concurrent Qt6::Network QuaZip::QuaZip)
 # Unpacks NVIDIA's files from the Streamline release (nvidia_dlss_panel.cpp).
 target_link_libraries(lichii PRIVATE ZLIB::ZLIB)
 if (WIN32)
-    target_link_libraries(lichii PRIVATE QuaZip::QuaZip advapi32)
+    target_link_libraries(lichii PRIVATE advapi32 shell32)
 endif()
 target_link_libraries(lichii PRIVATE ${PLATFORM_LIBRARIES} Threads::Threads)
 if (ENABLE_OPENGL)
@@ -465,6 +503,26 @@ endif()
 
 if (UNIX AND NOT APPLE)
     target_link_libraries(lichii PRIVATE Qt6::DBus)
+endif()
+
+get_target_property(FLYHIGH_DIR video_core FLYHIGH_RUNTIME_DIR)
+if (FLYHIGH_DIR)
+    target_sources(lichii PRIVATE
+        configuration/flyhigh_dialog.cpp
+        configuration/flyhigh_dialog.h
+        configuration/flyhigh_menu_row.cpp
+        configuration/flyhigh_menu_row.h
+        configuration/flyhigh_panel.cpp
+        configuration/flyhigh_panel.h
+    )
+    set(FLYHIGH_LICENSE_DIR "$<TARGET_FILE_DIR:lichii>/licenses/flyhigh")
+    add_custom_command(TARGET lichii POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "${FLYHIGH_DIR}/lib/flyhigh.dll" "$<TARGET_FILE_DIR:lichii>"
+        COMMAND ${CMAKE_COMMAND} -E make_directory "${FLYHIGH_LICENSE_DIR}"
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "${FLYHIGH_DIR}/LICENSE" "${FLYHIGH_DIR}/NOTICE" "${FLYHIGH_LICENSE_DIR}"
+        VERBATIM)
 endif()
 
 if (ENABLE_WEB_SERVICE)
@@ -525,10 +583,16 @@ endif()
 # Remember that the linker is incredibly stupid.
 target_link_libraries(lichii PRIVATE OpenSSL::SSL OpenSSL::Crypto SDL3::SDL3)
 
-# NX archive conversion and editing (nx_tools.cpp) runs nxformat in the process, linked statically.
-if (TARGET nxformat::static_nozstd)
+# NX archive conversion and editing (nx_tools.cpp) runs nxformat in the process, linked statically,
+# or in MinGW builds loaded from nxformat.dll next to the executable.
+if (TARGET lichii_nxformat)
     target_sources(lichii PRIVATE nx_tools.h nx_tools.cpp)
-    target_link_libraries(lichii PRIVATE nxformat::static_nozstd)
+    target_link_libraries(lichii PRIVATE lichii_nxformat)
     target_compile_definitions(lichii PRIVATE LICHII_NX_TOOLS)
+    if (MINGW)
+        target_sources(lichii PRIVATE nx_tools_loader.cpp)
+        add_custom_command(TARGET lichii POST_BUILD
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different "${LICHII_NXFORMAT_DLL}" "$<TARGET_FILE_DIR:lichii>")
+    endif()
 endif()
 create_target_directory_groups(lichii)

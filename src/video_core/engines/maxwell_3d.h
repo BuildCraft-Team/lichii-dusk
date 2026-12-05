@@ -10,6 +10,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <limits>
+#include <memory>
 #include <optional>
 #include <span>
 #include <type_traits>
@@ -45,6 +46,11 @@ class MemoryManager;
 
 namespace VideoCommon {
 class GpuSplit;
+}
+
+namespace VideoCommon::Nx2RenderView {
+class Writes;
+void NoteWrite(Writes& writes, u32 index) noexcept;
 }
 
 namespace VideoCore {
@@ -3455,6 +3461,9 @@ public:
         u8 pipeline_dirty_shadow{0xFF};
     } dirty;
 
+    /// EDEN_NX2_RENDER_VIEW_VERIFY: the words and bindings the next draw sends GPURender's view.
+    std::unique_ptr<VideoCommon::Nx2RenderView::Writes> render_view_writes;
+
     DrawManager draw_manager;
 
     GPUVAddr GetMacroAddress(size_t index) const {
@@ -3536,21 +3545,26 @@ private:
     }
 
     /// Stores a register's value and sets its dirty flags. Defined here for the same reason.
+    template <bool IsConstantBufferData = false>
     void ProcessDirtyRegisters(u32 method, u32 argument) {
         // The instances after the first are drawn together once their loop ends, and they must see
         // the state they were begun with: NVN's draw macros reset the base instance (and its copy
         // in c[0][0x644]) right after the loop, before the macro returns.
-        if (draw_manager.HasDeferredDraw() && !DrawManager::IsInstanceLoopMethod(method)) {
+        if (draw_manager.HasDeferredDraw() &&
+            (IsConstantBufferData || !DrawManager::IsInstanceLoopMethod(method))) {
             draw_manager.DrawDeferred(*this, true);
         }
         // A changed register that doesn't only parameterize the next draw ends fast draw reuse.
-        if (VideoCommon::Nx2FastDraw::Enabled() && regs.reg_array[method] != argument &&
-            !IsFastDrawParameter(method)) {
+        if (!IsConstantBufferData && VideoCommon::Nx2FastDraw::Enabled() &&
+            regs.reg_array[method] != argument && !IsFastDrawParameter(method)) {
             VideoCommon::Nx2FastDraw::Break(VideoCommon::Nx2FastDraw::Reason::Register, method);
         }
         regs.reg_array[method] = argument;
         dirty.flags.SetBit(dirty.tables[0][method]);
         dirty.flags.SetBit(dirty.tables[1][method]);
+        if (render_view_writes) [[unlikely]] {
+            VideoCommon::Nx2RenderView::NoteWrite(*render_view_writes, method);
+        }
     }
 
     /// CallMethodFast for a state register (not in execution_mask): a write of the value the

@@ -1,0 +1,255 @@
+#version 460 core
+
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(binding = 0) uniform sampler2D CurrentFrame;
+layout(binding = 1) uniform sampler2D PreviousFrame;
+// Motion to the previous frame, in this image's pixels (half the frame's).
+layout(binding = 2) uniform sampler2D MotionVectors;
+layout(binding = 3) uniform writeonly image2D OutGeneratedFrame;
+// With the game's motion (game_motion): the current frame's motion moved to this frame's time
+// (frame_gen_splat.comp), the depth bits + 1 of the surface that landed (0: none), and depth.
+layout(binding = 4, r32ui) uniform readonly uimage2D SplatKey;
+layout(binding = 5) uniform sampler2D SplatMotion;
+layout(binding = 6) uniform sampler2D CurrentDepth;
+layout(binding = 7) uniform sampler2D PreviousDepth;
+// Compact 1-byte static flag written by frame_gen_static.comp (> 0.5: static pixel).
+layout(binding = 8) uniform sampler2D StaticMask;
+
+layout(push_constant) uniform PushConstants {
+    vec2 inv_render_size;
+    vec2 render_size;
+    vec2 motion_size;
+    float blend_factor; // timestamp between 0.0 and 1.0
+    int game_motion;
+};
+
+// A surface counts as hidden in the previous frame where that frame's normalized nearness there is
+// this much larger (larger is nearer; camera motion changes depth a little every frame).
+const float DEPTH_TOLERANCE = 0.1;
+
+float ColorDistance(vec4 a, vec4 b) {
+    return dot(abs(a.rgb - b.rgb), vec3(1.0 / 3.0));
+}
+
+bool IsStatic(vec2 uv) {
+    const ivec2 last = ivec2(render_size) - 1;
+    const ivec2 pixel = clamp(ivec2(uv * render_size), ivec2(0), last);
+    return texelFetch(StaticMask, pixel, 0).r > 0.5;
+}
+
+// ── Optimized 3×3 motion vector median using textureGather ──────────
+// textureGather fetches a 2×2 quad per call, so we only need 4 calls
+// to cover a 3×3 neighbourhood (vs 9 individual texture() calls).
+// We extract the median of X and Y components independently.
+void insertionSort5(inout float a[5]) {
+    for (int i = 1; i < 5; i++) {
+        float key = a[i];
+        int j = i - 1;
+        while (j >= 0 && a[j] > key) {
+            a[j + 1] = a[j];
+            j--;
+        }
+        a[j + 1] = key;
+    }
+}
+
+vec2 sampleMotionMedian(vec2 uv) {
+    vec2 texel = 1.0 / vec2(textureSize(MotionVectors, 0));
+
+    // textureGather returns 2×2 quads: (x-0.5, y-0.5) to (x+0.5, y+0.5)
+    // We use 4 gathers offset to cover the 3×3 region
+    // Gather component 0 = R (motion X), component 1 = G (motion Y)
+    vec4 gx0 = textureGather(MotionVectors, uv + vec2(-0.5, -0.5) * texel, 0); // TL quad
+    vec4 gx1 = textureGather(MotionVectors, uv + vec2( 0.5, -0.5) * texel, 0); // TR quad
+    vec4 gx2 = textureGather(MotionVectors, uv + vec2(-0.5,  0.5) * texel, 0); // BL quad
+    vec4 gx3 = textureGather(MotionVectors, uv + vec2( 0.5,  0.5) * texel, 0); // BR quad
+
+    vec4 gy0 = textureGather(MotionVectors, uv + vec2(-0.5, -0.5) * texel, 1);
+    vec4 gy1 = textureGather(MotionVectors, uv + vec2( 0.5, -0.5) * texel, 1);
+    vec4 gy2 = textureGather(MotionVectors, uv + vec2(-0.5,  0.5) * texel, 1);
+    vec4 gy3 = textureGather(MotionVectors, uv + vec2( 0.5,  0.5) * texel, 1);
+
+    // Extract 9 unique samples from overlapping 2×2 quads
+    // gatherN.w=TL, .z=TR, .x=BL, .y=BR of each quad
+    // 3×3 grid: row0=[gx0.w, gx0.z/gx1.w, gx1.z]
+    //           row1=[gx0.x/gx2.w, gx0.y (centre), gx1.y/gx3.z]
+    //           row2=[gx2.x, gx2.y/gx3.x, gx3.y]
+    // The centre is the TL quad's BR texel, unfiltered like the other eight.
+    float xs[9] = float[](gx0.w, gx1.w, gx1.z, gx0.x, gx0.y, gx1.y, gx2.x, gx3.x, gx3.y);
+    float ys[9] = float[](gy0.w, gy1.w, gy1.z, gy0.x, gy0.y, gy1.y, gy2.x, gy3.x, gy3.y);
+
+    // Partial sort: only need to find element [4] (median)
+    // Use two passes of 5-element insertion sort on the lower half
+    float xlo[5] = float[](xs[0], xs[1], xs[2], xs[3], xs[4]);
+    float ylo[5] = float[](ys[0], ys[1], ys[2], ys[3], ys[4]);
+    insertionSort5(xlo);
+    insertionSort5(ylo);
+
+    // Insert remaining 4 elements, keeping only the 5 smallest
+    for (int i = 5; i < 9; i++) {
+        if (xs[i] < xlo[4]) { xlo[4] = xs[i]; insertionSort5(xlo); }
+        if (ys[i] < ylo[4]) { ylo[4] = ys[i]; insertionSort5(ylo); }
+    }
+
+    return vec2(xlo[4], ylo[4]);
+}
+
+void main() {
+    ivec2 pixel_coord = ivec2(gl_GlobalInvocationID.xy);
+    if (pixel_coord.x >= int(render_size.x) || pixel_coord.y >= int(render_size.y)) {
+        return;
+    }
+
+    vec2 uv = (vec2(pixel_coord) + 0.5) * inv_render_size;
+
+    // Pixels that kept their colour for a few frames (the HUD, or what the camera follows) stay in
+    // place instead of warping with the motion around them.
+    const vec4 previous_here = texture(PreviousFrame, uv);
+    const vec4 current_here = texture(CurrentFrame, uv);
+    if (IsStatic(uv)) {
+        imageStore(OutGeneratedFrame, pixel_coord, mix(previous_here, current_here, blend_factor));
+        return;
+    }
+
+    vec2 motion;
+    // With the game's motion: the surface here comes from the current frame, or nothing from the
+    // current frame lands here (covered by it; the previous frame shows what is here).
+    bool covered = false;
+    bool has_depth = false;
+    float surface_depth = 0.0;
+    if (game_motion != 0) {
+        const ivec2 last = ivec2(motion_size) - 1;
+        const ivec2 cell = clamp(ivec2(uv * motion_size), ivec2(0), last);
+        uint key = imageLoad(SplatKey, cell).r;
+        ivec2 at = cell;
+        bool crack_filled = false;
+        if (key == 0u) {
+            // Distinguish 1-cell expansion cracks inside a continuous surface (forward camera
+            // motion, zoom, rotation) from real disocclusions: if opposite cardinal neighbours
+            // both landed with consistent depth and motion, fill from their average and keep
+            // covered = false so both frames still blend cleanly without grabbing background sky.
+            const ivec2 left_c = clamp(cell + ivec2(-1, 0), ivec2(0), last);
+            const ivec2 right_c = clamp(cell + ivec2(1, 0), ivec2(0), last);
+            const ivec2 up_c = clamp(cell + ivec2(0, -1), ivec2(0), last);
+            const ivec2 down_c = clamp(cell + ivec2(0, 1), ivec2(0), last);
+            const uint kL = imageLoad(SplatKey, left_c).r;
+            const uint kR = imageLoad(SplatKey, right_c).r;
+            const uint kU = imageLoad(SplatKey, up_c).r;
+            const uint kD = imageLoad(SplatKey, down_c).r;
+            if (kL != 0u && kR != 0u) {
+                const float dL = uintBitsToFloat(kL - 1u);
+                const float dR = uintBitsToFloat(kR - 1u);
+                const vec2 mL = texelFetch(SplatMotion, left_c, 0).rg;
+                const vec2 mR = texelFetch(SplatMotion, right_c, 0).rg;
+                if (max(dL, dR) <= min(dL, dR) * 1.15 + 1.0e-4 && length(mL - mR) <= 2.5) {
+                    motion = 0.5 * (mL + mR) / motion_size;
+                    surface_depth = 0.5 * (dL + dR);
+                    has_depth = true;
+                    crack_filled = true;
+                }
+            }
+            if (!crack_filled && kU != 0u && kD != 0u) {
+                const float dU = uintBitsToFloat(kU - 1u);
+                const float dD = uintBitsToFloat(kD - 1u);
+                const vec2 mU = texelFetch(SplatMotion, up_c, 0).rg;
+                const vec2 mD = texelFetch(SplatMotion, down_c, 0).rg;
+                if (max(dU, dD) <= min(dU, dD) * 1.15 + 1.0e-4 && length(mU - mD) <= 2.5) {
+                    motion = 0.5 * (mU + mD) / motion_size;
+                    surface_depth = 0.5 * (dU + dD);
+                    has_depth = true;
+                    crack_filled = true;
+                }
+            }
+            if (!crack_filled) {
+                // True covered/disoccluded region: take the farthest background surface around,
+                // starting tight (+/-2 motion cells) and expanding to +/-4 only if empty.
+                uint farthest = 0xFFFFFFFFu;
+                for (int y = -2; y <= 2; ++y) {
+                    for (int x = -2; x <= 2; ++x) {
+                        const ivec2 near_cell = clamp(cell + ivec2(x, y), ivec2(0), last);
+                        const uint near_key = imageLoad(SplatKey, near_cell).r;
+                        if (near_key != 0u && near_key < farthest) {
+                            farthest = near_key;
+                            at = near_cell;
+                        }
+                    }
+                }
+                if (farthest == 0xFFFFFFFFu) {
+                    for (int y = -2; y <= 2; ++y) {
+                        for (int x = -2; x <= 2; ++x) {
+                            const ivec2 near_cell = clamp(cell + ivec2(x, y) * 2, ivec2(0), last);
+                            const uint near_key = imageLoad(SplatKey, near_cell).r;
+                            if (near_key != 0u && near_key < farthest) {
+                                farthest = near_key;
+                                at = near_cell;
+                            }
+                        }
+                    }
+                }
+                covered = farthest != 0xFFFFFFFFu;
+                key = covered ? farthest : 0u;
+            }
+        }
+        if (!crack_filled) {
+            if (key != 0u) {
+                motion = texelFetch(SplatMotion, at, 0).rg / motion_size;
+                surface_depth = uintBitsToFloat(key - 1u);
+                has_depth = true;
+            } else {
+                motion = texelFetch(MotionVectors, cell, 0).rg / motion_size;
+            }
+        }
+    } else {
+        // Median-filtered motion vector (reduces outlier jitter)
+        motion = sampleMotionMedian(uv) / motion_size;
+    }
+
+    const vec2 forward_unclamped = uv + motion * blend_factor;
+    const vec2 backward_unclamped = uv - motion * (1.0 - blend_factor);
+    const vec2 forward_uv = clamp(forward_unclamped, 0.0, 1.0);
+    const vec2 backward_uv = clamp(backward_unclamped, 0.0, 1.0);
+    const vec4 forward_color = texture(PreviousFrame, forward_uv);
+    const vec4 backward_color = texture(CurrentFrame, backward_uv);
+
+    // A sample is unusable off screen (content entering or leaving exists in one frame only).
+    bool forward_valid = forward_unclamped == forward_uv;
+    bool backward_valid = backward_unclamped == backward_uv;
+    if (has_depth) {
+        if (covered) {
+            backward_valid = false;
+        } else {
+            // Hidden behind something nearer in the previous frame (uncovered since): only the
+            // current frame shows it.
+            const ivec2 last = ivec2(motion_size) - 1;
+            const ivec2 previous_cell = clamp(ivec2(forward_uv * motion_size), ivec2(0), last);
+            const float previous_depth = texelFetch(PreviousDepth, previous_cell, 0).r;
+            if (previous_depth > surface_depth * (1.0 + DEPTH_TOLERANCE) + 1.0e-6) {
+                forward_valid = false;
+            }
+        }
+    }
+    // For a moving pixel, static content (the HUD) seen through the motion belongs to neither
+    // frame's version of it.
+    if (length(motion * render_size) > 1.0) {
+        forward_valid = forward_valid && !IsStatic(forward_uv);
+        backward_valid = backward_valid && !IsStatic(backward_uv);
+    }
+
+    vec4 interpolated;
+    if (forward_valid != backward_valid) {
+        interpolated = forward_valid ? forward_color : backward_color;
+    } else {
+        // Where the two warped samples disagree, the motion doesn't describe this pixel (particles,
+        // an animation frame changed, or a bad luma match). With accurate game motion lean toward
+        // the warped sample nearer in time; on luma fallback stay conservative with current_here
+        // so wrong block-search vectors do not stamp hard double-edges.
+        interpolated = mix(forward_color, backward_color, blend_factor);
+        const vec4 fallback =
+            game_motion != 0 ? (blend_factor < 0.5 ? forward_color : backward_color) : current_here;
+        interpolated = mix(interpolated, fallback,
+                           smoothstep(0.04, 0.12, ColorDistance(forward_color, backward_color)));
+    }
+
+    imageStore(OutGeneratedFrame, pixel_coord, interpolated);
+}

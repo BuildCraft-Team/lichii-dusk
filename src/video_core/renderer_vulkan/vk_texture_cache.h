@@ -7,6 +7,7 @@
 
 #include <chrono>
 #include <deque>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <span>
@@ -23,8 +24,10 @@
 #endif
 #include "video_core/renderer_vulkan/vk_render_pass_cache.h"
 #include "video_core/renderer_vulkan/pass_label.h"
+#include "video_core/renderer_vulkan/present/frame_gen_game_inputs.h"
 #include "video_core/renderer_vulkan/vk_staging_buffer_pool.h"
 #include "video_core/render_trace.h"
+#include "video_core/texture_cache/depth_image_reuse.h"
 #include "video_core/texture_cache/image_view_base.h"
 #include "video_core/vulkan_common/vulkan_memory_allocator.h"
 #include "video_core/vulkan_common/vulkan_wrapper.h"
@@ -114,6 +117,11 @@ public:
     void FreeDeferredStagingBuffer(StagingBufferRef& ref);
 
     void TickFrame();
+
+    bool DepthImageReuseEnabled() const;
+    bool PrepareDepthImageRetirement(bool under_pressure);
+    void RetireDepthImage(Image& image);
+    vk::Image AcquireDepthImage(const VideoCommon::ImageInfo& info);
 
     void FlushDeferredClear();
 
@@ -307,6 +315,9 @@ public:
                          std::array<f32, 2> motion_scale, std::array<u32, 2> max_render_size);
     std::unique_ptr<Fsr3Upscaler> fsr3_upscaler;
     bool fsr3_unsupported{};
+    /// The backend that last drew a DLSS replacement and why, so each change is logged once.
+    std::string_view last_upscale_backend;
+    std::string_view last_upscale_reason;
 
     /// The LOD bias Ocarina's FSR adds to mipmapped samplers this session (0 for other games or
     /// upscalers), resolved on first use.
@@ -320,6 +331,19 @@ public:
     std::optional<std::chrono::steady_clock::time_point> fsr3_last_evaluation;
     /// Smoothed time between upscales: a gap of 4 of these (at least 250 ms) resets the history.
     f32 upscale_interval_ms = 1000.0f / 30.0f;
+    /// The Duskbloods' motion vectors and depth, kept for frame generation (FrameGenGameInputs).
+    FrameGenGameInputs frame_gen_inputs;
+    /// Observed depth polarity from the draw that wrote the velocity/depth targets (nullopt: use
+    /// the depth format heuristic). Set by RasterizerVulkan::AccelerateTemporalUpscale.
+    std::optional<bool> frame_gen_depth_reversed;
+    void SetFrameGenDepthReversed(std::optional<bool> reversed) noexcept {
+        frame_gen_depth_reversed = reversed;
+    }
+    /// Copies an evaluation's motion vectors and depth (render_size of them) into
+    /// frame_gen_inputs.
+    void CaptureFrameGenInputs(ImageView& motion_vectors, ImageView& depth,
+                               std::array<u32, 2> render_size, std::array<f32, 2> motion_scale,
+                               std::array<u32, 2> max_render_size, bool reset);
 
     /// Draws an upscaler's RGBA16F output (source_size of it) over the DLSS output and returns it
     /// to GENERAL.
@@ -421,6 +445,8 @@ public:
         bool used_this_frame{};
     };
     std::vector<ColorFeedbackSnapshot> color_feedback_snapshots;
+    std::optional<VideoCommon::DepthImageReusePool<vk::Image>> depth_image_pool;
+    u64 depth_image_pool_frames{};
 };
 
 class Framebuffer {
@@ -487,8 +513,19 @@ public:
         return image_ranges;
     }
 
+    /// The attachment this framebuffer packs for a guest color slot, or nullopt when the slot has
+    /// no attachment: an unbound target, or one whose view creation failed.
+    [[nodiscard]] std::optional<u32> ColorAttachment(size_t index) const noexcept {
+        if (index >= rt_map.size() || rt_map[index] >= num_images) {
+            return std::nullopt;
+        }
+        return static_cast<u32>(rt_map[index]);
+    }
+
     [[nodiscard]] bool HasAspectColorBit(size_t index) const noexcept {
-        return (image_ranges.at(rt_map[index]).aspectMask & VK_IMAGE_ASPECT_COLOR_BIT) != 0;
+        const std::optional<u32> attachment = ColorAttachment(index);
+        return attachment.has_value() &&
+               (image_ranges[*attachment].aspectMask & VK_IMAGE_ASPECT_COLOR_BIT) != 0;
     }
 
     [[nodiscard]] bool HasAspectDepthBit() const noexcept {
@@ -508,6 +545,11 @@ public:
         return pass_label;
     }
 
+    /// A bound target whose view creation failed was left out, so the render pass no longer
+    /// matches what pipelines were built for.
+    [[nodiscard]] bool MissesAttachment() const noexcept {
+        return misses_attachment;
+    }
     [[nodiscard]] bool DiscardsMsaaColor() const noexcept {
         return discard_msaa_color;
     }
@@ -522,6 +564,7 @@ public:
 
 private:
     static constexpr size_t NUM_MEMOIZED_RENDER_PASS_VARIANTS = 8;
+    static constexpr size_t NO_ATTACHMENT = std::numeric_limits<size_t>::max();
 
     vk::Framebuffer framebuffer;
     VkRenderPass renderpass{};
@@ -536,6 +579,7 @@ private:
     bool has_depth{};
     bool has_stencil{};
     bool is_rescaled{};
+    bool misses_attachment{};
     std::array<VkImage, 9> resolve_shadow_images{};
     u32 num_resolve_shadows = 0;
     TextureCacheRuntime* runtime_ptr{nullptr};
@@ -562,6 +606,8 @@ public:
 
     Image(Image&&) = default;
     Image& operator=(Image&&) = default;
+
+    void RecycleDepthImage(VideoCommon::DepthImageReusePool<vk::Image>& pool);
 
     u32 HostMipLevels() const noexcept;
 
@@ -890,13 +936,18 @@ private:
     const Device* device = nullptr;
     const SlotVector<Image>* slot_images = nullptr;
 
+    struct NullImages {
+        vk::Image one_dimensional;
+        vk::Image two_dimensional;
+    };
+    std::unique_ptr<NullImages> null_images;
     std::array<vk::ImageView, Shader::NUM_TEXTURE_TYPES> image_views;
     std::optional<StorageViews> storage_views;
     vk::ImageView typeless_storage_view;
     vk::ImageView depth_view;
     vk::ImageView stencil_view;
     vk::ImageView color_view;
-    vk::Image null_image;
+    std::optional<VideoCommon::SubresourceRange> compact_view_range;
     VkImage image_handle = VK_NULL_HANDLE;
     VkImageView render_target = VK_NULL_HANDLE;
     VkSampleCountFlagBits samples = VK_SAMPLE_COUNT_1_BIT;

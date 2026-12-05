@@ -109,22 +109,18 @@ std::shared_ptr<const Config> Get() {
     return current_config;
 }
 
-constexpr std::array<u8, 12> v4_mapped{0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff};
-
-bool IsV4Mapped(const SockAddrIn& address) {
-    return address.family == Domain::INET6 &&
-           std::equal(v4_mapped.begin(), v4_mapped.end(), address.ip6.begin());
-}
+} // Anonymous namespace
 
 bool IsLoopback(const SockAddrIn& address) {
     if (address.family == Domain::INET6) {
         static constexpr IPv6Address loopback{0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1};
-        return address.ip6 == loopback || (IsV4Mapped(address) && address.ip6[12] == 127);
+        static constexpr std::array<u8, 12> v4_mapped{0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff};
+        return address.ip6 == loopback ||
+               (std::equal(v4_mapped.begin(), v4_mapped.end(), address.ip6.begin()) &&
+                address.ip6[12] == 127);
     }
     return address.ip[0] == 127;
 }
-
-} // Anonymous namespace
 
 std::vector<std::string> ParseHosts(std::string_view text) {
     std::vector<std::string> hosts;
@@ -230,22 +226,26 @@ std::optional<std::vector<AddrInfo>> Resolve(std::string_view host,
 
 SockAddrIn ConnectTarget(const SockAddrIn& address) {
     const auto config = Get();
-    // An INET6 socket (with IPV6_V6ONLY cleared) reaches 127.0.0.1 as ::ffff:127.0.0.1.
-    const bool mapped = IsV4Mapped(address);
-    const IPv4Address ip =
-        mapped ? IPv4Address{address.ip6[12], address.ip6[13], address.ip6[14], address.ip6[15]}
-               : address.ip;
-    if (!config->server || (address.family != Domain::INET && !mapped) ||
-        ip != IPv4Address{127, 0, 0, 1} || address.portno != 443) {
+    static constexpr IPv6Address mapped_loopback{0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff,
+                                                 127, 0, 0, 1};
+    // An INET6 socket (dual stack since IPv6 sockets landed) reaches the resolved 127.0.0.1 as
+    // ::ffff:127.0.0.1, and keeps `ip` zero. ::1 is never resolved here, so it is left alone.
+    const bool inet6 = address.family == Domain::INET6;
+    const bool to_loopback = inet6 ? address.ip6 == mapped_loopback
+                                   : address.ip == IPv4Address{127, 0, 0, 1};
+    if (!config->server || !to_loopback || address.portno != 443) {
         return address;
     }
     SockAddrIn target = *config->server;
-    if (mapped && target.family == Domain::INET) {
+    if (inet6 && target.family == Domain::INET) {
+        // The socket stays INET6, so it connects to the server's v4-mapped address.
         target.family = Domain::INET6;
-        std::ranges::copy(v4_mapped, target.ip6.begin());
-        std::ranges::copy(target.ip, target.ip6.begin() + 12);
+        target.ip6 = mapped_loopback;
+        std::copy(target.ip.begin(), target.ip.end(), target.ip6.begin() + 12);
+        target.ip = {};
     }
-    LOG_DEBUG(Network, "Host redirect: 127.0.0.1:443 -> {}", SockAddrToString(target));
+    LOG_DEBUG(Network, "Host redirect: {} -> {}", SockAddrToString(address),
+              SockAddrToString(target));
     return target;
 }
 

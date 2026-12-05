@@ -32,7 +32,7 @@
 
 ## Download (two separate files)
 
-1. **The emulator:** **[Download v4.5 (`Lichii-Duskbloods.zip`)](https://github.com/BuildCraft-Team/lichii-dusk/releases/tag/duskbloods-v4.5)** — ([all releases](https://github.com/BuildCraft-Team/lichii-dusk/releases))
+1. **The emulator:** **[Download v4.6 (`Lichii-Duskbloods.zip`)](https://github.com/BuildCraft-Team/lichii-dusk/releases/tag/duskbloods-v4.6)** — ([all releases](https://github.com/BuildCraft-Team/lichii-dusk/releases))
 2. **The launcher (required, separate):** **[Download `Play.Duskbloods.exe`](https://github.com/sikoGD/playDB-CNT/releases/latest)** and put it next to `lichii.exe`.
 
 > **🛡️ Windows Defender warning (false positive):** Defender may block the launcher as something like `Trojan:Win32/Wacatac.B!ml`, because it is a Python program packed with PyInstaller and not digitally signed (its code is open in [playDB-CNT](https://github.com/sikoGD/playDB-CNT), and Lichii's own files are clean). To restore it: **Windows Security > Virus & threat protection > Protection history**, pick the file, then **Actions > Allow / Restore**.
@@ -102,11 +102,20 @@ When the status bar shows **"vX is available — press Stop to install"**, choos
 
 ---
 
-## Highlights of v4.5 (our fastest and most stable build yet)
+## Highlights of v4.6
 
-- **NKrN2's performance rounds 1–9B** plus our fixes: the game no longer waits for the emulator after each GPU submit and runs 2 frames ahead, brightness reads wait for the copy on its way instead of stalling the GPU, a flicker fix, and much less RAM (~6 GB).
-- **i5-12400F + RTX 3060, 1.5x DLSS Quality:** matches **~43 fps (v4.2.1) → ~53 fps** (GPU accuracy Low), **~57 fps** (High).
-- **Low fps on a 16 GB RAM PC?** Close browsers and heavy programs, or make the Windows page file bigger (16–32 GB).
+Updated to the latest upstream [zortos293/Lichii](https://github.com/zortos293/Lichii) ([`build-457`](https://github.com/zortos293/Lichii/releases/tag/build-457)), bringing new features and fixes for The Duskbloods, including:
+
+- Two new Frame Generation engines: **FlyHigh** and **Lichii Optical Flow** (replacing the old FSR 3), alongside **Lossless Scaling (LSFG)** *(NVIDIA DLSS Frame Generation is not supported for this game yet)*
+- GPU fixes (specifically **GTX 10-series** and **AMD** cards), lower VRAM usage, and out-of-memory recovery instead of sudden crashes
+- Improvements to **HDR**, audio, networking, shaders, save-file safety to protect against corruption, and lower idle CPU usage when no game is running
+
+Along with our `v4.6` fork improvements:
+
+- Better performance and smoother frame pacing over `v4.5`; in our paired heavy-scene testing we measured **+3% to +7.8%** higher FPS (**~+4.5%** avg), **-3% to -6.4%** lower `P99` frametimes, and **~7–10%** lower `GPUBack` CPU load, with faster shader cache boot loading and no cache rebuild needed
+- Fixed steady-state texture flicker on **GPU accuracy: Low** without needing to raise accuracy settings
+- Major Frame Generation upgrades tuned for *The Duskbloods*: **Lichii Optical Flow** now uses the game's real motion vectors and depth, and **FlyHigh** uses zero-copy GPU sharing with higher stability
+- **Nintendo Switch 2 Pro Controller** support over **USB** and **Bluetooth LE** with rumble and motion *(for BLE: do not pair it in Windows Bluetooth settings—just press the sync button while Lichii is open)*
 
 ---
 
@@ -116,4 +125,4 @@ Branch [`dusk-v4`](https://github.com/BuildCraft-Team/lichii-dusk/tree/dusk-v4) 
 
 ## Credits and license
 
-Built on [zortos293/Lichii](https://github.com/zortos293/Lichii) and [Frizti/Lichii](https://github.com/Frizti/Lichii). License: GPL-3.0-or-later ([LICENSE.txt](LICENSE.txt)). NVIDIA DLSS runs through NVIDIA Streamline (MIT license); users download NVIDIA's files themselves.
+Built on [zortos293/Lichii](https://github.com/zortos293/Lichii) and [Frizti/Lichii](https://github.com/Frizti/Lichii). License: GPL-3.0-or-later ([LICENSE.txt](LICENSE.txt)). NVIDIA DLSS runs through NVIDIA Streamline (MIT license); users download NVIDIA's files themselves. FlyHigh frame generation notices are included under `licenses/flyhigh/`.
