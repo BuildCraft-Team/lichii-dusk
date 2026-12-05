@@ -13,6 +13,7 @@
 #include <optional>
 #include <span>
 #include <utility>
+#include <vector>
 
 #include "common/common_types.h"
 #include "core/internal_network/network.h"
@@ -273,6 +274,13 @@ private:
 
     /// The mode SetNonBlock gave the socket.
     std::atomic_bool is_non_blocking{false};
+    /// EDEN_NX2_PLUGIN: bytes the plugin asked to send before the guest's first byte on this
+    /// connection (LICHII_SOCKET_CONNECT prologue). Guarded by plugin_prologue_mutex.
+    std::mutex plugin_prologue_mutex;
+    std::vector<u8> plugin_prologue;
+    std::atomic_bool plugin_prologue_owed{false};
+    /// Sends what plugin_prologue still owes; SUCCESS once nothing is owed.
+    Errno FlushPluginPrologue(int flags);
     /// The type Initialize gave the socket (Unspecified for an accepted one).
     Type socket_type = Type::Unspecified;
     /// The domain Initialize gave the socket, or the listening socket's for an accepted one.

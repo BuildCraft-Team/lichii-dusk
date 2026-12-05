@@ -42,6 +42,7 @@
 #include "core/internal_network/network.h"
 #include "core/internal_network/network_interface.h"
 #include "core/internal_network/sockets.h"
+#include "core/plugin/plugin_host.h"
 #include "network/network.h"
 
 namespace Network {
@@ -967,9 +968,67 @@ std::pair<s32, Errno> Poll(std::vector<PollFD>& pollfds, s32 timeout) {
     return {-1, GetAndLogLastError()};
 }
 
+namespace {
+
+// EDEN_NX2_PLUGIN socket hook (core/plugin/lichii_plugin.h). The plugin sees IPv4 addresses; an
+// IPv6 socket's address only when it is IPv4-mapped (::ffff:a.b.c.d), and it is written back in
+// the same family. Any other address is passed through without asking the plugin.
+constexpr std::array<u8, 12> PluginV4Mapped{0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff};
+
+int PluginSocket(u32 op, SOCKET fd, bool stream, SockAddrIn* addr,
+                 std::vector<u8>* prologue = nullptr) {
+    LichiiSocketEvent event{};
+    event.op = op;
+    event.socket = static_cast<u64>(fd);
+    event.is_stream = stream ? 1 : 0;
+    bool mapped = false;
+    if (addr != nullptr) {
+        if (addr->family == Domain::INET) {
+            std::copy(addr->ip.begin(), addr->ip.end(), event.ip);
+        } else if (addr->family == Domain::INET6 &&
+                   std::equal(PluginV4Mapped.begin(), PluginV4Mapped.end(), addr->ip6.begin())) {
+            std::copy(addr->ip6.begin() + 12, addr->ip6.end(), event.ip);
+            mapped = true;
+        } else {
+            return LICHII_SOCKET_CONTINUE;
+        }
+        event.port = addr->portno;
+    }
+    const int result = Core::Plugin::OnSocket(event);
+    if (addr != nullptr) {
+        if (mapped) {
+            std::copy(event.ip, event.ip + 4, addr->ip6.begin() + 12);
+        } else {
+            std::copy(event.ip, event.ip + 4, addr->ip.begin());
+        }
+        addr->portno = event.port;
+    }
+    if (prologue != nullptr) {
+        const u32 size = (std::min)(event.prologue_size, LICHII_SOCKET_PROLOGUE_MAX);
+        prologue->assign(event.prologue, event.prologue + size);
+    }
+    return result;
+}
+
+} // Anonymous namespace
+
+void ApplyPluginOwnAddress(IPv4Address& address) {
+    if (!Core::Plugin::Loaded()) {
+        return;
+    }
+    SockAddrIn own{};
+    own.family = Domain::INET;
+    own.ip = address;
+    PluginSocket(LICHII_SOCKET_OWN_ADDRESS, INVALID_SOCKET, false, &own);
+    address = own.ip;
+}
+
 Socket::~Socket() {
     if (fd == INVALID_SOCKET) {
         return;
+    }
+    if (Core::Plugin::Loaded()) {
+        PluginSocket(LICHII_SOCKET_CLOSE, fd, socket_type == Type::STREAM, nullptr);
     }
     (void)closesocket(fd);
     fd = INVALID_SOCKET;
@@ -977,6 +1036,11 @@ Socket::~Socket() {
 
 Socket::Socket(Socket&& rhs) noexcept {
     fd = std::exchange(rhs.fd, INVALID_SOCKET);
+    {
+        std::scoped_lock prologue_lock{rhs.plugin_prologue_mutex};
+        plugin_prologue = std::move(rhs.plugin_prologue);
+        plugin_prologue_owed = rhs.plugin_prologue_owed.exchange(false);
+    }
     socket_type = rhs.socket_type;
     socket_domain = rhs.socket_domain;
 #ifdef _WIN32
@@ -1100,6 +1164,17 @@ std::pair<SocketBase::AcceptResult, Errno> Socket::Accept() {
 }
 
 Errno Socket::Connect(SockAddrIn addr_in) {
+    if (Core::Plugin::Loaded()) {
+        std::vector<u8> prologue;
+        const bool stream = socket_type == Type::STREAM;
+        if (PluginSocket(LICHII_SOCKET_CONNECT, fd, stream, &addr_in, stream ? &prologue : nullptr) ==
+            LICHII_SOCKET_REFUSE) {
+            return Errno::NETUNREACH;
+        }
+        std::scoped_lock prologue_lock{plugin_prologue_mutex};
+        plugin_prologue = std::move(prologue);
+        plugin_prologue_owed = !plugin_prologue.empty();
+    }
     // The guest's own address decides; the configured server it may then go to is the user's.
     if (!LocalRedirect::Allowed(addr_in)) {
         LOG_DEBUG(Network, "Host redirect: connection to {} refused (loopback only)",
@@ -1132,7 +1207,11 @@ std::pair<SockAddrIn, Errno> Socket::GetPeerName() {
         return {SockAddrIn{}, ForDomain(socket_domain, GetAndLogLastError())};
     }
 
-    return {TranslateToSockAddrIn(addr), Errno::SUCCESS};
+    SockAddrIn result = TranslateToSockAddrIn(addr);
+    if (Core::Plugin::Loaded()) {
+        PluginSocket(LICHII_SOCKET_RECEIVED, fd, socket_type == Type::STREAM, &result);
+    }
+    return {result, Errno::SUCCESS};
 }
 
 std::pair<SockAddrIn, Errno> Socket::GetSockName() {
@@ -1142,10 +1221,17 @@ std::pair<SockAddrIn, Errno> Socket::GetSockName() {
         return {SockAddrIn{}, ForDomain(socket_domain, GetAndLogLastError())};
     }
 
-    return {TranslateToSockAddrIn(addr), Errno::SUCCESS};
+    SockAddrIn result = TranslateToSockAddrIn(addr);
+    if (Core::Plugin::Loaded()) {
+        PluginSocket(LICHII_SOCKET_LOCAL_NAME, fd, socket_type == Type::STREAM, &result);
+    }
+    return {result, Errno::SUCCESS};
 }
 
 Errno Socket::Bind(SockAddrIn addr) {
+    if (Core::Plugin::Loaded()) {
+        PluginSocket(LICHII_SOCKET_BIND, fd, socket_type == Type::STREAM, &addr);
+    }
     const HostSockAddr addr_in = TranslateFromSockAddrIn(addr);
     if (bind(fd, addr_in.Get(), addr_in.len) != SOCKET_ERROR) {
         return Errno::SUCCESS;
@@ -1277,6 +1363,9 @@ std::pair<s32, Errno> Socket::RecvFrom(int flags, std::span<u8> message, SockAdd
         if (result != SOCKET_ERROR) {
             if (addr) {
                 *addr = TranslateToSockAddrIn(addr_in);
+                if (Core::Plugin::Loaded()) {
+                    PluginSocket(LICHII_SOCKET_RECEIVED, fd, socket_type == Type::STREAM, addr);
+                }
             }
             return {static_cast<s32>(result), Errno::SUCCESS};
         }
@@ -1331,14 +1420,50 @@ std::pair<s32, Errno> Socket::RecvMsg(int flags, std::span<u8> message, SockAddr
 #endif
         if (addr) {
             *addr = TranslateToSockAddrIn(addr_in);
+            if (Core::Plugin::Loaded()) {
+                PluginSocket(LICHII_SOCKET_RECEIVED, fd, socket_type == Type::STREAM, addr);
+            }
         }
         return {received, Errno::SUCCESS};
     });
 }
 
+Errno Socket::FlushPluginPrologue(int flags) {
+    std::scoped_lock prologue_lock{plugin_prologue_mutex};
+    int native_flags = 0;
+#ifdef __unix__
+    native_flags |= MSG_NOSIGNAL;
+#endif
+    while (!plugin_prologue.empty()) {
+        const auto [sent, err] = Transfer(flags, [&](int host_flags) -> std::pair<s32, Errno> {
+            const auto result = send(fd, reinterpret_cast<const char*>(plugin_prologue.data()),
+                                     static_cast<int>(plugin_prologue.size()),
+                                     native_flags | host_flags);
+            if (result != SOCKET_ERROR) {
+                return {static_cast<s32>(result), Errno::SUCCESS};
+            }
+            return {-1, ForDomain(socket_domain, GetAndLogLastError(CallType::Send))};
+        });
+        if (err != Errno::SUCCESS) {
+            return err; // the guest's send fails the same way and is retried by the guest
+        }
+        if (sent <= 0) {
+            return Errno::AGAIN;
+        }
+        plugin_prologue.erase(plugin_prologue.begin(), plugin_prologue.begin() + sent);
+    }
+    plugin_prologue_owed = false;
+    return Errno::SUCCESS;
+}
+
 std::pair<s32, Errno> Socket::Send(std::span<const u8> message, int flags) {
     ASSERT(message.size() < static_cast<size_t>((std::numeric_limits<int>::max)()));
     ASSERT((flags & ~FLAG_MSG_DONTWAIT) == 0);
+    if (plugin_prologue_owed) { // EDEN_NX2_PLUGIN connect prologue
+        if (const Errno err = FlushPluginPrologue(flags); err != Errno::SUCCESS) {
+            return {-1, err};
+        }
+    }
 
     int native_flags = 0;
 #ifdef __unix__
@@ -1359,8 +1484,28 @@ std::pair<s32, Errno> Socket::SendTo(u32 flags, std::span<const u8> message,
                                      const SockAddrIn* addr) {
     ASSERT((flags & ~FLAG_MSG_DONTWAIT) == 0);
 
+    if (plugin_prologue_owed && addr == nullptr) { // connect prologue (see Send)
+        if (const Errno err = FlushPluginPrologue(static_cast<int>(flags)); err != Errno::SUCCESS) {
+            return {-1, err};
+        }
+    }
+
     const sockaddr* to = nullptr;
     HostSockAddr host_addr_in{};
+
+    SockAddrIn plugin_addr;
+    if (addr && Core::Plugin::Loaded()) {
+        plugin_addr = *addr;
+        switch (PluginSocket(LICHII_SOCKET_SEND_TO, fd, socket_type == Type::STREAM, &plugin_addr)) {
+        case LICHII_SOCKET_DROP:
+            return {static_cast<s32>(message.size()), Errno::SUCCESS};
+        case LICHII_SOCKET_REFUSE:
+            return {-1, ForDomain(socket_domain, Errno::NETUNREACH)};
+        default:
+            addr = &plugin_addr;
+            break;
+        }
+    }
 
     if (addr) {
         if (!LocalRedirect::Allowed(*addr)) {
@@ -1383,6 +1528,9 @@ std::pair<s32, Errno> Socket::SendTo(u32 flags, std::span<const u8> message,
 }
 
 Errno Socket::Close() {
+    if (Core::Plugin::Loaded() && fd != INVALID_SOCKET) {
+        PluginSocket(LICHII_SOCKET_CLOSE, fd, socket_type == Type::STREAM, nullptr);
+    }
     [[maybe_unused]] const int result = closesocket(fd);
     if (result != 0) {
         LOG_WARNING(Network, "closesocket failed, socket may already be closed");

@@ -18,6 +18,7 @@
 #include "core/arm/dynarmic/arm_dynarmic_64.h"
 #include "core/arm/dynarmic/dynarmic_exclusive_monitor.h"
 #include "core/arm/dynarmic/window_trace.h"
+#include "core/plugin/plugin_host.h"
 #include "core/core_timing.h"
 #include "core/hardware_properties.h"
 #include "core/hle/kernel/k_condition_variable.h"
@@ -144,6 +145,15 @@ std::optional<u32> DynarmicCallbacks64::MemoryReadCode(u64 vaddr) {
         cached_code_generation = generation;
     }
     const u32 instruction = cached_code_page.inst[(vaddr & Core::Memory::LICHII_PAGEMASK) / sizeof(u32)];
+    if (Plugin::Loaded()) {
+        if (!m_plugin_hooks_looked_up) {
+            m_plugin_hooks = Plugin::HooksFor(m_process);
+            m_plugin_hooks_looked_up = true;
+        }
+        if (m_plugin_hooks) {
+            return Plugin::InstructionFor(*m_plugin_hooks, vaddr, instruction);
+        }
+    }
     if (WindowTrace::Enabled() && m_process->GetProgramId() == WindowTrace::ProgramId) {
         if (!m_window_trace) {
             m_window_trace = WindowTrace::sessions.Find(m_process);
@@ -239,6 +249,11 @@ void DynarmicCallbacks64::InstructionCacheOperationRaised(Dynarmic::A64::Instruc
 }
 
 void DynarmicCallbacks64::ExceptionRaised(u64 pc, Dynarmic::A64::Exception exception) {
+    if (m_plugin_hooks && exception == Dynarmic::A64::Exception::Breakpoint &&
+        Plugin::OnBreakpoint(*m_plugin_hooks, pc, *m_parent.m_jit, m_memory,
+                             m_parent.m_system.CoreTiming().GetClockTicks())) {
+        return;
+    }
     if (m_window_trace && exception == Dynarmic::A64::Exception::Breakpoint) {
         const auto point = WindowTrace::Identify(m_window_trace->base, pc, m_memory.Read32(pc));
         if (point != WindowTrace::Point::None) {
