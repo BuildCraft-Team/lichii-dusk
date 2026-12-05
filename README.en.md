@@ -112,7 +112,7 @@ Updated to the latest upstream [zortos293/Lichii](https://github.com/zortos293/L
 
 Along with our `v4.6` fork improvements:
 
-- Better performance and smoother frame pacing over `v4.5`; in our testing we measured **+3.5% to +4.2%** higher FPS, **-12.5%** better `P99`, and **-91%** fewer stutters, with faster shader cache boot loading and no cache rebuild needed
+- Better performance and smoother frame pacing over `v4.5`; in our paired heavy-scene testing we measured **+3% to +7.8%** higher FPS (**~+4.5%** avg), **-3% to -6.4%** lower `P99` frametimes, and **~7–10%** lower `GPUBack` CPU load, with faster shader cache boot loading and no cache rebuild needed
 - Fixed steady-state texture flicker on **GPU accuracy: Low** without needing to raise accuracy settings
 - Major Frame Generation upgrades tuned for *The Duskbloods*: **Lichii Optical Flow** now uses the game's real motion vectors and depth, and **FlyHigh** uses zero-copy GPU sharing with higher stability
 - **Nintendo Switch 2 Pro Controller** support over **USB** and **Bluetooth LE** with rumble and motion *(for BLE: do not pair it in Windows Bluetooth settings—just press the sync button while Lichii is open)*
