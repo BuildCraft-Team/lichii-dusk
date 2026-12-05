@@ -18,7 +18,11 @@
    <a href="README.md">Arabic</a> &nbsp;|&nbsp; <a href="README.en.md">English</a>
 </h3>
 
-<br>
+<p align="center">
+  <a href="https://discord.gg/gVYjtxh6m3">
+    <img src="https://img.shields.io/badge/Discord-Community%20%26%20Beta%20Testing-5865F2?logo=discord&logoColor=white&style=for-the-badge" alt="Discord">
+  </a>
+</p>
 
 <br>
 
@@ -26,14 +30,19 @@
 
 <br>
 
+> **🤝 Online multiplayer is live on Discord (direct build support coming soon):** You can already play online with other players through the **[Discord server](https://discord.gg/gVYjtxh6m3)**. We've teamed up and are working closely with their team so our standalone builds work with it directly in upcoming updates — join the server for online matches, beta test builds, and updates.
+
 **A fork of [zortos293/Lichii](https://github.com/zortos293/Lichii) (nx2), tuned to run *The Duskbloods Network Test* (`0400D1D02399A000`) on Windows** through the [playDB-CNT](https://github.com/sikoGD/playDB-CNT) launcher.
 
 > Not affiliated with Nintendo or FromSoftware. No games, keys or firmware are included; use only files you have legally dumped yourself.
+
+
 
 ## Download (two separate files)
 
 1. **The emulator:** **[Download v4.6 (`Lichii-Duskbloods.zip`)](https://github.com/BuildCraft-Team/lichii-dusk/releases/tag/duskbloods-v4.6)** — ([all releases](https://github.com/BuildCraft-Team/lichii-dusk/releases))
 2. **The launcher (required, separate):** **[Download `Play.Duskbloods.exe`](https://github.com/sikoGD/playDB-CNT/releases/latest)** and put it next to `lichii.exe`.
+3. **Support & beta testing:** **[Join the Community Discord](https://discord.gg/gVYjtxh6m3)** for support, beta test builds, and bug reports.
 
 > **🛡️ Windows Defender warning (false positive):** Defender may block the launcher as something like `Trojan:Win32/Wacatac.B!ml`, because it is a Python program packed with PyInstaller and not digitally signed (its code is open in [playDB-CNT](https://github.com/sikoGD/playDB-CNT), and Lichii's own files are clean). To restore it: **Windows Security > Virus & threat protection > Protection history**, pick the file, then **Actions > Allow / Restore**.
 
@@ -43,7 +52,7 @@
 
 ## Installation and launcher setup
 
-**Requirements:** Windows 10/11 (64-bit), a Vulkan 1.3 GPU (NVIDIA recommended), `prod.keys` and `title.keys`, a Switch 2 firmware dump (tested with 23.0.1), and your copy of the game.
+**Requirements:** Windows 10/11 (64-bit), a Vulkan 1.3 GPU (NVIDIA recommended; AMD and GTX 10-series fixes included in v4.6), `prod.keys` and `title.keys`, a Switch 2 firmware dump (tested with 23.0.1), and your copy of the game.
 
 1. **Extract** `Lichii-Duskbloods.zip` to a short path like `C:\Games\Lichii-Duskbloods\`, and keep the `user` folder next to `lichii.exe`.
 2. **Keys and firmware:** copy the keys into `user\keys\` (or use **Tools > Install Decryption Keys**). Then start `lichii.exe`, install the firmware from **Tools > Install Firmware**, and close it (this creates the settings files).
@@ -56,26 +65,21 @@
 
 ---
 
-## Performance, resolution and DLSS
+## Performance, resolution, DLSS and Frame Generation
 
-### 1) Textures blink?
-By default the game never waits for the emulator (maximum fps). If textures blink:
-- Set **GPU accuracy** to **High** and **DMA accuracy** to **Unsafe** in **Emulation > Configure > Graphics > Advanced** (this stopped the blinking on an RTX 3060 and was faster there; it can cost fps on very fast GPUs).
-- Or remove the `#` before both `EDEN_NX2_SYNC_SUBMIT=1` and `EDEN_NX2_SYNC_SUBMIT_LAG=8` in `nx2_switches.txt` (next to `lichii.exe`). Lower number = less blinking, a little slower:
-
-| GPU class | `EDEN_NX2_SYNC_SUBMIT_LAG` value |
-|---|---|
-| Laptops and entry cards (GTX 1650–1660, RTX 2060/3050, RX 6500–6600, Arc A380–A580) | **`4`** |
-| Mid-range (RTX 3060–4060 Ti, RX 6700–7700, Arc A750/A770/B580) | **`8`** |
-| High-end (RTX 4070+, RX 7800 XT+, RX 9070) | **`12`** |
-
-### 2) Resolution (the game draws 1108×624, then DLSS or FSR 3.1 upscales it)
+### 1) Resolution (the game draws 1108×624, then DLSS or FSR 3.1 upscales it)
 - **`1x`:** weak GPUs and laptops (RTX 2060/3050).
 - **`1.5x` (recommended):** RTX 3060 class and up, on 1080p and 1440p monitors.
 - **`2x`:** high-end GPUs (RTX 4070 / 5070 Ti+) at 1440p *(avoid it on mid-range cards)*.
 
-### 3) NVIDIA DLSS (optional, RTX cards; other GPUs use FSR 3.1 automatically)
+### 2) NVIDIA DLSS (optional, RTX cards; other GPUs use FSR 3.1 automatically)
 Open **Emulation > Configure > Graphics**, tick **NVIDIA DLSS**, press **Download from NVIDIA** (or put the four Streamline 2.14.16 files in `user\streamline\`), then restart the emulator once. Press **F7** in game to switch modes (**Quality** recommended).
+
+### 3) Frame Generation (optional — new in v4.6)
+Enable Frame Generation in **Emulation > Configure > Graphics**:
+- **Lichii Optical Flow (default):** works out of the box on all GPUs (NVIDIA / AMD / Intel, SDR & HDR) with minimal base-FPS cost, using *The Duskbloods*' real motion vectors and depth in `v4.6`.
+- **FlyHigh:** higher visual quality for strong GPUs (RTX / RDNA 3+, or at `1x` resolution); click **Download** once in Graphics settings to fetch the model *(SDR only)*.
+- **Lossless Scaling (LSFG):** also supported *(NVIDIA DLSS Frame Generation is not supported for this game yet)*.
 
 > **Recommended settings are preset in the zip:** `Resolution: 1x`, `Anti-aliasing: None`, `GPU Mode: Fast`, `Async shaders: On`, `VSync: Mailbox`, `Async presentation: Off`, `Filter: Bilinear`, `Error applet: HLE`, `Docked: On`.
 
@@ -89,10 +93,10 @@ Open **Emulation > Configure > Graphics**, tick **NVIDIA DLSS**, press **Downloa
 | **Error `2321-4992`** | The launcher is starting an older Lichii — pick the new `lichii.exe` in the Setup tab. |
 | **Error `2153-0513`** | Corrupted save — move the save folder in `user\nand\user\save\` aside and start again. |
 | **Black screen after updating / loading** | Delete `user\cache\shader\` after updating, or restart the game. *(The first start stutters a little while shaders rebuild.)* |
-| **Vanishing textures / flicker / wrong lighting** | In `nx2_switches.txt`, remove the `#` before: `EDEN_NX2_SYNC_SUBMIT=1` and `EDEN_NX2_SYNC_SUBMIT_LAG=8` (vanishing textures), `EDEN_NX2_SELECTIVE_READ_TRAPS=0` (lighting and shadow flicker), `EDEN_NX2_FRAMES_AHEAD=0` (flicker and broken geometry), or `EDEN_NX2_DUSK_LOADED_REBASE=0` (lighting). Close browsers if RAM is full. |
+| **Vanishing textures / flicker / wrong lighting** | Try **GPU accuracy: High** with **DMA accuracy: Unsafe**, or in `nx2_switches.txt` remove the `#` before: `EDEN_NX2_SYNC_SUBMIT=1` and `EDEN_NX2_SYNC_SUBMIT_LAG=8` (`4` entry, `8` mid-range, `12` high-end GPUs), `EDEN_NX2_SELECTIVE_READ_TRAPS=0` (lighting and shadow flicker), `EDEN_NX2_FRAMES_AHEAD=0` (flicker and broken geometry), or `EDEN_NX2_DUSK_LOADED_REBASE=0` (lighting). Close browsers if RAM is full. |
 | **No DLSS / missing DLL errors** | DLSS needs an RTX card and NVIDIA's files in `user\streamline\`. For DLL errors, extract the whole zip and don't run it from inside the ZIP. |
 
-**Reporting a problem:** close the game and send `user\log\eden_log.txt` (or the newest folder in `user\duskbloods_test\runs\` for launcher problems).
+**Reporting a problem:** close the game and send `user\log\eden_log.txt` (or the newest folder in `user\duskbloods_test\runs\` for launcher problems) in our **[Discord server](https://discord.gg/gVYjtxh6m3)** or via **[GitHub Issues](https://github.com/BuildCraft-Team/lichii-dusk/issues)**.
 
 ---
 
@@ -121,7 +125,7 @@ Along with our `v4.6` fork improvements:
 
 ## Building from source
 
-Branch [`dusk-v4`](https://github.com/BuildCraft-Team/lichii-dusk/tree/dusk-v4) (older versions: [`dusk-v3r`](https://github.com/BuildCraft-Team/lichii-dusk/tree/dusk-v3r), [`dusk-v2`](https://github.com/BuildCraft-Team/lichii-dusk/tree/dusk-v2), [`dusk-frizti`](https://github.com/BuildCraft-Team/lichii-dusk/tree/dusk-frizti)). Build with MSYS2 UCRT64 + clang, like upstream Lichii.
+Default branch [`nx2`](https://github.com/BuildCraft-Team/lichii-dusk/tree/nx2) (older versions: [`dusk-v4.5`](https://github.com/BuildCraft-Team/lichii-dusk/tree/dusk-v4.5), [`dusk-v4.2.1`](https://github.com/BuildCraft-Team/lichii-dusk/tree/dusk-v4.2.1), [`dusk-v3r`](https://github.com/BuildCraft-Team/lichii-dusk/tree/dusk-v3r), [`dusk-v2`](https://github.com/BuildCraft-Team/lichii-dusk/tree/dusk-v2), [`dusk-frizti`](https://github.com/BuildCraft-Team/lichii-dusk/tree/dusk-frizti)). Build with MSYS2 UCRT64 + clang, like upstream Lichii.
 
 ## Credits and license
 
