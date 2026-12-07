@@ -537,13 +537,25 @@ VkExtent2D GetConversionExtent(const ImageView& src_image_view) {
 
 void TransitionImageLayout(vk::CommandBuffer& cmdbuf, VkImage image, VkImageLayout target_layout,
                            VkImageLayout source_layout = VK_IMAGE_LAYOUT_GENERAL) {
-    constexpr VkFlags flags{VK_ACCESS_COLOR_ATTACHMENT_READ_BIT |
-                            VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT};
+    constexpr VkAccessFlags src_flags{VK_ACCESS_COLOR_ATTACHMENT_READ_BIT |
+                                      VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT |
+                                      VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT |
+                                      VK_ACCESS_TRANSFER_WRITE_BIT};
+    const VkAccessFlags dst_flags =
+        target_layout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
+            ? VkAccessFlags{VK_ACCESS_SHADER_READ_BIT}
+            : VkAccessFlags{VK_ACCESS_COLOR_ATTACHMENT_READ_BIT |
+                            VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT |
+                            VK_ACCESS_SHADER_WRITE_BIT};
+    const VkPipelineStageFlags dst_stage =
+        target_layout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
+            ? VkPipelineStageFlags{VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT}
+            : vk::PIPELINE_STAGE_GRAPHICS_COMPUTE;
     const VkImageMemoryBarrier barrier{
         .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
         .pNext = nullptr,
-        .srcAccessMask = flags,
-        .dstAccessMask = flags,
+        .srcAccessMask = src_flags,
+        .dstAccessMask = dst_flags,
         .oldLayout = source_layout,
         .newLayout = target_layout,
         .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
@@ -557,8 +569,7 @@ void TransitionImageLayout(vk::CommandBuffer& cmdbuf, VkImage image, VkImageLayo
             .layerCount = 1,
         },
     };
-    cmdbuf.PipelineBarrier(vk::PIPELINE_STAGE_GRAPHICS_COMPUTE, vk::PIPELINE_STAGE_GRAPHICS_COMPUTE,
-                           0, barrier);
+    cmdbuf.PipelineBarrier(vk::PIPELINE_STAGE_GRAPHICS_COMPUTE_TRANSFER, dst_stage, 0, barrier);
 }
 
 void RecordShaderReadBarrier(Scheduler& scheduler, const ImageView& image_view) {
@@ -793,11 +804,45 @@ void BlitImageHelper::BlitColor(const Framebuffer* dst_framebuffer, VkImageView 
     const VkRenderPass render_pass = dst_framebuffer->RenderPass();
     const VkFramebuffer framebuffer = dst_framebuffer->Handle();
     const VkExtent2D render_area = dst_framebuffer->RenderArea();
+    const u32 num_color_buffers = (std::min)(dst_framebuffer->NumColorBuffers(), u32{8});
+    const auto dst_images = dst_framebuffer->Images();
+    const auto dst_ranges = dst_framebuffer->ImageRanges();
     scheduler.RequestOutsideRenderPassOperationContext();
-    scheduler.Record([this, render_pass, framebuffer, render_area, src_image_view, src_image,
-                      src_sampler, dst_region, src_region, src_size, pipeline,
-                      layout](vk::CommandBuffer cmdbuf) {
+    scheduler.Record([this, render_pass, framebuffer, render_area, num_color_buffers, dst_images,
+                      dst_ranges, src_image_view, src_image, src_sampler, dst_region, src_region,
+                      src_size, pipeline, layout](vk::CommandBuffer cmdbuf) {
         TransitionImageLayout(cmdbuf, src_image, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+        if (num_color_buffers > 0) {
+            std::array<VkImageMemoryBarrier, 8> pre_dst_barriers{};
+            u32 num_pre_dst = 0;
+            for (u32 i = 0; i < num_color_buffers; ++i) {
+                if (dst_images[i] == VK_NULL_HANDLE || dst_images[i] == src_image) {
+                    continue;
+                }
+                pre_dst_barriers[num_pre_dst++] = VkImageMemoryBarrier{
+                    .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+                    .pNext = nullptr,
+                    .srcAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT |
+                                     VK_ACCESS_COLOR_ATTACHMENT_READ_BIT |
+                                     VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT |
+                                     VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT,
+                    .dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_READ_BIT |
+                                     VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+                    .oldLayout = VK_IMAGE_LAYOUT_GENERAL,
+                    .newLayout = VK_IMAGE_LAYOUT_GENERAL,
+                    .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                    .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                    .image = dst_images[i],
+                    .subresourceRange = dst_ranges[i],
+                };
+            }
+            if (num_pre_dst > 0) {
+                cmdbuf.PipelineBarrier(
+                    vk::PIPELINE_STAGE_GRAPHICS_COMPUTE_TRANSFER,
+                    VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, 0, {}, {},
+                    vk::Span(pre_dst_barriers.data(), static_cast<size_t>(num_pre_dst)));
+            }
+        }
         BeginRenderPass(cmdbuf, render_pass, framebuffer, render_area);
         const VkDescriptorSet descriptor_set = one_texture_descriptor_allocator.Commit();
         // The source was just transitioned: describe it in that layout.
@@ -809,6 +854,38 @@ void BlitImageHelper::BlitColor(const Framebuffer* dst_framebuffer, VkImageView 
         BindBlitState(cmdbuf, layout, dst_region, src_region, src_size);
         cmdbuf.Draw(3, 1, 0, 0);
         cmdbuf.EndRenderPass();
+        // Raw BeginRenderPass/EndRenderPass bypasses Scheduler::EndRenderPass() and the render
+        // pass has no external subpass dependency, so make color attachment writes visible here.
+        if (num_color_buffers > 0) {
+            std::array<VkImageMemoryBarrier, 8> post_barriers{};
+            u32 num_post = 0;
+            for (u32 i = 0; i < num_color_buffers; ++i) {
+                if (dst_images[i] == VK_NULL_HANDLE) {
+                    continue;
+                }
+                post_barriers[num_post++] = VkImageMemoryBarrier{
+                    .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+                    .pNext = nullptr,
+                    .srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+                    .dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT |
+                                     VK_ACCESS_COLOR_ATTACHMENT_READ_BIT |
+                                     VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT |
+                                     VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT,
+                    .oldLayout = VK_IMAGE_LAYOUT_GENERAL,
+                    .newLayout = VK_IMAGE_LAYOUT_GENERAL,
+                    .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                    .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                    .image = dst_images[i],
+                    .subresourceRange = dst_ranges[i],
+                };
+            }
+            if (num_post > 0) {
+                cmdbuf.PipelineBarrier(
+                    VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+                    vk::PIPELINE_STAGE_GRAPHICS_COMPUTE_TRANSFER, 0, {}, {},
+                    vk::Span(post_barriers.data(), static_cast<size_t>(num_post)));
+            }
+        }
     });
     // The blit replaced the bound pipeline and its static state, the color write mask among it.
     scheduler.InvalidateState();
