@@ -6,6 +6,7 @@
 #include <array>
 #include <chrono>
 #include <memory>
+#include <mutex>
 
 #include "common/common_types.h"
 #include "video_core/vulkan_common/vulkan_memory_allocator.h"
@@ -23,9 +24,17 @@ public:
     /// binary semaphores between Host GPU reads and FlyHigh's separate Vulkan device writes.
     static constexpr size_t INTEROP_SLOTS = 3;
 
+    /// Shared with FrameGen so detached teardown after a >5s timeout never touches a destroyed
+    /// VkDevice / DeviceDispatch if the renderer already shut down.
+    struct DeviceLifetime {
+        std::mutex mutex;
+        bool alive{true};
+    };
+
     /// Throws std::runtime_error with the reason when FlyHigh can't run on this device.
     explicit FlyHighFrameGen(const Device& device, MemoryAllocator& memory_allocator,
-                             VkExtent2D extent, VkFormat format, bool protect_hud);
+                             VkExtent2D extent, VkFormat format, bool protect_hud,
+                             std::shared_ptr<DeviceLifetime> device_lifetime = nullptr);
     ~FlyHighFrameGen();
 
     FlyHighFrameGen(const FlyHighFrameGen&) = delete;
@@ -53,7 +62,8 @@ private:
     /// Sets up zero-copy frames through Vulkan; throws std::runtime_error with the reason when
     /// this device or library can't.
     void StartInterop(const Device& device, bool engine_interop,
-                      const std::array<u8, VK_UUID_SIZE>& engine_uuid);
+                      const std::array<u8, VK_UUID_SIZE>& engine_uuid,
+                      std::shared_ptr<DeviceLifetime> device_lifetime);
 
     VkExtent2D extent;
     VkDeviceSize buffer_size{};
@@ -61,7 +71,7 @@ private:
     vk::Image staging;
     vk::Buffer readback;
     std::array<vk::Buffer, MAX_GENERATIONS> uploads;
-    std::unique_ptr<Interop> interop;
+    std::shared_ptr<Interop> interop;
     bool generated_once{};
     bool reset_pending{};
     u32 late_frames{};
