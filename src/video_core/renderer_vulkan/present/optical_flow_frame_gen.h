@@ -39,6 +39,10 @@ struct OpticalFlowGameMotion {
 /// something moves over something else. Bilateral interpolation warps both frames along it.
 class OpticalFlowFrameGen {
 public:
+    /// Returns true if the Vulkan device supports the storage image features and formats required
+    /// by OpticalFlowFrameGen (R32_UINT storage atomics and extended storage image formats).
+    [[nodiscard]] static bool IsSupported(const Device& device);
+
     explicit OpticalFlowFrameGen(const Device& device, MemoryAllocator& memory_allocator,
                                  VkExtent2D extent, VkFormat format);
     ~OpticalFlowFrameGen();

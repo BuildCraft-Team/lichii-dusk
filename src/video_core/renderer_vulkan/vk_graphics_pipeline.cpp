@@ -477,7 +477,8 @@ GraphicsPipeline::GraphicsPipeline(
         return std::ranges::any_of(descriptors, [](const auto& desc) { return desc.is_written; });
     };
     writes_storage = std::ranges::any_of(stage_infos, [&](const Shader::Info& info) {
-        return info.stores_global_memory || any_written(info.storage_buffers_descriptors) ||
+        return info.stores_global_memory || info.has_unrouted_global_write ||
+               info.uses_atomic_image_u32 || any_written(info.storage_buffers_descriptors) ||
                any_written(info.image_descriptors) || any_written(info.image_buffer_descriptors);
     });
     texture_memo_eligible = std::ranges::all_of(stage_infos, [](const Shader::Info& info) {
@@ -944,7 +945,8 @@ bool GraphicsPipeline::ConfigureRender(const BackHalf& half,
         texture_cache.CheckFeedbackLoop(view_span, bound_view_serial);
         CheckColorFeedbackLoop(view_span, stages_present, fragment_entry);
         if (scheduler.HasFragmentBarrier() &&
-            (scheduler.RenderPassHasStores() || texture_cache.SamplesRenderTarget(view_span))) {
+            (scheduler.RenderPassHasStores() || writes_storage ||
+             texture_cache.SamplesRenderTarget(view_span))) {
             scheduler.RequestOutsideRenderPassOperationContext();
         }
     }
@@ -1546,7 +1548,7 @@ bool GraphicsPipeline::ConfigureImpl(bool is_indexed, std::optional<PreparedBind
             delta_samples_rt_valid = false;
         }
         if (scheduler.HasFragmentBarrier()) {
-            bool flush_rp = scheduler.RenderPassHasStores();
+            bool flush_rp = scheduler.RenderPassHasStores() || writes_storage;
             if (!flush_rp) {
                 flush_rp = texture_cache.SamplesRenderTarget(view_span);
                 if (captured_delta) {
@@ -1760,7 +1762,7 @@ bool GraphicsPipeline::ConfigureDelta(bool is_indexed, std::optional<PreparedBin
                 CheckColorFeedbackLoop(view_span, configured_stages, fragment_entry);
         }
         if (scheduler.HasFragmentBarrier()) {
-            bool flush_rp = scheduler.RenderPassHasStores();
+            bool flush_rp = scheduler.RenderPassHasStores() || writes_storage;
             if (!flush_rp) {
                 if (same_rt && delta_samples_rt_valid) {
                     flush_rp = delta_samples_rt;

@@ -127,7 +127,7 @@ public:
         skipped_fences = 0;
         should_flush |= query_cache.HasUncommittedFlushes();
         query_cache.CommitAsyncFlushes();
-        TFence new_fence = CreateFence(!should_flush);
+        TFence new_fence = CreateFence(!should_flush && !delay_fence);
         if constexpr (can_async_check) {
             guard.lock();
         }
@@ -154,8 +154,14 @@ public:
             func();
         }
         fences.push(std::move(new_fence));
-        if (should_flush) {
-            rasterizer.FlushCommands();
+        if constexpr (can_async_check) {
+            if (should_flush) {
+                rasterizer.FlushCommands();
+            }
+        } else {
+            if (should_flush || delay_fence) {
+                rasterizer.FlushCommands();
+            }
         }
         if constexpr (can_async_check) {
             // The fencing thread waits for the host GPU while it has fences: it needs waking (a

@@ -2062,7 +2062,7 @@ void Scheduler::EndRenderPass() {
         return;
     }
     fragment_barrier.Reset();
-    render_pass_has_stores = false;
+    const bool has_rp_stores = std::exchange(render_pass_has_stores, false);
     ++render_pass_serial;
 
     query_cache->CounterClose(VideoCommon::QueryType::StreamingByteCount);
@@ -2097,6 +2097,7 @@ void Scheduler::EndRenderPass() {
         VkExtent2D area;
         VkPipelineStageFlags wfi_flags;
         u8 aspect_mask;
+        bool has_stores;
         bool has_xfb;
         bool trace_pass;
 
@@ -2120,7 +2121,7 @@ void Scheduler::EndRenderPass() {
                                            VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT |
                                            wfi_flags,
                                        VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, WFI_BARRIER);
-            } else if (aspect_mask != 0) {
+            } else if (aspect_mask != 0 || has_stores) {
                 // All renderpass attachments stay in VK_IMAGE_LAYOUT_GENERAL across passes, so a
                 // single global VkMemoryBarrier replaces 1..9 per-image GENERAL->GENERAL barriers.
                 VkPipelineStageFlags src_stages = 0;
@@ -2134,17 +2135,27 @@ void Scheduler::EndRenderPass() {
                                   VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
                     src_access |= VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
                 }
+                VkPipelineStageFlags dst_stages = vk::PIPELINE_STAGE_GRAPHICS_COMPUTE;
+                VkAccessFlags dst_access = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT |
+                                           VK_ACCESS_COLOR_ATTACHMENT_READ_BIT |
+                                           VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT |
+                                           VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT |
+                                           VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+                if (has_stores) {
+                    src_stages |= VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT;
+                    src_access |= VK_ACCESS_SHADER_WRITE_BIT;
+                    dst_stages = vk::PIPELINE_STAGE_GRAPHICS_COMPUTE_TRANSFER;
+                    dst_access |= VK_ACCESS_UNIFORM_READ_BIT | VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT |
+                                  VK_ACCESS_INDEX_READ_BIT | VK_ACCESS_INDIRECT_COMMAND_READ_BIT |
+                                  VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+                }
                 const VkMemoryBarrier barrier{
                     .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
                     .pNext = nullptr,
                     .srcAccessMask = src_access,
-                    .dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT |
-                                     VK_ACCESS_COLOR_ATTACHMENT_READ_BIT |
-                                     VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT |
-                                     VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT |
-                                     VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+                    .dstAccessMask = dst_access,
                 };
-                cmdbuf.PipelineBarrier(src_stages, vk::PIPELINE_STAGE_GRAPHICS_COMPUTE, 0, barrier);
+                cmdbuf.PipelineBarrier(src_stages, dst_stages, 0, barrier);
             }
             if (has_xfb) [[unlikely]] {
                 static constexpr VkMemoryBarrier XFB_OUTPUT_BARRIER{
@@ -2167,6 +2178,7 @@ void Scheduler::EndRenderPass() {
         .area = state.render_area,
         .wfi_flags = wfi_flags,
         .aspect_mask = aspect_mask,
+        .has_stores = has_rp_stores,
         .has_xfb = has_xfb_used,
         .trace_pass = trace_pass_enabled,
     });

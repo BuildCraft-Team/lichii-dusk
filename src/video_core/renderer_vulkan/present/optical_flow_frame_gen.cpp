@@ -192,6 +192,7 @@ struct StaticPushConstants {
     s32 width;
     s32 height;
     s32 reset;
+    s32 tonemap;
 };
 
 namespace {
@@ -336,6 +337,30 @@ constexpr std::array STATIC_BINDINGS{SAMPLED, STORAGE, STORAGE};
 
 } // Anonymous namespace
 
+bool OpticalFlowFrameGen::IsSupported(const Device& device) {
+    if (!device.IsStorageImageExtendedFormatsSupported()) {
+        return false;
+    }
+    const auto physical = device.GetPhysical();
+    const auto has_optimal = [&](VkFormat format, VkFormatFeatureFlags required) {
+        const VkFormatFeatureFlags supported =
+            physical.GetFormatProperties(format).optimalTilingFeatures;
+        return (supported & required) == required;
+    };
+    constexpr VkFormatFeatureFlags storage_and_sampled =
+        VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT;
+    constexpr VkFormatFeatureFlags storage_and_linear =
+        storage_and_sampled | VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT;
+    return has_optimal(VK_FORMAT_R32_UINT, VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT |
+                                               VK_FORMAT_FEATURE_STORAGE_IMAGE_ATOMIC_BIT |
+                                               VK_FORMAT_FEATURE_TRANSFER_DST_BIT) &&
+           has_optimal(VK_FORMAT_R16_SFLOAT, storage_and_linear) &&
+           has_optimal(VK_FORMAT_R16G16_SFLOAT, storage_and_linear) &&
+           has_optimal(VK_FORMAT_R32_SFLOAT, storage_and_sampled) &&
+           has_optimal(VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT) &&
+           has_optimal(VK_FORMAT_R8_UNORM, storage_and_sampled);
+}
+
 OpticalFlowFrameGen::OpticalFlowFrameGen(const Device& device, MemoryAllocator& memory_allocator,
                                          VkExtent2D extent, VkFormat format)
     : m_allocator{memory_allocator}, m_extent{extent}, m_format{format} {
@@ -353,28 +378,21 @@ void OpticalFlowFrameGen::CreateResources(const Device& device) {
     m_linear_sampler = CreateBilinearSampler(device, VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE);
     m_nearest_sampler = CreateNearestNeighborSampler(device);
 
-    m_history_image = CreateWrappedImage(m_allocator, m_extent, m_format);
+    constexpr VkImageUsageFlags compute_sampled_usage =
+        VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+    constexpr VkImageUsageFlags splat_key_usage =
+        VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_STORAGE_BIT;
+
+    m_history_image = CreateWrappedImage(
+        m_allocator, m_extent, m_format,
+        VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT);
     m_history_view = CreateWrappedImageView(device, m_history_image, m_format);
 
     // Current-frame copy for interpolation shader
-    m_current_image = m_allocator.CreateImage(VkImageCreateInfo{
-        .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
-        .pNext = nullptr,
-        .flags = 0,
-        .imageType = VK_IMAGE_TYPE_2D,
-        .format = m_format,
-        .extent = {m_extent.width, m_extent.height, 1},
-        .mipLevels = 1,
-        .arrayLayers = 1,
-        .samples = VK_SAMPLE_COUNT_1_BIT,
-        .tiling = VK_IMAGE_TILING_OPTIMAL,
-        .usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
-                 VK_IMAGE_USAGE_SAMPLED_BIT,
-        .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
-        .queueFamilyIndexCount = 0,
-        .pQueueFamilyIndices = nullptr,
-        .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
-    });
+    m_current_image = CreateWrappedImage(
+        m_allocator, m_extent, m_format,
+        VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
+            VK_IMAGE_USAGE_SAMPLED_BIT);
     m_current_view = CreateWrappedImageView(device, m_current_image, m_format);
 
     VkExtent2D level_extent = m_extent;
@@ -383,30 +401,36 @@ void OpticalFlowFrameGen::CreateResources(const Device& device) {
                         (std::max)(1u, (level_extent.height + 1) / 2)};
         level.extent = level_extent;
         for (size_t parity = 0; parity < 2; ++parity) {
-            level.luma[parity] =
-                CreateWrappedImage(m_allocator, level_extent, VK_FORMAT_R16_SFLOAT);
+            level.luma[parity] = CreateWrappedImage(m_allocator, level_extent, VK_FORMAT_R16_SFLOAT,
+                                                    compute_sampled_usage);
             level.luma_view[parity] =
                 CreateWrappedImageView(device, level.luma[parity], VK_FORMAT_R16_SFLOAT);
         }
-        level.motion = CreateWrappedImage(m_allocator, level_extent, VK_FORMAT_R16G16_SFLOAT);
+        level.motion = CreateWrappedImage(m_allocator, level_extent, VK_FORMAT_R16G16_SFLOAT,
+                                          compute_sampled_usage);
         level.motion_view = CreateWrappedImageView(device, level.motion, VK_FORMAT_R16G16_SFLOAT);
     }
 
     const VkExtent2D motion_extent = m_levels[0].extent;
     for (size_t parity = 0; parity < 2; ++parity) {
-        m_depth[parity] = CreateWrappedImage(m_allocator, motion_extent, VK_FORMAT_R32_SFLOAT);
+        m_depth[parity] = CreateWrappedImage(m_allocator, motion_extent, VK_FORMAT_R32_SFLOAT,
+                                             compute_sampled_usage);
         m_depth_view[parity] =
             CreateWrappedImageView(device, m_depth[parity], VK_FORMAT_R32_SFLOAT);
     }
-    m_splat_key = CreateWrappedImage(m_allocator, motion_extent, VK_FORMAT_R32_UINT);
+    m_splat_key =
+        CreateWrappedImage(m_allocator, motion_extent, VK_FORMAT_R32_UINT, splat_key_usage);
     m_splat_key_view = CreateWrappedImageView(device, m_splat_key, VK_FORMAT_R32_UINT);
-    m_splat_motion = CreateWrappedImage(m_allocator, motion_extent, VK_FORMAT_R16G16_SFLOAT);
+    m_splat_motion = CreateWrappedImage(m_allocator, motion_extent, VK_FORMAT_R16G16_SFLOAT,
+                                        compute_sampled_usage);
     m_splat_motion_view =
         CreateWrappedImageView(device, m_splat_motion, VK_FORMAT_R16G16_SFLOAT);
-    m_static_anchor = CreateWrappedImage(m_allocator, m_extent, VK_FORMAT_R8G8B8A8_UNORM);
+    m_static_anchor = CreateWrappedImage(m_allocator, m_extent, VK_FORMAT_R8G8B8A8_UNORM,
+                                         VK_IMAGE_USAGE_STORAGE_BIT);
     m_static_anchor_view =
         CreateWrappedImageView(device, m_static_anchor, VK_FORMAT_R8G8B8A8_UNORM);
-    m_static_mask = CreateWrappedImage(m_allocator, m_extent, VK_FORMAT_R8_UNORM);
+    m_static_mask = CreateWrappedImage(m_allocator, m_extent, VK_FORMAT_R8_UNORM,
+                                       compute_sampled_usage);
     m_static_mask_view = CreateWrappedImageView(device, m_static_mask, VK_FORMAT_R8_UNORM);
 
     constexpr u32 SETS = 2 * 2 * FLOW_LEVELS;
@@ -598,6 +622,7 @@ void OpticalFlowFrameGen::RecordStatic(vk::CommandBuffer cmdbuf, VkDescriptorSet
                              .width = static_cast<s32>(m_extent.width),
                              .height = static_cast<s32>(m_extent.height),
                              .reset = reset ? 1 : 0,
+                             .tonemap = m_format == VK_FORMAT_R16G16B16A16_SFLOAT ? 1 : 0,
                          });
     cmdbuf.Dispatch(GroupCount(m_extent.width), GroupCount(m_extent.height), 1);
 }

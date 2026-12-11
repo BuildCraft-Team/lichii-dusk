@@ -749,11 +749,12 @@ struct Memory::Impl {
                 }
                 return state;
             });
+            update_page_table_entries();
         } else
 #endif
         if (current_page_table->fastmem_arena) {
-            if (cached_use_sticky_ro) [[likely]] {
-                if (cached) {
+            if (cached) {
+                if (cached_use_sticky_ro) [[likely]] {
                     const bool all_host_ro = num_pages == 1
                                                  ? IsHostRoSinglePage(first_page)
                                                  : AllHostRoLockFree(first_page, page_end);
@@ -796,11 +797,45 @@ struct Memory::Impl {
                     }
                     ProtectArmedPages(vaddr, size);
                 } else {
-                    const bool skip_uncache =
-                        num_pages == 1 ? CanSkipUncacheStickyRoSinglePage(first_page)
-                                       : AllStickyUnarmedRoLockFree(first_page, page_end);
-                    if (!skip_uncache) {
+                    const bool reactive_flushing =
+                        !cached_suppress_blanket_reactive &&
+                        (Settings::values.use_reactive_flushing.GetValue() ||
+                         Settings::values.force_reactive_flushing);
+                    const Common::MemoryPermission perm =
+                        reactive_flushing ? Common::MemoryPermission{}
+                                          : Common::MemoryPermission::Read;
+                    {
                         std::scoped_lock lk{fastmem_protect_mutex};
+                        ClearFastmemRoRangeLocked(vaddr, size, false);
+                        host_buffer->Protect(vaddr, size, perm);
+                    }
+                    if (perm != Common::MemoryPermission{}) {
+                        ProtectArmedPages(vaddr, size);
+                    }
+                }
+                update_page_table_entries();
+            } else {
+                // Lock order: read_trap_mutex -> fastmem_protect_mutex -> fastmem_ro_alloc_mutex.
+                // Hold fastmem_protect_mutex across host_buffer->Protect and
+                // update_page_table_entries() so RasterizerArmReadTraps cannot observe a stale
+                // RasterizerCachedMemory PTE and leave a PageType::Memory page PAGE_NOACCESS.
+                std::unique_lock read_trap_lock{read_trap_mutex, std::defer_lock};
+                if (AnyArmedInRangeLockFree(first_page, page_end)) {
+                    read_trap_lock.lock();
+                }
+                std::unique_lock protect_lock{fastmem_protect_mutex};
+                if (!read_trap_lock.owns_lock() &&
+                    AnyArmedInRangeLockFree(first_page, page_end)) [[unlikely]] {
+                    protect_lock.unlock();
+                    read_trap_lock.lock();
+                    protect_lock.lock();
+                }
+                if (cached_use_sticky_ro) [[likely]] {
+                    const bool skip_uncache =
+                        !read_trap_lock.owns_lock() &&
+                        (num_pages == 1 ? CanSkipUncacheStickyRoSinglePage(first_page)
+                                        : AllStickyUnarmedRoLockFree(first_page, page_end));
+                    if (!skip_uncache) {
                         u64 run_begin = 0;
                         u64 run_pages = 0;
                         const auto flush_rw_run = [&] {
@@ -876,31 +911,18 @@ struct Memory::Impl {
                         }
                         flush_rw_run();
                     }
-                }
-            } else {
-                const bool reactive_flushing =
-                    !cached_suppress_blanket_reactive &&
-                    (Settings::values.use_reactive_flushing.GetValue() ||
-                     Settings::values.force_reactive_flushing);
-                Common::MemoryPermission perm{};
-                if (!reactive_flushing || !cached) {
-                    perm |= Common::MemoryPermission::Read;
-                }
-                if (!cached) {
-                    perm |= Common::MemoryPermission::Write;
-                }
-                {
-                    std::scoped_lock lk{fastmem_protect_mutex};
+                } else {
                     ClearFastmemRoRangeLocked(vaddr, size, false);
-                    host_buffer->Protect(vaddr, size, perm);
+                    host_buffer->Protect(vaddr, size, Common::MemoryPermission::ReadWrite);
                 }
-                if (cached && perm != Common::MemoryPermission{}) {
-                    ProtectArmedPages(vaddr, size);
+                if (read_trap_lock.owns_lock()) {
+                    ClearArmedReadTrapsLocked(first_page, page_end);
                 }
+                update_page_table_entries();
             }
+        } else {
+            update_page_table_entries();
         }
-
-        update_page_table_entries();
     }
 
     /// Read traps replace reactive flushing's blanket read protection of every cached page: only
@@ -1148,13 +1170,13 @@ struct Memory::Impl {
         const u64 first_page = vaddr >> LICHII_PAGEBITS;
         const u64 page_end = ((vaddr + size - 1) >> LICHII_PAGEBITS) + 1;
         std::scoped_lock lk{read_trap_mutex};
+        std::scoped_lock flk{fastmem_protect_mutex};
         u64 run_begin = 0;
         u64 run_pages = 0;
         const auto protect_run = [&] {
             if (run_pages > 0) {
                 // Reads that hit a cached read area must not skip the flush of a new trap.
                 read_trap_generation.fetch_add(1, std::memory_order_release);
-                std::scoped_lock flk{fastmem_protect_mutex};
                 ClearFastmemRoRangeLocked(run_begin << LICHII_PAGEBITS,
                                           run_pages << LICHII_PAGEBITS, false);
                 host_buffer->Protect(run_begin << LICHII_PAGEBITS, run_pages << LICHII_PAGEBITS,
@@ -1286,11 +1308,11 @@ struct Memory::Impl {
             return;
         }
         std::scoped_lock lk{read_trap_mutex};
+        std::scoped_lock flk{fastmem_protect_mutex};
         u64 run_begin = 0;
         u64 run_pages = 0;
         const auto flush_run = [&] {
             if (run_pages > 0) {
-                std::scoped_lock flk{fastmem_protect_mutex};
                 ClearFastmemRoRangeLocked(run_begin << LICHII_PAGEBITS,
                                           run_pages << LICHII_PAGEBITS, false);
                 host_buffer->Protect(run_begin << LICHII_PAGEBITS, run_pages << LICHII_PAGEBITS,
@@ -1303,7 +1325,6 @@ struct Memory::Impl {
             const size_t l1 = static_cast<size_t>(page >> ARMED_L1_SHIFT);
             if (l1 >= ARMED_L1_COUNT) [[unlikely]] {
                 flush_run();
-                std::scoped_lock flk{fastmem_protect_mutex};
                 for (auto it = armed_read_traps_overflow.lower_bound(page);
                      it != armed_read_traps_overflow.end() && *it < page_end; ++it) {
                     ClearFastmemRoRangeLocked(*it << LICHII_PAGEBITS, LICHII_PAGESIZE, false);
@@ -1348,6 +1369,44 @@ struct Memory::Impl {
         flush_run();
     }
 
+    /// Clears armed read-trap bits for [first_page, page_end) without changing host protections.
+    /// Caller must hold read_trap_mutex (and fastmem_protect_mutex).
+    void ClearArmedReadTrapsLocked(u64 first_page, u64 page_end) {
+        if (armed_read_trap_count.load(std::memory_order_relaxed) == 0) {
+            return;
+        }
+        u64 page = first_page;
+        while (page < page_end) {
+            const size_t l1 = static_cast<size_t>(page >> ARMED_L1_SHIFT);
+            if (l1 >= ARMED_L1_COUNT) [[unlikely]] {
+                auto it = armed_read_traps_overflow.lower_bound(page);
+                while (it != armed_read_traps_overflow.end() && *it < page_end) {
+                    it = armed_read_traps_overflow.erase(it);
+                    armed_overflow_count.fetch_sub(1, std::memory_order_release);
+                    armed_read_trap_count.fetch_sub(1, std::memory_order_release);
+                }
+                break;
+            }
+            ArmedL2* const l2 = armed_l1[l1].load(std::memory_order_relaxed);
+            if (!l2) {
+                page = (static_cast<u64>(l1) + 1) << ARMED_L1_SHIFT;
+                continue;
+            }
+            const size_t word_idx = static_cast<size_t>((page >> 6) & 1023);
+            const u64 bit_start = page & 63;
+            const u64 bit_count = (std::min<u64>)(64 - bit_start, page_end - page);
+            const u64 mask =
+                bit_count == 64 ? ~u64{0} : (((u64{1} << bit_count) - 1) << bit_start);
+            const u64 word = l2->words[word_idx].load(std::memory_order_relaxed) & mask;
+            if (word != 0) {
+                l2->words[word_idx].fetch_and(~word, std::memory_order_release);
+                armed_read_trap_count.fetch_sub(static_cast<size_t>(std::popcount(word)),
+                                                std::memory_order_release);
+            }
+            page += bit_count;
+        }
+    }
+
     /// A slow-path read of a cached page: its trap, if any, has done its job. Returns whether a
     /// page was armed (t_read_trap_disarmed).
     bool DisarmReadTraps(u64 vaddr, size_t size) {
@@ -1360,12 +1419,12 @@ struct Memory::Impl {
             return false;
         }
         std::scoped_lock lk{read_trap_mutex};
+        std::scoped_lock flk{fastmem_protect_mutex};
         bool disarmed = false;
         u64 run_begin = 0;
         u64 run_pages = 0;
         const auto flush_run = [&] {
             if (run_pages > 0) {
-                std::scoped_lock flk{fastmem_protect_mutex};
                 ClearFastmemRoRangeLocked(run_begin << LICHII_PAGEBITS,
                                           run_pages << LICHII_PAGEBITS, false);
                 host_buffer->Protect(run_begin << LICHII_PAGEBITS, run_pages << LICHII_PAGEBITS,
@@ -1379,15 +1438,14 @@ struct Memory::Impl {
             if (l1 >= ARMED_L1_COUNT) [[unlikely]] {
                 flush_run();
                 auto it = armed_read_traps_overflow.lower_bound(page);
-                std::scoped_lock flk{fastmem_protect_mutex};
                 while (it != armed_read_traps_overflow.end() && *it < page_end) {
                     ClearFastmemRoRangeLocked(*it << LICHII_PAGEBITS, LICHII_PAGESIZE, false);
                     host_buffer->Protect(*it << LICHII_PAGEBITS, LICHII_PAGESIZE,
                                          Common::MemoryPermission::Read);
                     it = armed_read_traps_overflow.erase(it);
                     disarmed = true;
-                    armed_overflow_count.fetch_sub(1, std::memory_order_relaxed);
-                    armed_read_trap_count.fetch_sub(1, std::memory_order_relaxed);
+                    armed_overflow_count.fetch_sub(1, std::memory_order_release);
+                    armed_read_trap_count.fetch_sub(1, std::memory_order_release);
                 }
                 break;
             }
@@ -1409,7 +1467,7 @@ struct Memory::Impl {
                 disarmed = true;
                 l2->words[word_idx].fetch_and(~word, std::memory_order_release);
                 armed_read_trap_count.fetch_sub(static_cast<size_t>(std::popcount(word)),
-                                                std::memory_order_relaxed);
+                                                std::memory_order_release);
                 if (word == mask) {
                     if (run_pages == 0) {
                         run_begin = page;

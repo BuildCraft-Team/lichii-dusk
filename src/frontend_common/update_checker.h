@@ -60,7 +60,7 @@ struct DuskVersion {
     std::string ToString() const;
 };
 
-// "4", "4.1", "4.10" or "4.1.1", as in dist/dusk_version.txt. N.0 is spelled N.
+// "4", "4.1", "4.10", "4.1.1", or trailing-zero forms like "4.0" / "4.6.0".
 std::optional<DuskVersion> ParseDuskVersion(std::string_view text);
 
 // The version of the running build, from Common::g_build_dusk_version; nullopt for other builds.

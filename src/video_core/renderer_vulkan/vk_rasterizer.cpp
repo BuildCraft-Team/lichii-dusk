@@ -2347,6 +2347,9 @@ void RasterizerVulkan::PrepareDraw(bool is_indexed, Func&& draw_func, bool is_in
         }
         if (recorded) {
             scheduler.RequestRenderpass(texture_cache.GetFramebuffer());
+            if (pipeline->WritesStorage()) {
+                scheduler.NoteRenderPassStores();
+            }
         }
     }
 
@@ -6456,8 +6459,9 @@ void RasterizerVulkan::WaitForIdle() {
         return value == nullptr || value[0] != '0';
     }();
 
-    if (opt_defer_rp_wfi && scheduler.IsRenderPassActive() && !scheduler.RenderPassHasStores()) {
-        scheduler.DeferWfi(flags, query_cache.HasPendingSync());
+    if (opt_defer_rp_wfi && scheduler.IsRenderPassActive() && !scheduler.RenderPassHasStores() &&
+        !query_cache.HasPendingSync() && !scheduler.HasDeferredQueryWfi()) {
+        scheduler.DeferWfi(flags, false);
         fence_manager.SignalOrdering();
         return;
     }
