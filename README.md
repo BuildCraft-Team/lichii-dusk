@@ -27,7 +27,12 @@
 <br>
 <div dir="rtl">
 
-## القائمون على هذا المشروع: [NKrN2](https://github.com/NKrN2) - [Mr-Tb](https://github.com/Mr-Tb) - [Nameless](https://github.com/Nameless-p1q8)
+### القائمون على هذا المشروع:
+[Mr-Tb](https://github.com/Mr-Tb)(المؤسس)
+<br>
+[NKrN2](https://github.com/NKrN2) 
+<br>
+[Nameless](https://github.com/Nameless-p1q8)
 
 <br>
 
