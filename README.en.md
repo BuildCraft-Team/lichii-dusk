@@ -26,7 +26,12 @@
 
 <br>
 
-## Maintainers: [NKrN2](https://github.com/NKrN2) - [Mr-Tb](https://github.com/Mr-Tb) - [Nameless](https://github.com/Nameless-p1q8)
+## Maintainers:
+[Mr-Tb](https://github.com/Mr-Tb)(Founder)
+<br>
+[NKrN2](https://github.com/NKrN2)
+<br>
+[Nameless](https://github.com/Nameless-p1q8)
 
 <br>
 
