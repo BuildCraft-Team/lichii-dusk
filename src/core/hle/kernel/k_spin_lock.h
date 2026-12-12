@@ -20,10 +20,12 @@ public:
     LICHII_NON_MOVEABLE(KSpinLock);
 
     inline void Lock() {
-        u32 expected = 0;
-        if (m_state.compare_exchange_strong(expected, 1, std::memory_order_acquire,
-                                            std::memory_order_relaxed)) [[likely]] {
-            return;
+        if (m_state.load(std::memory_order_relaxed) == 0) [[likely]] {
+            u32 expected = 0;
+            if (m_state.compare_exchange_strong(expected, 1, std::memory_order_acquire,
+                                                std::memory_order_relaxed)) [[likely]] {
+                return;
+            }
         }
         LockSlow();
     }
@@ -35,6 +37,9 @@ public:
     }
 
     inline bool TryLock() {
+        if (m_state.load(std::memory_order_relaxed) != 0) {
+            return false;
+        }
         u32 expected = 0;
         return m_state.compare_exchange_strong(expected, 1, std::memory_order_acquire,
                                                std::memory_order_relaxed);

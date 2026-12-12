@@ -668,6 +668,10 @@ public:
         return this->RemoveWaiterByKey(kernel, out_has_waiters, key, false);
     }
 
+    [[nodiscard]] bool HasAnyWaiter() const noexcept {
+        return m_inline_lock.m_single_waiter != nullptr || !m_held_lock_info_list.empty();
+    }
+
     KThread* RemoveKernelWaiterByKey(KernelCore& kernel, bool* out_has_waiters, KProcessAddress key) {
         return this->RemoveWaiterByKey(kernel, out_has_waiters, key, true);
     }
