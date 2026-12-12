@@ -555,17 +555,6 @@ size_t GraphicsPipelineCacheKey::Hash() const noexcept {
     return static_cast<size_t>(hash);
 }
 
-bool GraphicsPipelineCacheKey::operator==(const GraphicsPipelineCacheKey& rhs) const noexcept {
-    if (unique_hashes[5] != rhs.unique_hashes[5] || unique_hashes[1] != rhs.unique_hashes[1] ||
-        state.raw1 != rhs.state.raw1 || state.raw2 != rhs.state.raw2 ||
-        unique_hashes != rhs.unique_hashes) {
-        return false;
-    }
-    return std::memcmp(reinterpret_cast<const char*>(this) + sizeof(unique_hashes),
-                       reinterpret_cast<const char*>(&rhs) + sizeof(unique_hashes),
-                       state.Size()) == 0;
-}
-
 PipelineCache::PipelineCache(Tegra::MaxwellDeviceMemoryManager& device_memory_,
                              const Device& device_, Scheduler& scheduler_,
                              DescriptorPool& descriptor_pool_,

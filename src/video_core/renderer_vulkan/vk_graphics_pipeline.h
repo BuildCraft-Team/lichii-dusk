@@ -53,7 +53,24 @@ struct GraphicsPipelineCacheKey {
 
     size_t Hash() const noexcept;
 
-    bool operator==(const GraphicsPipelineCacheKey& rhs) const noexcept;
+    [[nodiscard]] bool operator==(const GraphicsPipelineCacheKey& rhs) const noexcept {
+        if (unique_hashes[5] != rhs.unique_hashes[5] || unique_hashes[1] != rhs.unique_hashes[1] ||
+            state.raw1 != rhs.state.raw1 || state.raw2 != rhs.state.raw2 ||
+            unique_hashes != rhs.unique_hashes) {
+            return false;
+        }
+        const auto* const lhs_bytes = reinterpret_cast<const char*>(&state);
+        const auto* const rhs_bytes = reinterpret_cast<const char*>(&rhs.state);
+        if (!state.xfb_enabled && state.dynamic_vertex_input) [[likely]] {
+            if (state.extended_dynamic_state_3_blend) [[likely]] {
+                return std::memcmp(lhs_bytes, rhs_bytes,
+                                   offsetof(FixedPipelineState, attachments)) == 0;
+            }
+            return std::memcmp(lhs_bytes, rhs_bytes,
+                               offsetof(FixedPipelineState, attributes)) == 0;
+        }
+        return std::memcmp(lhs_bytes, rhs_bytes, state.Size()) == 0;
+    }
 
     bool operator!=(const GraphicsPipelineCacheKey& rhs) const noexcept {
         return !operator==(rhs);
