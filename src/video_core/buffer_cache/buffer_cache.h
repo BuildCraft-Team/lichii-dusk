@@ -170,11 +170,12 @@ void BufferCache<P>::TickFrame() {
         UniformKeep& keep = uniform_keep;
         if (Nx2Profile::Enabled() || ubo_keep_verify) {
             LOG_INFO(HW_GPU,
-                     "Uniform keeps in 600 frames: {} kept, {} streamed, {} verified, {} verify "
-                     "mismatches",
-                     keep.kept, keep.streamed_binds, keep.verified, keep.mismatches);
+                     "Uniform keeps in 600 frames: {} kept ({} recent), {} streamed, {} verified, "
+                     "{} verify mismatches",
+                     keep.kept, keep.recent_kept, keep.streamed_binds, keep.verified,
+                     keep.mismatches);
         }
-        keep.kept = keep.streamed_binds = keep.verified = keep.mismatches = 0;
+        keep.kept = keep.recent_kept = keep.streamed_binds = keep.verified = keep.mismatches = 0;
     }
     if (frame_tick % 600 == 0 && !uploaded_buffer_ranges.empty()) {
         for (const auto& [address, size] : uploaded_buffer_ranges) {
@@ -3306,7 +3307,7 @@ void BufferCache<P>::BindHostGraphicsUniformBufferImpl(size_t stage, u32 index, 
                         uniform_keep.ranges[stage][index] = {device_addr, size};
                         channel_state->fast_bound_uniform_buffers[stage] |= 1u << binding_index;
                         channel_state->uniform_buffer_binding_sizes[stage][binding_index] = size;
-                        ++uniform_keep.kept;
+                        ++uniform_keep.recent_kept;
                         return;
                     }
                 }
@@ -3411,7 +3412,7 @@ void BufferCache<P>::BindHostGraphicsUniformBufferImpl(size_t stage, u32 index, 
                 uniform_keep.ranges[stage][index] = {device_addr, size};
                 channel_state->fast_bound_uniform_buffers[stage] |= 1u << binding_index;
                 channel_state->uniform_buffer_binding_sizes[stage][binding_index] = size;
-                ++uniform_keep.kept;
+                ++uniform_keep.recent_kept;
                 return;
             }
         }

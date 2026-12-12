@@ -1198,6 +1198,7 @@ private:
         /// gpu_memory then: another one's HostPointerSerial can be the same number
         const Tegra::MemoryManager* gpu_memory{};
         u64 kept{};
+        u64 recent_kept{};
         u64 streamed_binds{};
         u64 verified{};
         u64 mismatches{};
