@@ -123,6 +123,20 @@ vk::Buffer CreateBuffer(const Device& device, const MemoryAllocator& memory_allo
 template <size_t N>
 [[nodiscard]] std::optional<std::pair<u64, u64>> InsertMergedRange(
     std::array<std::pair<u64, u64>, N>& ranges, u32& count, u64 begin, u64 end) noexcept {
+    // Streaming geometry usually extends the tail or starts the next range.
+    if (count == 0 || ranges[count - 1].second < begin) {
+        if (count == N) {
+            return std::nullopt;
+        }
+        ranges[count++] = {begin, end};
+        return ranges[count - 1];
+    }
+    auto& tail = ranges[count - 1];
+    if (begin >= tail.first) {
+        tail.second = (std::max)(tail.second, end);
+        return tail;
+    }
+
     // Binary search for the first entry with ranges[lo].second >= begin.
     u32 lo = 0;
     u32 search_hi = count;

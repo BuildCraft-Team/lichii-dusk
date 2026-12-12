@@ -82,12 +82,78 @@ public:
         u64 tick{};
         u64 device_addr{}; ///< Where `bytes` were last read
         const u8* direct_span{};
+        const u8* mapped_ptr{};
         u32 size{};        // 0: nothing streamed yet
         u16 misses{};      ///< Binds in a row whose bytes differed from the slot's last
         u16 direct{};      ///< Binds left that copy without comparing
         bool bytes_valid{};
         std::array<u8, MaxBytes> bytes{};
     };
+
+    static constexpr size_t RecentSize = 256;
+    static constexpr size_t RecentMask = RecentSize - 1;
+    struct RecentEntry {
+        Ref ref{};
+        u64 tick{};
+        u64 device_addr{};
+        const u8* mapped_ptr{};
+        u32 size{};
+        u32 gen{};
+    };
+
+    [[nodiscard]] static constexpr size_t RecentIndex(u64 device_addr, u32 size) noexcept {
+        return static_cast<size_t>(((device_addr >> 6) ^ (device_addr >> 14) ^
+                                    (u64{size} * 0x9e3779b9U)) &
+                                   RecentMask);
+    }
+
+    void ClearRecent() noexcept {
+        if (recent_populated == 0) {
+            return;
+        }
+        if (++recent_gen == 0) [[unlikely]] {
+            for (auto& entry : recent) {
+                entry.gen = 0;
+            }
+            recent_gen = 1;
+        }
+        recent_populated = 0;
+        recent_min_addr = ~u64{0};
+        recent_max_addr = 0;
+    }
+
+    void InvalidateRecentRange(u64 write_begin, u64 write_end) noexcept {
+        if (recent_populated == 0 || write_end <= recent_min_addr ||
+            write_begin >= recent_max_addr) [[likely]] {
+            return;
+        }
+        const u32 gen = recent_gen;
+        for (auto& entry : recent) {
+            if (entry.gen == gen && write_begin < entry.device_addr + entry.size &&
+                entry.device_addr < write_end) {
+                entry.gen = 0;
+            }
+        }
+    }
+
+    void NoteRecent(u64 device_addr, u32 size, u64 tick, const Ref& ref,
+                    const u8* mapped_ptr) noexcept {
+        if (size == 0 || size > MaxBytes) {
+            return;
+        }
+        auto& entry = recent[RecentIndex(device_addr, size)];
+        if (entry.gen != recent_gen) {
+            ++recent_populated;
+        }
+        entry.ref = ref;
+        entry.tick = tick;
+        entry.device_addr = device_addr;
+        entry.mapped_ptr = mapped_ptr;
+        entry.size = size;
+        entry.gen = recent_gen;
+        recent_min_addr = (std::min)(recent_min_addr, device_addr);
+        recent_max_addr = (std::max)(recent_max_addr, device_addr + size);
+    }
 
     void Reset() noexcept {
         for (auto& stage : slots) {
@@ -97,9 +163,11 @@ public:
                 slot.misses = 0;
                 slot.direct = 0;
                 slot.direct_span = nullptr;
+                slot.mapped_ptr = nullptr;
                 slot.bytes_valid = false;
             }
         }
+        ClearRecent();
         dev_page_cache.Reset();
     }
 
@@ -145,6 +213,11 @@ public:
     };
 
     std::array<std::array<Slot, NumSlots>, NumStages> slots{};
+    std::array<RecentEntry, RecentSize> recent{};
+    u32 recent_gen{1};
+    u32 recent_populated{};
+    u64 recent_min_addr{~u64{0}};
+    u64 recent_max_addr{0};
     std::array<u8, MaxBytes> scratch{};
     DevPageCache dev_page_cache{};
     bool opt_ubo_direct{[] {
@@ -213,6 +286,7 @@ template <class Runtime, class DeviceMemory>
                 ReadSmallUniformBytes(device_memory, device_addr, span.data(), size);
             }
             slot.direct_span = span.data();
+            slot.mapped_ptr = span.data();
             slot.bytes_valid = false;
         } else {
             if (direct_src != nullptr) [[likely]] {
@@ -222,6 +296,7 @@ template <class Runtime, class DeviceMemory>
             }
             std::memcpy(span.data(), slot.bytes.data(), size);
             slot.direct_span = nullptr;
+            slot.mapped_ptr = span.data();
             slot.bytes_valid = true;
         }
         slot.ref = runtime.LastStreamUniformRef();
@@ -240,12 +315,14 @@ template <class Runtime, class DeviceMemory>
         if (same_bytes) {
             std::memcpy(span.data(), slot.bytes.data(), size);
             slot.ref = runtime.LastStreamUniformRef();
+            slot.mapped_ptr = span.data();
             slot.tick = runtime.CurrentTick();
             slot.misses = 0;
         } else {
             std::memcpy(slot.bytes.data(), direct_src, size);
             std::memcpy(span.data(), slot.bytes.data(), size);
             slot.ref = runtime.LastStreamUniformRef();
+            slot.mapped_ptr = span.data();
             slot.tick = runtime.CurrentTick();
             slot.size = size;
             slot.direct_span = nullptr;
@@ -272,6 +349,7 @@ template <class Runtime, class DeviceMemory>
     const std::span<u8> span = runtime.BindMappedUniformBuffer(stage, binding_index, size);
     std::memcpy(span.data(), scratch, size);
     slot.ref = runtime.LastStreamUniformRef();
+    slot.mapped_ptr = span.data();
     // After the allocation: the tick the stream region is tagged with is the one current now.
     slot.tick = runtime.CurrentTick();
     if (same_bytes) {
@@ -349,6 +427,65 @@ template <class Runtime>
                                      u32 size) {
     return RebindKeptUniform(UniformStreamReuseState<typename Runtime::StreamUniformRef>(), runtime,
                              stage, index, device_addr, size);
+}
+
+/// Rebinds a small uniform streamed earlier in this command buffer (possibly on another stage or
+/// before a slot swap) when nothing since has written [device_addr, device_addr + size).
+template <class Runtime>
+[[nodiscard]] bool RebindRecentUniform(
+    UniformStreamReuse<typename Runtime::StreamUniformRef>& reuse, Runtime& runtime, size_t stage,
+    u32 index, u64 device_addr, u32 size) {
+    using Reuse = UniformStreamReuse<typename Runtime::StreamUniformRef>;
+    if (reuse.recent_populated == 0 || size == 0 || size > Reuse::MaxBytes ||
+        stage >= Reuse::NumStages || index >= Reuse::NumSlots) {
+        return false;
+    }
+    const auto& entry = reuse.recent[Reuse::RecentIndex(device_addr, size)];
+    if (entry.gen != reuse.recent_gen || entry.device_addr != device_addr || entry.size != size ||
+        entry.tick != runtime.CurrentTick()) {
+        return false;
+    }
+    runtime.RebindStreamUniform(entry.ref, size);
+    auto& slot = reuse.slots[stage][index];
+    slot.ref = entry.ref;
+    slot.tick = entry.tick;
+    slot.device_addr = device_addr;
+    slot.size = size;
+    slot.direct_span = entry.mapped_ptr;
+    slot.mapped_ptr = entry.mapped_ptr;
+    slot.bytes_valid = false;
+    return true;
+}
+
+template <class Runtime>
+[[nodiscard]] bool RecentUniformMatches(
+    const UniformStreamReuse<typename Runtime::StreamUniformRef>& reuse, Runtime& runtime,
+    u64 device_addr, u32 size) {
+    using Reuse = UniformStreamReuse<typename Runtime::StreamUniformRef>;
+    if (reuse.recent_populated == 0 || size == 0 || size > Reuse::MaxBytes) {
+        return false;
+    }
+    const auto& entry = reuse.recent[Reuse::RecentIndex(device_addr, size)];
+    return entry.gen == reuse.recent_gen && entry.device_addr == device_addr &&
+           entry.size == size && entry.tick == runtime.CurrentTick() &&
+           entry.mapped_ptr != nullptr;
+}
+
+template <class Runtime, class DeviceMemory>
+[[nodiscard]] bool RecentUniformHolds(
+    UniformStreamReuse<typename Runtime::StreamUniformRef>& reuse, DeviceMemory& device_memory,
+    u64 device_addr, u32 size) {
+    using Reuse = UniformStreamReuse<typename Runtime::StreamUniformRef>;
+    if (reuse.recent_populated == 0 || size == 0 || size > Reuse::MaxBytes) {
+        return false;
+    }
+    const auto& entry = reuse.recent[Reuse::RecentIndex(device_addr, size)];
+    if (entry.gen != reuse.recent_gen || entry.device_addr != device_addr || entry.size != size ||
+        entry.mapped_ptr == nullptr) {
+        return false;
+    }
+    ReadSmallUniformBytes(device_memory, device_addr, reuse.scratch.data(), size);
+    return std::memcmp(entry.mapped_ptr, reuse.scratch.data(), size) == 0;
 }
 
 /// EDEN_NX2_UBO_KEEP_VERIFY: whether guest memory still holds the bytes the slot's last

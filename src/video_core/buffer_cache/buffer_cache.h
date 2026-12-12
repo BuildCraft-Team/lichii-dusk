@@ -2154,61 +2154,74 @@ void BufferCache<P>::BeginGraphicsUniforms(const Nx2FastDraw::Delta* delta) {
     if (!known) {
         keep.clean = {};
         keep.clean_stages_mask = 0;
-    } else if (keep.clean_stages_mask != 0) {
+        if constexpr (!IS_OPENGL && StreamUniformReusable<Runtime>) {
+            uniform_stream_reuse.ClearRecent();
+        }
+    } else {
         const size_t num_mem = keep.memory_writes.size();
         const u32 num_dev = delta->num_device_writes;
-        if (num_mem == 0 && num_dev == 0) [[likely]] {
-            u8 stages = keep.clean_stages_mask;
-            while (stages != 0) {
-                const size_t stage = static_cast<size_t>(std::countr_zero(stages));
-                stages &= static_cast<u8>(stages - 1);
-                const u32 clean = keep.clean[stage] & ~delta->binds[stage];
-                keep.clean[stage] = clean;
-                if (clean == 0) {
-                    keep.clean_stages_mask &= ~static_cast<u8>(1u << stage);
+        if constexpr (!IS_OPENGL && StreamUniformReusable<Runtime>) {
+            if (num_dev != 0) {
+                for (u32 write = 0; write < num_dev; ++write) {
+                    uniform_stream_reuse.InvalidateRecentRange(delta->device_begin[write],
+                                                               delta->device_end[write]);
                 }
             }
-        } else {
-            DAddr min_w = ~DAddr{0};
-            DAddr max_w = 0;
-            for (const auto& write : keep.memory_writes) {
-                min_w = (std::min)(min_w, write.first);
-                max_w = (std::max)(max_w, write.second);
-            }
-            for (u32 write = 0; write < num_dev; ++write) {
-                min_w = (std::min)(min_w, delta->device_begin[write]);
-                max_w = (std::max)(max_w, delta->device_end[write]);
-            }
-            u8 stages = keep.clean_stages_mask;
-            while (stages != 0) {
-                const size_t stage = static_cast<size_t>(std::countr_zero(stages));
-                stages &= static_cast<u8>(stages - 1);
-                u32 clean = keep.clean[stage] & ~delta->binds[stage];
-                for (u32 mask = clean; mask != 0; mask &= mask - 1) {
-                    const u32 index = static_cast<u32>(std::countr_zero(mask));
-                    const auto [begin, size] = keep.ranges[stage][index];
-                    const DAddr end = begin + size;
-                    if (end <= min_w || begin >= max_w) [[likely]] {
-                        continue;
-                    }
-                    const auto overlaps = [begin, end](DAddr write_begin, DAddr write_end) {
-                        return write_begin < end && begin < write_end;
-                    };
-                    bool written = std::ranges::any_of(keep.memory_writes, [&](const auto& write) {
-                        return overlaps(write.first, write.second);
-                    });
-                    // The device memory inline constant data landed on (writes to unmapped
-                    // addresses land nowhere).
-                    for (u32 write = 0; write < num_dev && !written; ++write) {
-                        written = overlaps(delta->device_begin[write], delta->device_end[write]);
-                    }
-                    if (written) {
-                        clean &= ~(1u << index);
+        }
+        if (keep.clean_stages_mask != 0) {
+            if (num_mem == 0 && num_dev == 0) [[likely]] {
+                u8 stages = keep.clean_stages_mask;
+                while (stages != 0) {
+                    const size_t stage = static_cast<size_t>(std::countr_zero(stages));
+                    stages &= static_cast<u8>(stages - 1);
+                    const u32 clean = keep.clean[stage] & ~delta->binds[stage];
+                    keep.clean[stage] = clean;
+                    if (clean == 0) {
+                        keep.clean_stages_mask &= ~static_cast<u8>(1u << stage);
                     }
                 }
-                keep.clean[stage] = clean;
-                if (clean == 0) {
-                    keep.clean_stages_mask &= ~static_cast<u8>(1u << stage);
+            } else {
+                DAddr min_w = ~DAddr{0};
+                DAddr max_w = 0;
+                for (const auto& write : keep.memory_writes) {
+                    min_w = (std::min)(min_w, write.first);
+                    max_w = (std::max)(max_w, write.second);
+                }
+                for (u32 write = 0; write < num_dev; ++write) {
+                    min_w = (std::min)(min_w, delta->device_begin[write]);
+                    max_w = (std::max)(max_w, delta->device_end[write]);
+                }
+                u8 stages = keep.clean_stages_mask;
+                while (stages != 0) {
+                    const size_t stage = static_cast<size_t>(std::countr_zero(stages));
+                    stages &= static_cast<u8>(stages - 1);
+                    u32 clean = keep.clean[stage] & ~delta->binds[stage];
+                    for (u32 mask = clean; mask != 0; mask &= mask - 1) {
+                        const u32 index = static_cast<u32>(std::countr_zero(mask));
+                        const auto [begin, size] = keep.ranges[stage][index];
+                        const DAddr end = begin + size;
+                        if (end <= min_w || begin >= max_w) [[likely]] {
+                            continue;
+                        }
+                        const auto overlaps = [begin, end](DAddr write_begin, DAddr write_end) {
+                            return write_begin < end && begin < write_end;
+                        };
+                        bool written = std::ranges::any_of(keep.memory_writes, [&](const auto& write) {
+                            return overlaps(write.first, write.second);
+                        });
+                        // The device memory inline constant data landed on (writes to unmapped
+                        // addresses land nowhere).
+                        for (u32 write = 0; write < num_dev && !written; ++write) {
+                            written = overlaps(delta->device_begin[write], delta->device_end[write]);
+                        }
+                        if (written) {
+                            clean &= ~(1u << index);
+                        }
+                    }
+                    keep.clean[stage] = clean;
+                    if (clean == 0) {
+                        keep.clean_stages_mask &= ~static_cast<u8>(1u << stage);
+                    }
                 }
             }
         }
@@ -3271,6 +3284,31 @@ void BufferCache<P>::BindHostGraphicsUniformBufferImpl(size_t stage, u32 index, 
                         ++uniform_keep.kept;
                         return;
                     }
+                } else if (!nx2_owes && uniform_reuse_enabled) {
+                    if (ubo_keep_verify) {
+                        if (VideoCommon::RecentUniformMatches(uniform_stream_reuse, runtime,
+                                                              device_addr, size)) {
+                            ++uniform_keep.verified;
+                            if (!VideoCommon::RecentUniformHolds<Runtime>(
+                                    uniform_stream_reuse, device_memory, device_addr, size)) {
+                                if (uniform_keep.mismatches++ < 16) {
+                                    LOG_ERROR(HW_GPU,
+                                              "Uniform recent verify: stage {} slot {} at "
+                                              "{:#x}+{:#x} changed",
+                                              stage, index, device_addr, size);
+                                }
+                            }
+                        }
+                    } else if (VideoCommon::RebindRecentUniform(uniform_stream_reuse, runtime,
+                                                                stage, index, device_addr, size)) {
+                        uniform_keep.clean[stage] |= 1u << index;
+                        uniform_keep.clean_stages_mask |= static_cast<u8>(1u << stage);
+                        uniform_keep.ranges[stage][index] = {device_addr, size};
+                        channel_state->fast_bound_uniform_buffers[stage] |= 1u << binding_index;
+                        channel_state->uniform_buffer_binding_sizes[stage][binding_index] = size;
+                        ++uniform_keep.kept;
+                        return;
+                    }
                 }
                 uniform_keep.clean[stage] &= ~(1u << index);
                 if (uniform_keep.clean[stage] == 0) {
@@ -3286,6 +3324,9 @@ void BufferCache<P>::BindHostGraphicsUniformBufferImpl(size_t stage, u32 index, 
                         uniform_stream_reuse, runtime, device_memory, stage, index, binding_index,
                         device_addr, size);
                     if (streamed) {
+                        const auto& slot = uniform_stream_reuse.slots[stage][index];
+                        uniform_stream_reuse.NoteRecent(device_addr, size, slot.tick, slot.ref,
+                                                        slot.mapped_ptr);
                         uniform_keep.clean[stage] |= 1u << index;
                         uniform_keep.clean_stages_mask |= static_cast<u8>(1u << stage);
                         uniform_keep.ranges[stage][index] = {device_addr, size};
@@ -3342,6 +3383,32 @@ void BufferCache<P>::BindHostGraphicsUniformBufferImpl(size_t stage, u32 index, 
                 }
             } else if (VideoCommon::RebindKeptUniform(uniform_stream_reuse, runtime, stage, index,
                                                       device_addr, size)) {
+                channel_state->fast_bound_uniform_buffers[stage] |= 1u << binding_index;
+                channel_state->uniform_buffer_binding_sizes[stage][binding_index] = size;
+                ++uniform_keep.kept;
+                return;
+            }
+        } else if (!native_bank && !nx2_owes && uniform_reuse_enabled) {
+            if (ubo_keep_verify) {
+                if (VideoCommon::RecentUniformMatches(uniform_stream_reuse, runtime, device_addr,
+                                                      size)) {
+                    ++uniform_keep.verified;
+                    verify_kept = true;
+                    if (!VideoCommon::RecentUniformHolds<Runtime>(
+                            uniform_stream_reuse, device_memory, device_addr, size)) {
+                        if (uniform_keep.mismatches++ < 16) {
+                            LOG_ERROR(HW_GPU,
+                                      "Uniform recent verify: stage {} slot {} at {:#x}+{:#x} "
+                                      "changed",
+                                      stage, index, device_addr, size);
+                        }
+                    }
+                }
+            } else if (VideoCommon::RebindRecentUniform(uniform_stream_reuse, runtime, stage, index,
+                                                        device_addr, size)) {
+                uniform_keep.clean[stage] |= 1u << index;
+                uniform_keep.clean_stages_mask |= static_cast<u8>(1u << stage);
+                uniform_keep.ranges[stage][index] = {device_addr, size};
                 channel_state->fast_bound_uniform_buffers[stage] |= 1u << binding_index;
                 channel_state->uniform_buffer_binding_sizes[stage][binding_index] = size;
                 ++uniform_keep.kept;
@@ -3426,6 +3493,9 @@ void BufferCache<P>::BindHostGraphicsUniformBufferImpl(size_t stage, u32 index, 
                                                                 device_memory, stage, index,
                                                                 binding_index, device_addr, size);
                 if (streamed) {
+                    const auto& slot = uniform_stream_reuse.slots[stage][index];
+                    uniform_stream_reuse.NoteRecent(device_addr, size, slot.tick, slot.ref,
+                                                    slot.mapped_ptr);
                     uniform_keep.clean[stage] |= 1u << index;
                     uniform_keep.clean_stages_mask |= static_cast<u8>(1u << stage);
                     uniform_keep.ranges[stage][index] = {device_addr, size};

@@ -1127,7 +1127,7 @@ private:
         BufferId buffer_id{};
         bool sparse_compatible{};
     };
-    std::array<FindMemo, 256> find_memos{};
+    std::array<FindMemo, 512> find_memos{};
     /// Storage ranges VirtualRangeCache found in one segment (ResolveMultiRangeStorage).
     struct SingleRangeMemo {
         const Tegra::MemoryManager* memory{};
@@ -1135,7 +1135,7 @@ private:
         GPUVAddr gpu_addr{};
         u32 size{};
     };
-    std::array<SingleRangeMemo, 64> single_ranges{};
+    std::array<SingleRangeMemo, 1024> single_ranges{};
     /// Counts DeleteBuffer calls: a buffer id older than this count may have been freed or reused.
     u64 buffer_deletions = 0;
     /// EDEN_NX2_BUFFER_TRACE: buffers created (with the buffers they joined) and collected, logged
@@ -1167,6 +1167,9 @@ private:
     [[nodiscard]] bool UniformRangeKept(size_t stage, u32 index, DAddr device_addr,
                                         u32 size) const noexcept;
     void NoteUniformWrite(DAddr device_addr, u64 size) {
+        if constexpr (!IS_OPENGL && StreamUniformReusable<Runtime>) {
+            uniform_stream_reuse.InvalidateRecentRange(device_addr, device_addr + size);
+        }
         UniformKeep& keep = uniform_keep;
         if (keep.memory_writes.size() == keep.memory_writes.capacity()) {
             keep.memory_writes_lost = true;
