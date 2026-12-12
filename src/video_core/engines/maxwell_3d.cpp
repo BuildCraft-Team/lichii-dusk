@@ -380,6 +380,8 @@ bool Maxwell3D::IsFastDrawParameter(u32 method) {
     case MAXWELL3D_REG_INDEX(index_buffer.limit_addr_low):
     case MAXWELL3D_REG_INDEX(index_buffer.format):
         return true;
+    case MAXWELL3D_REG_INDEX(sub_tiling_perf):
+        return true;
     // Always-dynamic Vulkan 1.0 states & unread hardware ZCull registers (updated by
     // UpdateDynamicStates on every delta draw, never part of FixedPipelineState or render passes).
     case MAXWELL3D_REG_INDEX(stencil_back_ref):
@@ -424,6 +426,11 @@ bool Maxwell3D::IsFastDrawParameter(u32 method) {
     case MAXWELL3D_REG_INDEX(polygon_offset_fill_enable):
         return FastDraw::g_dynamic_extended_state2.load(std::memory_order_relaxed);
     default: {
+        constexpr u32 scissor_begin = MAXWELL3D_REG_INDEX(scissor_test);
+        constexpr u32 scissor_words = sizeof(Regs::ScissorTest) * Regs::NumViewports / sizeof(u32);
+        if (method >= scissor_begin && method < scissor_begin + scissor_words) {
+            return FastDraw::g_dynamic_core_states.load(std::memory_order_relaxed);
+        }
         constexpr u32 zcull_begin = MAXWELL3D_REG_INDEX(zcull);
         constexpr u32 zcull_words = sizeof(Regs::ZCull) / sizeof(u32);
         if (method >= zcull_begin && method < zcull_begin + zcull_words) {
