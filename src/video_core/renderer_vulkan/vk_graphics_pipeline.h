@@ -515,6 +515,13 @@ public:
     /// ConfigureDelta prepares none, Configure does.
     [[nodiscard]] bool DeltaImagesChange() const noexcept;
 
+    /// Whether the last captured delta draw saved raw constant-buffer texture handle words, and
+    /// whether rebound handle constant buffers in `binds` still hold those exact words.
+    [[nodiscard]] bool HasDeltaHandleWords() const noexcept {
+        return delta_handle_words_valid;
+    }
+    [[nodiscard]] bool ReboundHandleWordsMatch(const std::array<u32, NUM_STAGES>& binds) const;
+
     template <typename Spec>
     static auto MakeConfigureSpecFunc() {
         return [](GraphicsPipeline* pl, bool is_indexed, std::optional<PreparedBinding>* deferred,
@@ -718,6 +725,11 @@ private:
     std::array<std::array<std::pair<u16, u16>, Tegra::Engines::Maxwell3D::Regs::MaxConstBuffers>,
                NUM_STAGES>
         handle_word_index{};
+    std::array<std::array<u16, Tegra::Engines::Maxwell3D::Regs::MaxConstBuffers>, NUM_STAGES>
+        handle_word_value_offset{};
+    u32 total_handle_word_u32s{};
+    std::vector<u32> delta_handle_word_values;
+    bool delta_handle_words_valid{};
     std::vector<VideoCommon::ImageViewInOut> delta_views;
     std::vector<VideoCommon::SamplerId> delta_samplers;
     /// A descriptor whose handles the captured Configure computed at draw time: the descriptor

@@ -870,6 +870,11 @@ PipelineCache::PipelineCache(Tegra::MaxwellDeviceMemoryManager& device_memory_,
     VideoCommon::Nx2FastDraw::g_dynamic_vertex_streams.store(
         dynamic_features.has_dynamic_vertex_input && dynamic_features.has_extended_dynamic_state,
         std::memory_order_relaxed);
+    VideoCommon::Nx2FastDraw::g_dynamic_core_states.store(true, std::memory_order_relaxed);
+    VideoCommon::Nx2FastDraw::g_dynamic_extended_state.store(
+        dynamic_features.has_extended_dynamic_state, std::memory_order_relaxed);
+    VideoCommon::Nx2FastDraw::g_dynamic_extended_state2.store(
+        dynamic_features.has_extended_dynamic_state_2, std::memory_order_relaxed);
 
     dynamic_features.has_provoking_vertex = device.IsExtProvokingVertexSupported();
     dynamic_features.has_provoking_vertex_first_mode =

@@ -365,6 +365,7 @@ void Maxwell3D::ConsumeSinkImpl(Core::System& system) {
 }
 
 bool Maxwell3D::IsFastDrawParameter(u32 method) {
+    namespace FastDraw = VideoCommon::Nx2FastDraw;
     switch (method) {
     case MAXWELL3D_REG_INDEX(const_buffer.size):
     case MAXWELL3D_REG_INDEX(const_buffer.address_high):
@@ -379,10 +380,59 @@ bool Maxwell3D::IsFastDrawParameter(u32 method) {
     case MAXWELL3D_REG_INDEX(index_buffer.limit_addr_low):
     case MAXWELL3D_REG_INDEX(index_buffer.format):
         return true;
-    default:
+    // Always-dynamic Vulkan 1.0 states & unread hardware ZCull registers (updated by
+    // UpdateDynamicStates on every delta draw, never part of FixedPipelineState or render passes).
+    case MAXWELL3D_REG_INDEX(stencil_back_ref):
+    case MAXWELL3D_REG_INDEX(stencil_back_mask):
+    case MAXWELL3D_REG_INDEX(stencil_back_func_mask):
+    case MAXWELL3D_REG_INDEX(stencil_front_ref):
+    case MAXWELL3D_REG_INDEX(stencil_front_func_mask):
+    case MAXWELL3D_REG_INDEX(stencil_front_mask):
+    case MAXWELL3D_REG_INDEX(depth_bounds[0]):
+    case MAXWELL3D_REG_INDEX(depth_bounds[1]):
+    case MAXWELL3D_REG_INDEX(blend_color.r):
+    case MAXWELL3D_REG_INDEX(blend_color.g):
+    case MAXWELL3D_REG_INDEX(blend_color.b):
+    case MAXWELL3D_REG_INDEX(blend_color.a):
+    case MAXWELL3D_REG_INDEX(line_width_smooth):
+    case MAXWELL3D_REG_INDEX(line_width_aliased):
+    case MAXWELL3D_REG_INDEX(slope_scale_depth_bias):
+    case MAXWELL3D_REG_INDEX(depth_bias):
+    case MAXWELL3D_REG_INDEX(depth_bias_clamp):
+        return FastDraw::g_dynamic_core_states.load(std::memory_order_relaxed);
+    // Extended Dynamic State 1 (excluded from FixedPipelineState when EDS1 is active, and unread
+    // by TextureCache / ShaderCache).
+    case MAXWELL3D_REG_INDEX(gl_cull_test_enabled):
+    case MAXWELL3D_REG_INDEX(gl_front_face):
+    case MAXWELL3D_REG_INDEX(gl_cull_face):
+    case MAXWELL3D_REG_INDEX(depth_test_func):
+    case MAXWELL3D_REG_INDEX(depth_bounds_enable):
+    case MAXWELL3D_REG_INDEX(stencil_two_side_enable):
+    case MAXWELL3D_REG_INDEX(stencil_front_op.fail):
+    case MAXWELL3D_REG_INDEX(stencil_front_op.zfail):
+    case MAXWELL3D_REG_INDEX(stencil_front_op.zpass):
+    case MAXWELL3D_REG_INDEX(stencil_front_op.func):
+    case MAXWELL3D_REG_INDEX(stencil_back_op.fail):
+    case MAXWELL3D_REG_INDEX(stencil_back_op.zfail):
+    case MAXWELL3D_REG_INDEX(stencil_back_op.zpass):
+    case MAXWELL3D_REG_INDEX(stencil_back_op.func):
+        return FastDraw::g_dynamic_extended_state.load(std::memory_order_relaxed);
+    // Extended Dynamic State 2 (excluded from FixedPipelineState when EDS2 is active).
+    case MAXWELL3D_REG_INDEX(primitive_restart.enabled):
+    case MAXWELL3D_REG_INDEX(polygon_offset_point_enable):
+    case MAXWELL3D_REG_INDEX(polygon_offset_line_enable):
+    case MAXWELL3D_REG_INDEX(polygon_offset_fill_enable):
+        return FastDraw::g_dynamic_extended_state2.load(std::memory_order_relaxed);
+    default: {
+        constexpr u32 zcull_begin = MAXWELL3D_REG_INDEX(zcull);
+        constexpr u32 zcull_words = sizeof(Regs::ZCull) / sizeof(u32);
+        if (method >= zcull_begin && method < zcull_begin + zcull_words) {
+            return FastDraw::g_dynamic_core_states.load(std::memory_order_relaxed);
+        }
         return DrawManager::IsInstanceLoopMethod(method) || IsFastDrawDeltaMethod(method) ||
                IsFastDrawVertexBuffer(method) || IsFastDrawVertexFormat(method) ||
                IsFastDrawQueryMethod(method);
+    }
     }
 }
 
@@ -1903,8 +1953,7 @@ struct Maxwell3D::FrontState {
     std::array<MethodMeta, Regs::NUM_REGS> method_meta{};
     /// 1 byte per register for x64 JIT same-value short-circuit (!exec && != 0x157 && != 0x158).
     std::array<u8, Regs::NUM_REGS> fast_skip_eligible{};
-    bool meta_dyn_vertex_input{};
-    bool meta_dyn_vertex_streams{};
+    u8 meta_dyn_flags{};
     Regs::ShadowRamControl control{};
     u32 executing_macro{};
     std::vector<u32> parameters;
@@ -2198,10 +2247,7 @@ Maxwell3D::FrontState& Maxwell3D::Front(Core::System& system, VideoCommon::GpuSp
         macro_params.clear();
         executing_macro = 0;
         front_macros = true;
-        front->meta_dyn_vertex_input =
-            VideoCommon::Nx2FastDraw::g_dynamic_vertex_input.load(std::memory_order_relaxed);
-        front->meta_dyn_vertex_streams =
-            VideoCommon::Nx2FastDraw::g_dynamic_vertex_streams.load(std::memory_order_relaxed);
+        front->meta_dyn_flags = VideoCommon::Nx2FastDraw::DynamicStateFlags();
         for (u32 m = 0; m < Regs::NUM_REGS; ++m) {
             const bool exec = execution_mask[m];
             u8 bits = exec ? FrontState::MetaExec : 0;
@@ -2257,14 +2303,9 @@ Maxwell3D::FrontState& Maxwell3D::Front(Core::System& system, VideoCommon::GpuSp
         }
         front->cb_bind_no_dirty_flags = no_dirty;
     } else {
-        const bool dyn_vi =
-            VideoCommon::Nx2FastDraw::g_dynamic_vertex_input.load(std::memory_order_relaxed);
-        const bool dyn_vs =
-            VideoCommon::Nx2FastDraw::g_dynamic_vertex_streams.load(std::memory_order_relaxed);
-        if (dyn_vi != front->meta_dyn_vertex_input ||
-            dyn_vs != front->meta_dyn_vertex_streams) [[unlikely]] {
-            front->meta_dyn_vertex_input = dyn_vi;
-            front->meta_dyn_vertex_streams = dyn_vs;
+        const u8 dyn_flags = VideoCommon::Nx2FastDraw::DynamicStateFlags();
+        if (dyn_flags != front->meta_dyn_flags) [[unlikely]] {
+            front->meta_dyn_flags = dyn_flags;
             for (u32 m = 0; m < Regs::NUM_REGS; ++m) {
                 if (IsFastDrawParameter(m)) {
                     front->method_meta[m].bits |= FrontState::MetaFastDrawParam;
