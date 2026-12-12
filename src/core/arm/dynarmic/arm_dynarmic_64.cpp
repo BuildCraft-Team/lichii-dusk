@@ -925,10 +925,8 @@ void ArmDynarmic64::MakeJit(Common::PageTable* page_table, std::size_t address_s
             }();
             if (fast_svc) {
                 config.core_index = static_cast<std::uint32_t>(m_core_index);
-                const bool is_dusk =
-                    m_cb->m_process && m_cb->m_process->GetProgramId() == 0x0400D1D02399A000ULL;
                 const char* pause_env = std::getenv("EDEN_NX2_DUSK_YIELD_PAUSE");
-                u32 pause_mode = is_dusk ? 2U : 0U;
+                u32 pause_mode = 0U;
                 if (pause_env != nullptr) {
                     const long val = std::strtol(pause_env, nullptr, 10);
                     if (val <= 0) {
