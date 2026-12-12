@@ -963,6 +963,14 @@ void GpuSplit::NoteWriteAt(const Tegra::MemoryManager& memory, GPUVAddr address,
         return;
     }
     if (size > MaxNotedBytes) {
+        // A contiguous upload may cover thousands of 4 KiB pages. Each 64 KiB granule
+        // needs this position only once. Keep the page walk for holes and aliases.
+        const auto run = memory.ResolveStorageRange(address, size);
+        if (run.mapped && run.continuous_size == size &&
+            ((run.device_addr + size - 1) >> Tegra::MaxwellDeviceMemoryManager::AS_BITS) == 0) {
+            NoteCoarseDeviceWriteAt(run.device_addr, size, position);
+            return;
+        }
         ForEachDeviceRange(memory, address, size, [this, position](DAddr device, u64 bytes) {
             NoteCoarseDeviceWriteAt(device, bytes, position);
         });
@@ -2211,7 +2219,9 @@ void GpuSplit::BackLoop(std::stop_token stop_token) {
         }
         u64 last_store = read_position;
         // Before any entry runs, so a front that sees these entries consumed also sees this.
-        back_quiet.store(false, std::memory_order_seq_cst);
+        if (back_quiet.load(std::memory_order_relaxed)) {
+            back_quiet.store(false, std::memory_order_seq_cst);
+        }
         while (read_position != available) {
             const size_t index = read_position & RingMask;
             // A draw packet records beside every entry: the scheduler joins it (JoinRender).

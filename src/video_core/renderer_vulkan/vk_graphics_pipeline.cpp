@@ -994,13 +994,9 @@ KeptGraphicsStages GraphicsPipeline::TakeKeptStages() {
 
 void GraphicsPipeline::AddTransition(GraphicsPipeline* transition) {
     hot_transitions.push_back(HotTransition{
-        .ps_hash = transition->key.unique_hashes[5],
-        .vs_hash = transition->key.unique_hashes[1],
-        .raw1 = transition->key.state.raw1,
-        .raw2 = transition->key.state.raw2,
+        .tag = transition->key.TransitionTag(),
         .pipeline = transition,
     });
-    transition_keys.push_back(transition->key);
 }
 
 template <typename Spec>

@@ -828,7 +828,10 @@ void PresentManager::CopyToSwapchainImpl(Frame* frame, bool& submitted) {
     cmdbuf.PipelineBarrier(vk::PIPELINE_STAGE_GRAPHICS_COMPUTE_TRANSFER, VK_PIPELINE_STAGE_TRANSFER_BIT, {},
                            {}, {}, pre_barriers);
 
-    if (transfer_mode == TransferMode::Blit) {
+    // No filtering or format conversion is needed for an exact swapchain copy.
+    const bool exact_copy = frame->image_format == swapchain.GetImageFormat() &&
+                            frame->width == extent.width && frame->height == extent.height;
+    if (transfer_mode == TransferMode::Blit && !exact_copy) {
         cmdbuf.BlitImage(*frame->image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, image,
                          VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
                          MakeImageBlit(frame->width, frame->height, extent.width, extent.height),
