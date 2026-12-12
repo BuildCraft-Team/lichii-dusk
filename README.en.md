@@ -27,13 +27,8 @@
 <br>
 
 ## Maintainers:
-[Mr-Tb](https://github.com/Mr-Tb)(Founder)
-<br>
-[NKrN2](https://github.com/NKrN2)
-<br>
-[Nameless](https://github.com/Nameless-p1q8)
+[Mr-Tb](https://github.com/Mr-Tb)(Founder) - [NKrN2](https://github.com/NKrN2) - [Nameless](https://github.com/Nameless-p1q8)
 
-<br>
 
 > **🤝 Online multiplayer is live on Discord (direct build support coming soon):** You can already play online with other players through the **[Discord server](https://discord.gg/gVYjtxh6m3)**. We've teamed up and are working closely with their team so our standalone builds work with it directly in upcoming updates — join the server for online matches, beta test builds, and updates.
 
