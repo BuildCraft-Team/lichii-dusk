@@ -312,7 +312,11 @@ std::string GitHubUrl(std::string_view tag, std::string_view name = "Lichii-Dusk
 
 TEST_CASE("Duskbloods versions compare numerically, with a patch number", "[updater]") {
     CHECK(UpdateChecker::ParseDuskVersion("4") == DuskVersion{4, 0});
+    CHECK(UpdateChecker::ParseDuskVersion("4.0") == DuskVersion{4, 0});
+    CHECK(UpdateChecker::ParseDuskVersion("4.0.0") == DuskVersion{4, 0, 0});
     CHECK(UpdateChecker::ParseDuskVersion("4.1") == DuskVersion{4, 1});
+    CHECK(UpdateChecker::ParseDuskVersion("4.1.0") == DuskVersion{4, 1, 0});
+    CHECK(UpdateChecker::ParseDuskVersion("4.6.0") == UpdateChecker::ParseDuskVersion("4.6"));
     CHECK(UpdateChecker::ParseDuskVersion("12") == DuskVersion{12, 0});
     CHECK(UpdateChecker::ParseDuskVersion("4.10") == DuskVersion{4, 10});
     CHECK(UpdateChecker::ParseDuskVersion("4.1.1") == DuskVersion{4, 1, 1});
@@ -330,19 +334,21 @@ TEST_CASE("Duskbloods versions compare numerically, with a patch number", "[upda
     CHECK(DuskVersion{5, 0, 1}.ToString() == "5.0.1");
 
     const std::string invalid =
-        GENERATE("", "0", "04", "4.", "4.0", "4.01", "4.a", "v4", " 4", "4 ", "-1", "+4", "4.1.",
-                 "4.1.0", "4.1.02", "4.1.2.3", ".5", "4.1000", "4.1.1000", "99999999999");
+        GENERATE("", "0", "0.0", "04", "4.", "4.00", "4.01", "4.a", "v4", " 4", "4 ", "-1", "+4",
+                 "4.1.", "4.1.00", "4.1.02", "4.1.2.3", ".5", "4.1000", "4.1.1000", "99999999999");
     CHECK_FALSE(UpdateChecker::ParseDuskVersion(invalid));
 }
 
 TEST_CASE("Duskbloods tags are duskbloods-v and a version", "[updater]") {
     CHECK(UpdateChecker::ParseDuskTag("duskbloods-v4") == DuskVersion{4, 0});
+    CHECK(UpdateChecker::ParseDuskTag("duskbloods-v4.0") == DuskVersion{4, 0});
     CHECK(UpdateChecker::ParseDuskTag("duskbloods-v4.1") == DuskVersion{4, 1});
+    CHECK(UpdateChecker::ParseDuskTag("duskbloods-v4.6.0") == DuskVersion{4, 6});
     CHECK(UpdateChecker::ParseDuskTag("duskbloods-v4.1.1") == DuskVersion{4, 1, 1});
 
     const std::string tag =
         GENERATE("", "duskbloods-v", "duskbloods-4", "Duskbloods-v4", "duskbloods-v4-rc",
-                 "duskbloods-v4.0", "build-71", "v4", "fritchii-v4", "lichii-duskbloods-v4");
+                 "duskbloods-v4.00", "build-71", "v4", "fritchii-v4", "lichii-duskbloods-v4");
     CHECK_FALSE(UpdateChecker::ParseDuskTag(tag));
 }
 

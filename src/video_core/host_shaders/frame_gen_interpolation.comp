@@ -237,7 +237,9 @@ void main() {
     }
 
     vec4 interpolated;
-    if (forward_valid != backward_valid) {
+    if (!forward_valid && !backward_valid) {
+        interpolated = mix(previous_here, current_here, blend_factor);
+    } else if (forward_valid != backward_valid) {
         interpolated = forward_valid ? forward_color : backward_color;
     } else {
         // Where the two warped samples disagree, the motion doesn't describe this pixel (particles,

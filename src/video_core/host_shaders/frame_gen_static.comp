@@ -17,6 +17,7 @@ layout(binding = 2, r8) uniform writeonly image2D StaticMask; // 1.0 when static
 layout(push_constant) uniform PushConstants {
     ivec2 size;
     int reset;
+    int tonemap;
 };
 
 // Mean absolute RGB difference under which a pixel still has its colour.
@@ -29,7 +30,13 @@ void main() {
     if (any(greaterThanEqual(p, size))) {
         return;
     }
-    const vec3 current = texelFetch(CurrentFrame, p, 0).rgb;
+    vec3 current = texelFetch(CurrentFrame, p, 0).rgb;
+    if (tonemap != 0) {
+        // scRGB HDR (R16G16B16A16_SFLOAT) carries linear values > 1.0 (and slight negatives for
+        // wide-gamut colours). Compress monotonically into [0, 1) so rgba8 Anchor does not clamp.
+        const vec3 clamped = clamp(current, vec3(0.0), vec3(65504.0));
+        current = clamped / (vec3(1.0) + clamped);
+    }
     vec4 anchor = imageLoad(Anchor, p);
     if (reset == 0 && dot(abs(anchor.rgb - current), vec3(1.0 / 3.0)) < STILL_THRESHOLD) {
         anchor.a = min(anchor.a + 1.0 / 255.0, 1.0);

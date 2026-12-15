@@ -5,6 +5,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <memory>
 #include <optional>
 
 #include "common/common_types.h"
@@ -69,7 +70,8 @@ private:
     [[nodiscard]] bool FlyHighBlocked(VkColorSpaceKHR color_space) const;
     void ResetFlyHigh();
     /// Updates the status bar state and logs each change with its reason.
-    void SetState(VideoCore::FrameGenState new_state, VkFormat format);
+    void SetState(VideoCore::FrameGenState new_state, VkFormat format,
+                  Settings::FrameGenType active_type);
     /// Logs every 10 s how many frames were generated, when that changes.
     void LogActivity();
     void DumpDebugImages(u64 count);
@@ -80,7 +82,9 @@ private:
     std::optional<LsfgShaders> shaders;
     std::optional<LsfgChain> chain;
     std::optional<OpticalFlowFrameGen> optical_flow_chain;
+    std::optional<bool> optical_flow_supported;
 #ifdef HAS_FLYHIGH
+    std::shared_ptr<FlyHighFrameGen::DeviceLifetime> flyhigh_device_lifetime;
     std::optional<FlyHighFrameGen> flyhigh;
     bool flyhigh_failed{};
     bool built_protect_hud{};

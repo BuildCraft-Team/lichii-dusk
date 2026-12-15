@@ -1474,15 +1474,22 @@ GraphicsPipeline* RasterizerVulkan::TakeReusableDraw(bool is_indexed, bool is_in
         return full(FullDraw::VertexInput);
     }
     const auto& handles = draw.pipeline->HandleConstantBuffers();
+    delta_rebound_handle_binds = {};
+    delta_has_rebound_handles = false;
     for (size_t stage = 0; stage < handles.size() && !delta.Empty(); ++stage) {
-        if ((delta.binds[stage] & handles[stage]) != 0) {
-            return full(FullDraw::HandleBind);
+        const u32 rebound = delta.binds[stage] & handles[stage];
+        if (rebound != 0) {
+            if (!draw.pipeline->HasDeltaHandleWords()) {
+                return full(FullDraw::HandleBind);
+            }
+            delta_rebound_handle_binds[stage] = rebound;
+            delta_has_rebound_handles = true;
         }
         if (delta.num_writes == 0) {
             continue;
         }
         const auto& cbufs = maxwell3d->state.shader_stages[stage].const_buffers;
-        for (u32 mask = handles[stage]; mask != 0; mask &= mask - 1) {
+        for (u32 mask = handles[stage] & ~rebound; mask != 0; mask &= mask - 1) {
             const u32 slot = std::countr_zero(mask);
             const auto& cbuf = cbufs[slot];
             // Only the words the handles are read from: draws write their own data next to them.
@@ -1517,6 +1524,11 @@ bool RasterizerVulkan::DeltaStillHolds(u64 serial, u64 map_serial) {
     }
     if (taken_draw.render_pass != scheduler.RenderPassSerial() || !scheduler.IsRenderPassActive()) {
         return full(FullDraw::RenderPass);
+    }
+    // Rebound handle constant buffers stay on the delta path if every handle word matches.
+    if (delta_has_rebound_handles &&
+        !taken_draw.pipeline->ReboundHandleWordsMatch(delta_rebound_handle_binds)) {
+        return full(FullDraw::HandleBind);
     }
     // A delta draw prepares none of the images it samples: one with an upload pending or a newer
     // alias to copy in (a render target aliasing it, written by the draw before) needs Configure.
@@ -2347,6 +2359,9 @@ void RasterizerVulkan::PrepareDraw(bool is_indexed, Func&& draw_func, bool is_in
         }
         if (recorded) {
             scheduler.RequestRenderpass(texture_cache.GetFramebuffer());
+            if (pipeline->WritesStorage()) {
+                scheduler.NoteRenderPassStores();
+            }
         }
     }
 
@@ -6456,8 +6471,9 @@ void RasterizerVulkan::WaitForIdle() {
         return value == nullptr || value[0] != '0';
     }();
 
-    if (opt_defer_rp_wfi && scheduler.IsRenderPassActive() && !scheduler.RenderPassHasStores()) {
-        scheduler.DeferWfi(flags, query_cache.HasPendingSync());
+    if (opt_defer_rp_wfi && scheduler.IsRenderPassActive() && !scheduler.RenderPassHasStores() &&
+        !query_cache.HasPendingSync() && !scheduler.HasDeferredQueryWfi()) {
+        scheduler.DeferWfi(flags, false);
         fence_manager.SignalOrdering();
         return;
     }

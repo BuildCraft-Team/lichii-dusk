@@ -20,6 +20,15 @@ GraphicsPipelineCacheKey MeshKey(bool dynamic_vertex_input) {
 }
 } // Anonymous namespace
 
+TEST_CASE("A pipeline transition tag does not identify all shader stages",
+          "[video_core][mesh_vertex_input]") {
+    const auto original = MeshKey(true);
+    auto other = original;
+    other.unique_hashes[3] ^= 1;
+    CHECK(original.TransitionTag() == other.TransitionTag());
+    CHECK(original != other);
+}
+
 TEST_CASE("Mesh keys differing only in leftover attribute types find one pipeline",
           "[video_core][mesh_vertex_input]") {
     MeshVertexInputs<GraphicsPipelineCacheKey> inputs;

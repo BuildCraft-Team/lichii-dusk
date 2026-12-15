@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -256,19 +257,28 @@ void CopyPresentedFrame(vk::CommandBuffer cmdbuf, VkImage source, LsfgImage& des
 FrameGen::FrameGen(MemoryAllocator& memory_allocator_, Scheduler& scheduler_)
     : memory_allocator{memory_allocator_}, scheduler{scheduler_} {}
 
-FrameGen::~FrameGen() = default;
+FrameGen::~FrameGen() {
+#ifdef HAS_FLYHIGH
+    flyhigh.reset();
+    if (flyhigh_device_lifetime) {
+        std::scoped_lock lock{flyhigh_device_lifetime->mutex};
+        flyhigh_device_lifetime->alive = false;
+    }
+#endif
+}
 
 void FrameGen::Process(const Device& device, Frame* frame, VkFormat format,
                        VkExtent2D guest_extent, bool gate_open,
                        const FrameGenGameInputs& game_inputs, const FrameGenScreen& screen) {
     generated = false;
 
+    const bool frame_gen_enabled = Settings::values.frame_gen.GetValue();
     const Settings::FrameGenType chosen = Settings::values.frame_gen_type.GetValue();
     Settings::FrameGenType type = chosen == Settings::FrameGenType::NvidiaDlssG
                                       ? VideoCore::ActiveFrameGenType(chosen, DlssgBlocked())
                                       : chosen;
     // Like DLSS-G, FlyHigh gives way to Optical Flow while it can't run here.
-    const bool flyhigh_blocked = Settings::values.frame_gen.GetValue() &&
+    const bool flyhigh_blocked = frame_gen_enabled &&
                                  type == Settings::FrameGenType::FlyHigh &&
                                  FlyHighBlocked(frame->color_space);
     if (flyhigh_blocked) {
@@ -277,15 +287,31 @@ void FrameGen::Process(const Device& device, Frame* frame, VkFormat format,
     if (type == Settings::FrameGenType::Lsfg && !shaders) {
         shaders.emplace(device);
     }
-    unavailable = type == Settings::FrameGenType::Lsfg && !shaders->IsValid();
+    if (frame_gen_enabled && type == Settings::FrameGenType::OpticalFlow &&
+        !optical_flow_supported.has_value()) {
+        optical_flow_supported = OpticalFlowFrameGen::IsSupported(device);
+        if (!*optical_flow_supported) {
+            LOG_WARNING(
+                Render_Vulkan,
+                "Optical flow frame generation unavailable: this GPU lacks required Vulkan "
+                "storage image features (shaderStorageImageExtendedFormats={}, R32_UINT storage "
+                "atomics, or required storage image formats); frame generation disabled",
+                device.IsStorageImageExtendedFormatsSupported());
+        }
+    }
+    const bool lsfg_unavailable = type == Settings::FrameGenType::Lsfg && !shaders->IsValid();
+    const bool optical_flow_unavailable = frame_gen_enabled &&
+                                          type == Settings::FrameGenType::OpticalFlow &&
+                                          !optical_flow_supported.value_or(true);
+    unavailable = lsfg_unavailable || optical_flow_unavailable;
     const bool use_flyhigh = type == Settings::FrameGenType::FlyHigh;
 
     const bool nvidia_frame_gen = type == Settings::FrameGenType::NvidiaDlssG;
-    if (unavailable || !Settings::values.frame_gen.GetValue() || nvidia_frame_gen) {
-        if (!Settings::values.frame_gen.GetValue()) {
-            SetState(VideoCore::FrameGenState::Pending, format);
+    if (unavailable || !frame_gen_enabled || nvidia_frame_gen) {
+        if (!frame_gen_enabled) {
+            SetState(VideoCore::FrameGenState::Pending, format, type);
         } else if (nvidia_frame_gen) {
-            SetState(VideoCore::FrameGenState::NvidiaFrameGen, format);
+            SetState(VideoCore::FrameGenState::NvidiaFrameGen, format, type);
         }
         if (chain || optical_flow_chain || HasFlyHigh()) {
             scheduler.Finish();
@@ -294,16 +320,17 @@ void FrameGen::Process(const Device& device, Frame* frame, VkFormat format,
             ResetFlyHigh();
         }
         warm_streak = 0;
-        if (unavailable && Settings::values.frame_gen.GetValue()) {
-            SetState(shaders->IsDeviceSupported() ? VideoCore::FrameGenState::MissingLosslessDll
-                                                  : VideoCore::FrameGenState::UnsupportedGpu,
-                     format);
+        if (unavailable && frame_gen_enabled) {
+            SetState(lsfg_unavailable && shaders->IsDeviceSupported()
+                         ? VideoCore::FrameGenState::MissingLosslessDll
+                         : VideoCore::FrameGenState::UnsupportedGpu,
+                     format, type);
         }
         return;
     }
 
     if (!frame->storage_view && !use_flyhigh) {
-        SetState(VideoCore::FrameGenState::UnsupportedSurface, format);
+        SetState(VideoCore::FrameGenState::UnsupportedSurface, format, type);
         warm_streak = 0;
         return;
     }
@@ -320,12 +347,17 @@ void FrameGen::Process(const Device& device, Frame* frame, VkFormat format,
         FlyHighSettingsChanged()) {
         Rebuild(device, extent, format, flow_scale, type);
         if (use_flyhigh && !HasFlyHigh()) {
-            SetState(VideoCore::FrameGenState::MissingFlyHigh, format);
+            SetState(VideoCore::FrameGenState::MissingFlyHigh, format, type);
+            return;
+        }
+        if (type == Settings::FrameGenType::OpticalFlow && !optical_flow_chain) {
+            SetState(VideoCore::FrameGenState::UnsupportedGpu, format, type);
             return;
         }
     }
     SetState(flyhigh_blocked ? VideoCore::FrameGenState::MissingFlyHigh
-                             : VideoCore::FrameGenState::Running, format);
+                             : VideoCore::FrameGenState::Running,
+             format, type);
 
     // No captures of the game's motion while paused: nothing would read them.
     game_inputs.paused.store(!gate_open, std::memory_order_relaxed);
@@ -419,7 +451,7 @@ void FrameGen::Process(const Device& device, Frame* frame, VkFormat format,
                         error.what());
             flyhigh.reset();
             flyhigh_failed = true;
-            SetState(VideoCore::FrameGenState::MissingFlyHigh, format);
+            SetState(VideoCore::FrameGenState::MissingFlyHigh, format, type);
         }
         if (made != wanted) {
             generated = made > 0;
@@ -447,7 +479,8 @@ void FrameGen::Process(const Device& device, Frame* frame, VkFormat format,
     }
 }
 
-void FrameGen::SetState(VideoCore::FrameGenState new_state, VkFormat format) {
+void FrameGen::SetState(VideoCore::FrameGenState new_state, VkFormat format,
+                        Settings::FrameGenType active_type) {
     if (state.exchange(new_state, std::memory_order_relaxed) == new_state) {
         return;
     }
@@ -495,9 +528,11 @@ void FrameGen::SetState(VideoCore::FrameGenState new_state, VkFormat format) {
 #endif
         break;
     case VideoCore::FrameGenState::UnsupportedGpu:
-        LOG_WARNING(Render_Vulkan,
-                    "Frame generation is on but not running: this GPU lacks Vulkan features LSFG "
-                    "needs. Optical flow may still work");
+        if (active_type == Settings::FrameGenType::Lsfg) {
+            LOG_WARNING(Render_Vulkan,
+                        "Frame generation is on but not running: this GPU lacks Vulkan features "
+                        "LSFG needs. Optical flow may still work");
+        }
         break;
     default:
         break;
@@ -647,12 +682,23 @@ void FrameGen::Rebuild(const Device& device, VkExtent2D extent, VkFormat format,
     built_type = type;
 
     if (built_type == Settings::FrameGenType::OpticalFlow) {
+        if (!optical_flow_supported.has_value()) {
+            optical_flow_supported = OpticalFlowFrameGen::IsSupported(device);
+        }
+        if (!*optical_flow_supported) {
+            unavailable = true;
+            return;
+        }
         optical_flow_chain.emplace(device, memory_allocator, extent, format);
     } else if (built_type == Settings::FrameGenType::FlyHigh) {
 #ifdef HAS_FLYHIGH
         built_protect_hud = Settings::values.frame_gen_flyhigh_protect_hud.GetValue();
+        if (!flyhigh_device_lifetime) {
+            flyhigh_device_lifetime = std::make_shared<FlyHighFrameGen::DeviceLifetime>();
+        }
         try {
-            flyhigh.emplace(device, memory_allocator, extent, format, built_protect_hud);
+            flyhigh.emplace(device, memory_allocator, extent, format, built_protect_hud,
+                            flyhigh_device_lifetime);
             unavailable = false;
         } catch (const vk::Exception& error) {
             if (error.GetResult() == VK_ERROR_DEVICE_LOST) {

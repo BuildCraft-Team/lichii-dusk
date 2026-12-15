@@ -3,6 +3,7 @@
 
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <boost/container/small_vector.hpp>
 #include "core/frontend/framebuffer_layout.h"
 #include "video_core/framebuffer_config.h"
 #include "video_core/host_shaders/vulkan_present_vert_spv.h"
@@ -43,31 +44,40 @@ void WindowAdaptPass::Draw(const Device& device, RasterizerVulkan& rasterizer, S
     const VkExtent2D render_area{extent};
 
     const size_t layer_count = configs.size();
-    std::vector<PresentPushConstants> push_constants(layer_count);
-    std::vector<VkDescriptorSet> descriptor_sets(layer_count);
-    std::vector<VkPipeline> graphics_pipelines(layer_count);
+    struct LayerDraw {
+        PresentPushConstants constants;
+        VkDescriptorSet descriptor;
+        VkPipeline pipeline;
+    };
+    boost::container::small_vector<LayerDraw, 1> draws(layer_count);
 
     auto layer_it = layers.begin();
     for (size_t i = 0; i < layer_count; i++) {
         switch (configs[i].blending) {
         case Tegra::BlendMode::Opaque:
         default:
-            graphics_pipelines[i] = *opaque_pipeline;
+            draws[i].pipeline = *opaque_pipeline;
             break;
         case Tegra::BlendMode::Premultiplied:
-            graphics_pipelines[i] = *premultiplied_pipeline;
+            draws[i].pipeline = *premultiplied_pipeline;
             break;
         case Tegra::BlendMode::Coverage:
-            graphics_pipelines[i] = *coverage_pipeline;
+            draws[i].pipeline = *coverage_pipeline;
             break;
         }
 
-        layer_it->ConfigureDraw(device, &push_constants[i], &descriptor_sets[i], rasterizer, *sampler,
-                                image_index, configs[i], layout, output);
+        layer_it->ConfigureDraw(device, &draws[i].constants, &draws[i].descriptor, rasterizer,
+                                *sampler, image_index, configs[i], layout, output);
         layer_it++;
     }
 
-    scheduler.Record([=](vk::CommandBuffer cmdbuf) {
+    // Only a full opaque first quad overwrites the background unconditionally.
+    const auto& screen = layout.screen;
+    const bool covered = !configs.empty() && configs.front().blending == Tegra::BlendMode::Opaque &&
+                         screen.left == 0 && screen.top == 0 && screen.right == layout.width &&
+                         screen.bottom == layout.height && layout.width == extent.width &&
+                         layout.height == extent.height;
+    scheduler.Record([=, draws = std::move(draws)](vk::CommandBuffer cmdbuf) {
         const f32 bg_red = Settings::values.bg_red.GetValue() / 255.0f;
         const f32 bg_green = Settings::values.bg_green.GetValue() / 255.0f;
         const f32 bg_blue = Settings::values.bg_blue.GetValue() / 255.0f;
@@ -90,14 +100,16 @@ void WindowAdaptPass::Draw(const Device& device, RasterizerVulkan& rasterizer, S
         };
 
         BeginRenderPass(cmdbuf, renderpass, host_framebuffer, render_area);
-        cmdbuf.ClearAttachments({clear_attachment}, {clear_rect});
+        if (!covered) {
+            cmdbuf.ClearAttachments({clear_attachment}, {clear_rect});
+        }
 
-        for (size_t i = 0; i < layer_count; i++) {
-            cmdbuf.BindPipeline(VK_PIPELINE_BIND_POINT_GRAPHICS, graphics_pipelines[i]);
+        for (const auto& draw : draws) {
+            cmdbuf.BindPipeline(VK_PIPELINE_BIND_POINT_GRAPHICS, draw.pipeline);
             cmdbuf.PushConstants(graphics_pipeline_layout, VK_SHADER_STAGE_VERTEX_BIT,
-                                 push_constants[i]);
+                                 draw.constants);
             cmdbuf.BindDescriptorSets(VK_PIPELINE_BIND_POINT_GRAPHICS, graphics_pipeline_layout, 0,
-                                      descriptor_sets[i], {});
+                                      draw.descriptor, {});
             cmdbuf.Draw(4, 1, 0, 0);
         }
 

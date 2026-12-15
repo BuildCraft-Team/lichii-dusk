@@ -2751,13 +2751,37 @@ bool TextureCache<P>::ColorTargetWrittenBeforeThisFrame(u32 index) noexcept {
 template <class P>
 ImageViewId TextureCache<P>::VisitImageView(u32 index, bool compute) {
     auto& table = compute ? channel_state->compute_image_table : channel_state->graphics_image_table;
-    index = Tegra::Texture::TextureHeaderIndex(
-        index, table.current_limit,
-        Tegra::Texture::UsesHeaderByteOffsetHandles(gpu_memory->UsesNativeTiling(),
-                                                   Settings::GetCurrentProgramID()));
-    if (!table.ContainsIndex(index)) {
+    if (index > table.current_limit) [[unlikely]] {
+        index = Tegra::Texture::TextureHeaderIndex(
+            index, table.current_limit,
+            Tegra::Texture::UsesHeaderByteOffsetHandles(gpu_memory->UsesNativeTiling(),
+                                                       Settings::GetCurrentProgramID()));
+    }
+    if (!table.ContainsIndex(index)) [[unlikely]] {
         LOG_TRACE(HW_GPU, "Invalid image view index={}", index);
         return NULL_IMAGE_VIEW_ID;
+    }
+    if (!table.ReadIfChanged(*gpu_memory, index)) [[likely]] {
+        const auto id = table.bound_ids[index];
+        if (!id || id == NULL_IMAGE_VIEW_ID) [[unlikely]] {
+            return id;
+        }
+        const auto& view = slot_image_views[id];
+        const ImageId image_id = view.image_id;
+        if (image_id) [[likely]] {
+            const Image& image = slot_images[image_id];
+            if (image.info.maxwell_gob_layout && gpu_memory->UsesNativeTiling() &&
+                (!image.overlapping_images.empty() || !async_overlap_downloads.empty()) &&
+                !GobViewBytesReady(image.cpu_addr, image.guest_size_bytes)) [[unlikely]] {
+                return NULL_IMAGE_VIEW_ID;
+            }
+            if (!view.IsBuffer() &&
+                (prepare_log != nullptr || True(image.flags & ImageFlagBits::CpuModified) ||
+                 !image.aliased_images.empty() || image.last_lru_tick != frame_tick)) [[unlikely]] {
+                PrepareImage(image_id, false, false);
+            }
+        }
+        return id;
     }
     const auto prepare_sampled = [&](ImageViewId view_id) {
         if (!PreparesImage(slot_image_views, view_id)) [[unlikely]] {
@@ -2786,58 +2810,47 @@ ImageViewId TextureCache<P>::VisitImageView(u32 index, bool compute) {
                (image.overlapping_images.empty() && async_overlap_downloads.empty()) ||
                GobViewBytesReady(image.cpu_addr, image.guest_size_bytes);
     };
-    if (table.ReadIfChanged(*gpu_memory, index)) [[unlikely]] {
-        const auto& descriptor = table.descriptors[index];
-        if (IsValidEntry(*gpu_memory, descriptor)) {
-            const auto [pair, is_new_tc] = channel_state->image_views.try_emplace(descriptor);
-            if (is_new_tc) {
-                const auto failed_images = [&]() -> u32 {
-                    if constexpr (requires { runtime.FailedImages(); }) {
-                        return runtime.FailedImages();
-                    } else {
-                        return 0;
-                    }
-                };
-                const u32 failed_before = failed_images();
-                bool retry = false;
-                pair->second = CreateImageView(descriptor, retry);
-                if (retry) {
-                    channel_state->image_views.erase(pair);
-                    table.bound_ids[index] = NULL_IMAGE_VIEW_ID;
-                    table.Retry(index);
-                    return NULL_IMAGE_VIEW_ID;
+    const auto& descriptor = table.descriptors[index];
+    if (IsValidEntry(*gpu_memory, descriptor)) {
+        const auto [pair, is_new_tc] = channel_state->image_views.try_emplace(descriptor);
+        if (is_new_tc) {
+            const auto failed_images = [&]() -> u32 {
+                if constexpr (requires { runtime.FailedImages(); }) {
+                    return runtime.FailedImages();
+                } else {
+                    return 0;
                 }
-                if (pair->second == NULL_IMAGE_VIEW_ID && failed_images() != failed_before) {
-                    // No memory for its image: TickFrame invalidates the table after collecting,
-                    // and the descriptor's next read makes the image again.
-                    channel_state->image_views.erase(pair);
-                    table.bound_ids[index] = NULL_IMAGE_VIEW_ID;
-                    return NULL_IMAGE_VIEW_ID;
-                }
-                if (pair->second != NULL_IMAGE_VIEW_ID) {
-                    image_view_descriptors[pair->second].emplace_back(current_channel_id,
-                                                                      descriptor);
-                }
-            }
-            if (!is_new_tc && !bytes_ready(pair->second)) {
-                table.bound_ids[index] = pair->second;
+            };
+            const u32 failed_before = failed_images();
+            bool retry = false;
+            pair->second = CreateImageView(descriptor, retry);
+            if (retry) {
+                channel_state->image_views.erase(pair);
+                table.bound_ids[index] = NULL_IMAGE_VIEW_ID;
+                table.Retry(index);
                 return NULL_IMAGE_VIEW_ID;
             }
-            prepare_sampled(pair->second);
-            table.bound_ids[index] = pair->second;
-            return pair->second;
+            if (pair->second == NULL_IMAGE_VIEW_ID && failed_images() != failed_before) {
+                // No memory for its image: TickFrame invalidates the table after collecting,
+                // and the descriptor's next read makes the image again.
+                channel_state->image_views.erase(pair);
+                table.bound_ids[index] = NULL_IMAGE_VIEW_ID;
+                return NULL_IMAGE_VIEW_ID;
+            }
+            if (pair->second != NULL_IMAGE_VIEW_ID) {
+                image_view_descriptors[pair->second].emplace_back(current_channel_id, descriptor);
+            }
         }
-        table.bound_ids[index] = NULL_IMAGE_VIEW_ID;
-        return NULL_IMAGE_VIEW_ID;
+        if (!is_new_tc && !bytes_ready(pair->second)) {
+            table.bound_ids[index] = pair->second;
+            return NULL_IMAGE_VIEW_ID;
+        }
+        prepare_sampled(pair->second);
+        table.bound_ids[index] = pair->second;
+        return pair->second;
     }
-    const auto id = table.bound_ids[index];
-    if (!bytes_ready(id)) {
-        return NULL_IMAGE_VIEW_ID;
-    }
-    if (id != NULL_IMAGE_VIEW_ID) {
-        prepare_sampled(id);
-    }
-    return id;
+    table.bound_ids[index] = NULL_IMAGE_VIEW_ID;
+    return NULL_IMAGE_VIEW_ID;
 }
 
 template <class P>

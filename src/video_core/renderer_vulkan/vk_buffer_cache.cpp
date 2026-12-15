@@ -123,6 +123,20 @@ vk::Buffer CreateBuffer(const Device& device, const MemoryAllocator& memory_allo
 template <size_t N>
 [[nodiscard]] std::optional<std::pair<u64, u64>> InsertMergedRange(
     std::array<std::pair<u64, u64>, N>& ranges, u32& count, u64 begin, u64 end) noexcept {
+    // Streaming geometry usually extends the tail or starts the next range.
+    if (count == 0 || ranges[count - 1].second < begin) {
+        if (count == N) {
+            return std::nullopt;
+        }
+        ranges[count++] = {begin, end};
+        return ranges[count - 1];
+    }
+    auto& tail = ranges[count - 1];
+    if (begin >= tail.first) {
+        tail.second = (std::max)(tail.second, end);
+        return tail;
+    }
+
     // Binary search for the first entry with ranges[lo].second >= begin.
     u32 lo = 0;
     u32 search_hi = count;
@@ -267,6 +281,8 @@ void Buffer::MarkUsageSlow(u64 offset, u64 size, u64 current_tick) noexcept {
         num_small_ranges = 0;
         last_mark_begin = 0;
         last_mark_end = 0;
+        prev_mark_begin = 0;
+        prev_mark_end = 0;
         if (tracker_dirty) {
             tracker.Reset();
             tracker_dirty = false;
@@ -280,11 +296,20 @@ void Buffer::MarkUsageSlow(u64 offset, u64 size, u64 current_tick) noexcept {
         return;
     }
 
+    const auto record_mru = [this](u64 begin_range, u64 end_range) noexcept {
+        if (last_mark_end > last_mark_begin &&
+            (last_mark_begin != begin_range || last_mark_end != end_range)) {
+            prev_mark_begin = last_mark_begin;
+            prev_mark_end = last_mark_end;
+        }
+        last_mark_begin = begin_range;
+        last_mark_end = end_range;
+    };
+
     // Fast path: already covered by an existing large range (e.g., 984 MiB heap SSBO).
     for (u32 i = 0; i < num_large_ranges; ++i) {
         if (large_ranges[i].first <= offset && end <= large_ranges[i].second) {
-            last_mark_begin = large_ranges[i].first;
-            last_mark_end = large_ranges[i].second;
+            record_mru(large_ranges[i].first, large_ranges[i].second);
             return;
         }
     }
@@ -293,16 +318,14 @@ void Buffer::MarkUsageSlow(u64 offset, u64 size, u64 current_tick) noexcept {
     // UsageTracker::pages (eliminating multi-megabyte fills and resets on 1 GiB ring buffers).
     if (end - offset >= LARGE_RANGE_THRESHOLD) {
         if (const auto merged = InsertMergedRange(large_ranges, num_large_ranges, offset, end)) {
-            last_mark_begin = merged->first;
-            last_mark_end = merged->second;
+            record_mru(merged->first, merged->second);
             PruneCoveredRanges(small_ranges, num_small_ranges, merged->first, merged->second);
             return;
         }
         tracker.Track(offset, size);
         tracker_dirty = true;
         if (end <= SizeBytes()) {
-            last_mark_begin = offset;
-            last_mark_end = end;
+            record_mru(offset, end);
         }
         return;
     }
@@ -310,8 +333,7 @@ void Buffer::MarkUsageSlow(u64 offset, u64 size, u64 current_tick) noexcept {
     // Track up to 64 disjoint small ranges inline so tracker_dirty stays false and
     // UsageTracker::Reset() avoids clearing wide page spans on large buffers.
     if (const auto merged = InsertMergedRange(small_ranges, num_small_ranges, offset, end)) {
-        last_mark_begin = merged->first;
-        last_mark_end = merged->second;
+        record_mru(merged->first, merged->second);
         return;
     }
 
@@ -319,8 +341,7 @@ void Buffer::MarkUsageSlow(u64 offset, u64 size, u64 current_tick) noexcept {
     tracker.Track(offset, size);
     tracker_dirty = true;
     if (end <= SizeBytes()) {
-        last_mark_begin = offset;
-        last_mark_end = end;
+        record_mru(offset, end);
     }
     last_usage_tick = arena->Now();
 }

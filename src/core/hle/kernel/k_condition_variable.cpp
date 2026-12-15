@@ -303,8 +303,24 @@ bool KConditionVariable::SignalToAddressInJit(KernelCore& kernel, KThread* owner
     }
 
     KProcess& cur_process = *owner_thread->GetOwnerProcess();
+    u32* const cell_ptr = TryGetPlainMemoryU32(cur_process, raw_addr);
     auto& lock = kernel.GlobalSchedulerContext().SchedulerLock();
-    lock.Lock(owner_thread);
+    if (cell_ptr != nullptr) [[likely]] {
+        lock.LockRaw();
+        if (!owner_thread->HasAnyWaiter()) [[likely]] {
+#if !defined(__x86_64__) && !defined(_M_X64)
+            std::atomic_thread_fence(std::memory_order_seq_cst);
+#endif
+            std::atomic_ref<u32>{*cell_ptr}.store(0, std::memory_order_release);
+            lock.UnlockRaw();
+            out_result = ResultSuccess;
+            out_needs_resched = cur_scheduler->NeedsScheduling();
+            return true;
+        }
+        lock.PromoteRaw(owner_thread);
+    } else {
+        lock.Lock(owner_thread);
+    }
 
     // Remove waiter thread.
     bool has_waiters{};
@@ -326,9 +342,9 @@ bool KConditionVariable::SignalToAddressInJit(KernelCore& kernel, KThread* owner
 
     // Write the value to userspace.
     Result result{ResultSuccess};
-    if (WriteToUserFast(cur_process, addr, next_value)) {
-        result = ResultSuccess;
-    } else {
+    if (cell_ptr != nullptr) [[likely]] {
+        std::atomic_ref<u32>{*cell_ptr}.store(next_value, std::memory_order_release);
+    } else if (!WriteToUserFast(cur_process, addr, next_value)) {
         result = ResultInvalidCurrentMemory;
     }
 
@@ -511,10 +527,49 @@ bool KConditionVariable::SignalInJit(KernelCore& kernel, KThread* cur_thread,
     cv_key = Common::AlignDown(cv_key, sizeof(u32));
 
     KProcess& cur_process = *cur_thread->GetOwnerProcess();
+    u32* const cv_cell = TryGetPlainMemoryU32(cur_process, cv_key);
     auto& lock = kernel.GlobalSchedulerContext().SchedulerLock();
+    auto& bucket = m_buckets[BucketIndex(cv_key)];
+    if (cv_cell != nullptr) [[likely]] {
+        lock.LockRaw();
+        auto it = bucket.empty() ? bucket.end() : bucket.nfind_key({cv_key, -1});
+        if (it == bucket.end() || it->GetConditionVariableKey() != cv_key) [[likely]] {
+            std::atomic_ref<u32> cell{*cv_cell};
+            if (cell.load(std::memory_order_relaxed) != 0) {
+                cell.store(0, std::memory_order_release);
+            }
+            lock.UnlockRaw();
+            out_needs_resched = cur_scheduler->NeedsScheduling();
+            return true;
+        }
+        lock.PromoteRaw(cur_thread);
+        s32 num_waiters{};
+        u64 last_lock_addr = 0;
+        u32* last_lock_cell = nullptr;
+        while ((it != bucket.end()) && (count <= 0 || num_waiters < count) &&
+               (it->GetConditionVariableKey() == cv_key)) {
+            KThread* target_thread = std::addressof(*it);
+
+            it = bucket.erase(it);
+            target_thread->ClearConditionVariable();
+
+            this->SignalImpl(kernel, cur_process, cur_thread, target_thread, last_lock_addr,
+                             last_lock_cell);
+
+            ++num_waiters;
+        }
+        if (it == bucket.end() || it->GetConditionVariableKey() != cv_key) {
+            std::atomic_ref<u32> cell{*cv_cell};
+            if (cell.load(std::memory_order_relaxed) != 0) {
+                cell.store(0, std::memory_order_release);
+            }
+        }
+        out_needs_resched = lock.UnlockInJit(cur_thread, cur_scheduler);
+        return true;
+    }
+
     lock.Lock(cur_thread);
 
-    auto& bucket = m_buckets[BucketIndex(cv_key)];
     s32 num_waiters{};
     auto it = bucket.end();
     u64 last_lock_addr = 0;

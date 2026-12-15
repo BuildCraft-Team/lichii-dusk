@@ -1811,6 +1811,35 @@ TEST_CASE("Split macro DMA reads wait only for the queued work that can write th
         CHECK(Access::WritesTarget(split, f.memory, other, 0x18) == Access::End(split));
     }
 
+    {
+        // A large unaligned write crosses two 64 KiB boundaries. Its aliases must see both
+        // ends, and a later write with a hole must leave the middle granule alone.
+        constexpr GPUVAddr linear = 0x400000;
+        constexpr GPUVAddr sparse = 0x500000;
+        constexpr DAddr device = 0x80000;
+        f.memory.Map(linear, device, 0x40000, Tegra::PTEKind::PITCH, false);
+        f.memory.Map(sparse, device, 0x10000, Tegra::PTEKind::PITCH, false);
+        f.memory.Map(sparse + 0x20000, device + 0x20000, 0x10000, Tegra::PTEKind::PITCH, false);
+        auto split = std::make_unique<VideoCommon::GpuSplit>();
+        Access::Initialize(*split, f.system);
+        const auto target = [&](GPUVAddr addr) {
+            return Access::WritesTarget(*split, f.memory, addr, sizeof(u32));
+        };
+        split->Defer([] {}, 0, Writes::Noted);
+        split->NoteWrite(f.memory, linear + 0xfffc, 0x10008);
+        const u64 first = Access::End(*split);
+        CHECK(target(sparse + 0xfffc) == first);
+        CHECK(target(linear + 0x10000) == first);
+        CHECK(target(sparse + 0x20000) == first);
+        CHECK(target(linear + 0x30000) == 0);
+        split->Defer([] {}, 0, Writes::Noted);
+        split->NoteWrite(f.memory, sparse, 0x30000);
+        CHECK(target(linear) == Access::End(*split));
+        CHECK(target(linear + 0x10000) == first);
+        CHECK(target(linear + 0x20000) == Access::End(*split));
+        CHECK(target(linear + 0x30000) == 0);
+    }
+
     // The 3D engine's front, against a running back: macro 0 reads one word with
     // MME_DMA_READ_FIFOED at the address in its first two parameters and sends it to a scratch
     // register (the load after the read takes the word). It also clears a data RAM word, which
@@ -2670,12 +2699,16 @@ TEST_CASE("Split front passes equal and mask acquires only on what their word se
     CHECK(acquire(Equal, 5));
     CHECK(acquire(Mask, 4));
     drains(0);
-    // Not met by what the word settles at: it drains as before and waits. A poll passes once
-    // memory meets it, without a drain.
+    // Settled mismatches still register the waiter, but do not force another full drain per poll.
     const u64 operations = stats.drain_operation.load();
+    const u64 not_met = stats.trigger_not_met.load();
     CHECK_FALSE(acquire(Equal, 6));
-    CHECK(stats.drain_operation.load() == operations + 1);
+    CHECK(stats.drain_operation.load() == operations);
+    CHECK(stats.trigger_not_met.load() == not_met + 1);
     drains(1);
+    CHECK_FALSE(dma_pusher.puller.ResumeAcquire(dma_pusher));
+    CHECK(stats.drain_operation.load() == operations);
+    drained = stats.drained.load(); // A preempted test can reach the periodic drain.
     f.memory.Write<u32>(word, 6);
     CHECK(dma_pusher.puller.ResumeAcquire(dma_pusher));
     drains(0);

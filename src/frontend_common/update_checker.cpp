@@ -166,8 +166,8 @@ std::optional<DuskVersion> ParseDuskVersion(std::string_view text) {
     if (dot == std::string_view::npos) {
         return DuskVersion{.major = *major};
     }
-    // N, N.M or N.M.P with 1-3 digits and no leading zeros, and N.0 is spelled N, so each version
-    // has one tag (N.0.P is allowed: a fix of N).
+    // N, N.M or N.M.P with 1-3 digits and no leading zeros; trailing zeros (e.g. 4.0, 4.6.0)
+    // normalize to the same DuskVersion value as 4 / 4.6.
     const auto rest = text.substr(dot + 1);
     const auto dot2 = rest.find('.');
     const std::string_view minor_text = rest.substr(0, dot2);
@@ -179,14 +179,11 @@ std::optional<DuskVersion> ParseDuskVersion(std::string_view text) {
         return std::nullopt;
     }
     if (dot2 == std::string_view::npos) {
-        if (*minor == 0) {
-            return std::nullopt;
-        }
         return DuskVersion{.major = *major, .minor = *minor};
     }
     const std::string_view patch_text = rest.substr(dot2 + 1);
     const auto patch = ParseNumber(patch_text);
-    if (!plain(patch_text) || !patch || *patch == 0) {
+    if (!plain(patch_text) || !patch) {
         return std::nullopt;
     }
     return DuskVersion{.major = *major, .minor = *minor, .patch = *patch};

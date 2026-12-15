@@ -250,6 +250,7 @@ public:
                      "error {}, {} MiB of commit free. Enlarge the page file or set "
                      "EDEN_SEC_RESERVE=0",
                      what, len >> 10, attempts, error, status.ullAvailPageFile >> 20);
+        SetLastError(error);
         return false;
     }
 
@@ -660,14 +661,26 @@ private:
                 UNREACHABLE_MSG("Failed to query protection at {:#x}, error {}", offset,
                                 GetLastError());
             }
-            if (info.State != MEM_COMMIT || info.Protect == 0) {
-                UNREACHABLE_MSG("Expected committed pages at {:#x}, got state {:#x}, protection {:#x}",
-                                offset, info.State, info.Protect);
-            }
             const size_t region_end =
                 static_cast<size_t>(static_cast<u8*>(info.BaseAddress) - virtual_base) +
                 info.RegionSize;
             const size_t run_end = (std::min)(region_end, end);
+            if (info.State != MEM_COMMIT) {
+                if (sec_reserve) {
+                    LOG_WARNING(HW_Memory,
+                                "Skipping uncommitted pages at {:#x} (size {:#x}) in split unmap "
+                                "(state {:#x}, protection {:#x})",
+                                offset, run_end - offset, info.State, info.Protect);
+                    offset = run_end;
+                    continue;
+                }
+                UNREACHABLE_MSG("Expected committed pages at {:#x}, got state {:#x}, protection {:#x}",
+                                offset, info.State, info.Protect);
+            }
+            if (info.Protect == 0) {
+                UNREACHABLE_MSG("Expected committed pages at {:#x}, got state {:#x}, protection {:#x}",
+                                offset, info.State, info.Protect);
+            }
             if (info.Protect != PAGE_READWRITE) {
                 kept_protections.push_back({offset, run_end - offset, info.Protect});
             }
@@ -693,7 +706,9 @@ private:
 
     bool MapView(size_t virtual_offset, size_t host_offset, size_t length) {
         if (sec_reserve) {
-            EnsureCommitted(host_offset, length);
+            if (!EnsureCommitted(host_offset, length)) {
+                return false;
+            }
         }
         if (!pfn_MapViewOfFile3(backing_handle, process, virtual_base + virtual_offset, host_offset,
                                 length, MEM_REPLACE_PLACEHOLDER, PAGE_READWRITE, nullptr, 0)) {
@@ -703,7 +718,16 @@ private:
         if (sec_reserve) {
             // Mark the newly mapped view's VAD PTEs committed so VirtualProtect succeeds without
             // ERROR_INVALID_ADDRESS; Windows shares section commit with the backing prototype PTEs.
-            CommitWithRetry(virtual_base + virtual_offset, length, true, "mapped view");
+            if (!CommitWithRetry(virtual_base + virtual_offset, length, true, "mapped view")) {
+                const DWORD err = GetLastError();
+                if (!pfn_UnmapViewOfFile2(process, virtual_base + virtual_offset,
+                                          MEM_PRESERVE_PLACEHOLDER)) {
+                    LOG_CRITICAL(HW_Memory,
+                                 "Failed to unmap placeholder after mapped view commit failure");
+                }
+                SetLastError(err);
+                return false;
+            }
         }
         return true;
     }
@@ -1001,8 +1025,8 @@ public:
             LOG_WARNING(Common_Memory, "Using private mappings instead of shared ones");
             backing_base = static_cast<u8*>(mmap(nullptr, backing_size, PROT_READ | PROT_WRITE, MAP_ANONYMOUS | MAP_PRIVATE | MAP_NOCORE, -1, 0));
             if (fd > 0) {
-                fd = -1;
                 close(fd);
+                fd = -1;
             }
 #endif
         } else {

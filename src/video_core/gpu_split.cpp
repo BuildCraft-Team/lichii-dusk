@@ -3,11 +3,16 @@
 
 #include <algorithm>
 #include <atomic>
+#include <bit>
 #include <chrono>
 #include <cstdlib>
 #include <optional>
 #include <thread>
 #include <utility>
+
+#if defined(__SSE2__)
+#include <immintrin.h>
+#endif
 
 #ifdef _MSC_VER
 #include <intrin.h>
@@ -963,6 +968,14 @@ void GpuSplit::NoteWriteAt(const Tegra::MemoryManager& memory, GPUVAddr address,
         return;
     }
     if (size > MaxNotedBytes) {
+        // A contiguous upload may cover thousands of 4 KiB pages. Each 64 KiB granule
+        // needs this position only once. Keep the page walk for holes and aliases.
+        const auto run = memory.ResolveStorageRange(address, size);
+        if (run.mapped && run.continuous_size == size &&
+            ((run.device_addr + size - 1) >> Tegra::MaxwellDeviceMemoryManager::AS_BITS) == 0) {
+            NoteCoarseDeviceWriteAt(run.device_addr, size, position);
+            return;
+        }
         ForEachDeviceRange(memory, address, size, [this, position](DAddr device, u64 bytes) {
             NoteCoarseDeviceWriteAt(device, bytes, position);
         });
@@ -987,6 +1000,22 @@ void GpuSplit::NoteSemaphoreRelease(const Tegra::MemoryManager& memory, GPUVAddr
 
 void GpuSplit::NoteSetWrite(WriteSet& set, u64 granule, u64 position) {
     const u32 tag = static_cast<u32>(granule);
+#if defined(__SSE2__)
+    static_assert(WriteWays == 4);
+    const __m128i tags = _mm_loadu_si128(reinterpret_cast<const __m128i*>(set.granules.data()));
+    const __m128i cmp = _mm_cmpeq_epi32(tags, _mm_set1_epi32(static_cast<int>(tag)));
+    const int mask = _mm_movemask_ps(_mm_castsi128_ps(cmp));
+    if (mask != 0) [[likely]] {
+        const size_t way = static_cast<size_t>(std::countr_zero(static_cast<unsigned>(mask)));
+        if (position > set.positions[way]) {
+            set.positions[way] = position;
+        }
+        return;
+    }
+    const size_t oldest01 = set.positions[1] < set.positions[0] ? 1 : 0;
+    const size_t oldest23 = set.positions[3] < set.positions[2] ? 3 : 2;
+    const size_t oldest = set.positions[oldest23] < set.positions[oldest01] ? oldest23 : oldest01;
+#else
     size_t oldest = 0;
     for (size_t way = 0; way < WriteWays; ++way) {
         if (set.granules[way] == tag) {
@@ -997,37 +1026,59 @@ void GpuSplit::NoteSetWrite(WriteSet& set, u64 granule, u64 position) {
             oldest = way;
         }
     }
+#endif
     // The granule's earlier writes, if any, are among the evicted ones.
     const u64 granule_before = set.evicted;
-    set.evicted = std::max(set.evicted, set.positions[oldest]);
+    set.evicted = (std::max)(set.evicted, set.positions[oldest]);
     set.granules[oldest] = tag;
-    set.positions[oldest] = std::max(position, granule_before);
+    set.positions[oldest] = (std::max)(position, granule_before);
 }
 
 u64 GpuSplit::SetTarget(const WriteSet& set, u64 granule) {
     const u32 tag = static_cast<u32>(granule);
+#if defined(__SSE2__)
+    static_assert(WriteWays == 4);
+    const __m128i tags = _mm_loadu_si128(reinterpret_cast<const __m128i*>(set.granules.data()));
+    const __m128i cmp = _mm_cmpeq_epi32(tags, _mm_set1_epi32(static_cast<int>(tag)));
+    const int mask = _mm_movemask_ps(_mm_castsi128_ps(cmp));
+    if (mask != 0) [[likely]] {
+        return set.positions[static_cast<size_t>(std::countr_zero(static_cast<unsigned>(mask)))];
+    }
+    return set.evicted;
+#else
     for (size_t way = 0; way < WriteWays; ++way) {
         if (set.granules[way] == tag) {
             return set.positions[way];
         }
     }
     return set.evicted;
+#endif
 }
 
 void GpuSplit::NoteDeviceWriteAt(DAddr address, u64 size, u64 position) {
+    const u64 first = address >> WriteGranuleBits;
     const u64 last = (address + size - 1) >> WriteGranuleBits;
-    for (u64 granule = address >> WriteGranuleBits; granule <= last; ++granule) {
-        NoteSetWrite(write_sets[WriteSlot(granule)], granule, position);
+    if (first == last) [[likely]] {
+        NoteSetWrite(write_sets[WriteSlot(first)], first, position);
+    } else {
+        for (u64 granule = first; granule <= last; ++granule) {
+            NoteSetWrite(write_sets[WriteSlot(granule)], granule, position);
+        }
     }
-    last_noted_write = std::max(last_noted_write, position);
+    last_noted_write = (std::max)(last_noted_write, position);
 }
 
 void GpuSplit::NoteCoarseDeviceWriteAt(DAddr address, u64 size, u64 position) {
+    const u64 first = address >> CoarseGranuleBits;
     const u64 last = (address + size - 1) >> CoarseGranuleBits;
-    for (u64 granule = address >> CoarseGranuleBits; granule <= last; ++granule) {
-        NoteSetWrite(coarse_sets[CoarseSlot(granule)], granule, position);
+    if (first == last) [[likely]] {
+        NoteSetWrite(coarse_sets[CoarseSlot(first)], first, position);
+    } else {
+        for (u64 granule = first; granule <= last; ++granule) {
+            NoteSetWrite(coarse_sets[CoarseSlot(granule)], granule, position);
+        }
     }
-    last_noted_write = std::max(last_noted_write, position);
+    last_noted_write = (std::max)(last_noted_write, position);
 }
 
 u64 GpuSplit::WritesTarget(const Tegra::MemoryManager& memory, GPUVAddr address, u64 size) const {
@@ -2211,7 +2262,9 @@ void GpuSplit::BackLoop(std::stop_token stop_token) {
         }
         u64 last_store = read_position;
         // Before any entry runs, so a front that sees these entries consumed also sees this.
-        back_quiet.store(false, std::memory_order_seq_cst);
+        if (back_quiet.load(std::memory_order_relaxed)) {
+            back_quiet.store(false, std::memory_order_seq_cst);
+        }
         while (read_position != available) {
             const size_t index = read_position & RingMask;
             // A draw packet records beside every entry: the scheduler joins it (JoinRender).

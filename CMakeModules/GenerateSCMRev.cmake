@@ -14,7 +14,7 @@ endfunction()
 get_timestamp(BUILD_DATE)
 
 # Lichii for The Duskbloods releases are numbered v4, v4.1, v4.1.1...: dist/dusk_version.txt holds
-# the number the updater parses (N, N.M or N.M.P; N.0 is spelled N).
+# the number the updater parses (N, N.M or N.M.P; trailing zeros like 4.6.0 normalize to 4.6).
 set(DUSK_VERSION "")
 set(DUSK_VERSION_FILE "${CMAKE_SOURCE_DIR}/dist/dusk_version.txt")
 if (EXISTS "${DUSK_VERSION_FILE}" AND NOT LICHII_BUILD_TAG MATCHES "^build-[0-9]+$")

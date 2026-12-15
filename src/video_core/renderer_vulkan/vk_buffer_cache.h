@@ -105,9 +105,30 @@ public:
 #endif
     void MarkUsage(u64 offset, u64 size, u64 current_tick) noexcept {
         const u64 end = size > (~u64{0} - offset) ? ~u64{0} : offset + size;
-        if (usage_tick == current_tick &&
-            (size == 0 || (offset >= last_mark_begin && end <= last_mark_end))) [[likely]] {
-            return;
+        if (usage_tick == current_tick) [[likely]] {
+            if (size == 0 || (offset >= last_mark_begin && end <= last_mark_end)) [[likely]] {
+                return;
+            }
+            if (offset >= prev_mark_begin && end <= prev_mark_end) [[likely]] {
+                std::swap(last_mark_begin, prev_mark_begin);
+                std::swap(last_mark_end, prev_mark_end);
+                return;
+            }
+            if (num_small_ranges != 0) [[likely]] {
+                auto& tail = small_ranges[num_small_ranges - 1];
+                if (offset >= tail.first && offset <= tail.second) {
+                    if (end > tail.second) {
+                        tail.second = end;
+                    }
+                    if (last_mark_begin != tail.first) {
+                        prev_mark_begin = last_mark_begin;
+                        prev_mark_end = last_mark_end;
+                    }
+                    last_mark_begin = tail.first;
+                    last_mark_end = tail.second;
+                    return;
+                }
+            }
         }
         MarkUsageSlow(offset, size, current_tick);
     }
@@ -120,6 +141,8 @@ public:
         usage_tick = 0;
         last_mark_begin = 0;
         last_mark_end = 0;
+        prev_mark_begin = 0;
+        prev_mark_end = 0;
         num_large_ranges = 0;
         num_small_ranges = 0;
         if (!per_tick_usage || tracker_dirty) {
@@ -171,6 +194,8 @@ private:
 
     // Cold fields below:
     u32 num_small_ranges{};
+    u64 prev_mark_begin{};
+    u64 prev_mark_end{};
     const Device* device{};
     BufferCacheRuntime* runtime{};
     const BufferArena* arena{};

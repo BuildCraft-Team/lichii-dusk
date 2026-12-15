@@ -129,6 +129,10 @@ bool IsSrgb(VkFormat format) {
 struct FlyHighFrameGen::Worker {
     struct Engine {
         const VideoCore::FrameGen::FlyHighLibrary& fh = RequireLibrary();
+        // Declared before FlyHigh handles and released only after DropInterop() and
+        // fh_*_destroy() finish so exported host Vulkan memory/buffers/semaphores outlive
+        // FlyHigh's imported handles even if teardown times out on a detached worker.
+        std::shared_ptr<Interop> host_interop;
         FhEngine* engine{};
         FhModel* model{};
         FhStream* stream{};
@@ -154,6 +158,7 @@ struct FlyHighFrameGen::Worker {
             if (engine) {
                 fh.fh_engine_destroy(engine);
             }
+            host_interop.reset();
         }
 
         void Check(int result, const char* call) const {
@@ -197,17 +202,23 @@ struct FlyHighFrameGen::Worker {
 
     std::mutex mutex;
     std::condition_variable ready;
+    std::condition_variable finished_cv;
     std::packaged_task<void(Engine&)> pending;
     bool stopped{};
-    bool owns_slot{};
+    bool finished{};
+    std::atomic_bool owns_slot{};
     /// A frame's job that missed its deadline: the engine is busy until it ends (presenter only).
     std::future<Outcome> late;
     inline static std::atomic_uint running{};
 
-    ~Worker() {
-        if (owns_slot) {
+    void ReleaseSlot() noexcept {
+        if (owns_slot.exchange(false, std::memory_order_acq_rel)) {
             running.fetch_sub(1, std::memory_order_relaxed);
         }
+    }
+
+    ~Worker() {
+        ReleaseSlot();
     }
 
     static std::shared_ptr<Worker> Start() {
@@ -217,8 +228,18 @@ struct FlyHighFrameGen::Worker {
             running.fetch_sub(1, std::memory_order_relaxed);
             Fail("two FlyHigh workers are still running");
         }
-        worker->owns_slot = true;
+        worker->owns_slot.store(true, std::memory_order_release);
         std::thread([worker] {
+            // Runs after `engine` is destroyed (DropInterop + fh_stream/model/engine_destroy +
+            // host_interop.reset()), freeing the worker slot and unblocking StopAndWait.
+            SCOPE_EXIT {
+                worker->ReleaseSlot();
+                {
+                    std::scoped_lock lock{worker->mutex};
+                    worker->finished = true;
+                }
+                worker->finished_cv.notify_all();
+            };
             Engine engine;
             for (;;) {
                 std::packaged_task<void(Engine&)> job;
@@ -260,11 +281,26 @@ struct FlyHighFrameGen::Worker {
     }
 
     void Stop() {
+        std::packaged_task<void(Engine&)> dropped;
         {
             std::scoped_lock lock{mutex};
             stopped = true;
+            dropped = std::move(pending);
         }
         ready.notify_one();
+    }
+
+    bool StopAndWait(std::chrono::steady_clock::duration timeout) {
+        const auto deadline = std::chrono::steady_clock::now() + timeout;
+        std::packaged_task<void(Engine&)> dropped;
+        std::unique_lock lock{mutex};
+        stopped = true;
+        dropped = std::move(pending);
+        ready.notify_one();
+        lock.unlock();
+        dropped = {};
+        lock.lock();
+        return finished_cv.wait_until(lock, deadline, [&] { return finished; });
     }
 };
 
@@ -288,15 +324,57 @@ struct FlyHighFrameGen::Interop {
         bool input_external{};
     };
 
+    std::shared_ptr<DeviceLifetime> device_lifetime;
     u32 pitch{};
     u32 family{};
     size_t cursor{};
     size_t active_slot{};
     std::array<Slot, INTEROP_SLOTS> slots;
+
+    ~Interop() {
+        const auto teardown_slot = [](Slot& slot, bool device_alive) {
+            if (device_alive) {
+                for (vk::Semaphore& sem : slot.outputs_ready) {
+                    sem.reset();
+                }
+                slot.input_ready.reset();
+                for (RawBuffer& buf : slot.buffers) {
+                    buf.reset();
+                }
+                for (vk::DeviceMemory& mem : slot.memory) {
+                    mem.reset();
+                }
+            } else {
+#ifndef __ANDROID__
+                for (vk::Semaphore& sem : slot.outputs_ready) {
+                    (void)sem.release();
+                }
+                (void)slot.input_ready.release();
+                for (RawBuffer& buf : slot.buffers) {
+                    (void)buf.release();
+                }
+                for (vk::DeviceMemory& mem : slot.memory) {
+                    (void)mem.release();
+                }
+#endif
+            }
+        };
+        if (device_lifetime) {
+            std::scoped_lock lock{device_lifetime->mutex};
+            for (Slot& slot : slots) {
+                teardown_slot(slot, device_lifetime->alive);
+            }
+        } else {
+            for (Slot& slot : slots) {
+                teardown_slot(slot, true);
+            }
+        }
+    }
 };
 
 FlyHighFrameGen::FlyHighFrameGen(const Device& device, MemoryAllocator& memory_allocator,
-                                 VkExtent2D extent_, VkFormat format, bool protect_hud)
+                                 VkExtent2D extent_, VkFormat format, bool protect_hud,
+                                 std::shared_ptr<DeviceLifetime> device_lifetime)
     : extent{extent_} {
     if (!VideoCore::FrameGen::FlyHighModelInstalled()) {
         Fail("the FlyHigh model is not installed");
@@ -378,7 +456,7 @@ FlyHighFrameGen::FlyHighFrameGen(const Device& device, MemoryAllocator& memory_a
     try {
         started = worker->Run(std::chrono::steady_clock::now() + START_DEADLINE, init);
         try {
-            StartInterop(device, started.interop, started.uuid);
+            StartInterop(device, started.interop, started.uuid, std::move(device_lifetime));
         } catch (const std::runtime_error& error) {
             skipped = error.what();
         } catch (const vk::Exception& error) {
@@ -388,6 +466,7 @@ FlyHighFrameGen::FlyHighFrameGen(const Device& device, MemoryAllocator& memory_a
             skipped = error.what();
         }
     } catch (...) {
+        interop.reset();
         worker->Stop();
         throw;
     }
@@ -407,8 +486,13 @@ FlyHighFrameGen::FlyHighFrameGen(const Device& device, MemoryAllocator& memory_a
 }
 
 void FlyHighFrameGen::StartInterop(const Device& device, bool engine_interop,
-                                   const std::array<u8, VK_UUID_SIZE>& engine_uuid) {
+                                   const std::array<u8, VK_UUID_SIZE>& engine_uuid,
+                                   std::shared_ptr<DeviceLifetime> device_lifetime) {
 #ifndef _WIN32
+    (void)device;
+    (void)engine_interop;
+    (void)engine_uuid;
+    (void)device_lifetime;
     Fail("it is only wired for Windows");
 #else
     const char* const env = std::getenv("EDEN_NX2_FLYHIGH_INTEROP");
@@ -445,15 +529,24 @@ void FlyHighFrameGen::StartInterop(const Device& device, bool engine_interop,
         Fail("the FlyHigh engine runs on another GPU");
     }
 
-    // NT handles stay ours: closed once FlyHigh imported them (or failed to).
-    std::vector<HANDLE> handles;
-    SCOPE_EXIT {
-        for (const HANDLE handle : handles) {
-            CloseHandle(handle);
+    // NT handles stay owned by this RAII holder until the worker finishes importing (or fails to),
+    // even if worker->Run() hits START_DEADLINE while the worker is still importing.
+    struct Win32Handles {
+        std::vector<HANDLE> list;
+        ~Win32Handles() {
+            Close();
+        }
+        void Close() noexcept {
+            for (const HANDLE handle : list) {
+                CloseHandle(handle);
+            }
+            list.clear();
         }
     };
+    auto handles = std::make_shared<Win32Handles>();
 
-    auto shared = std::make_unique<Interop>();
+    auto shared = std::make_shared<Interop>();
+    shared->device_lifetime = std::move(device_lifetime);
     shared->pitch = fh.fh_vk_row_pitch(extent.width);
     shared->family = device.GetGraphicsFamily();
     const VkDeviceSize size = VkDeviceSize{shared->pitch} * extent.height;
@@ -499,7 +592,7 @@ void FlyHighFrameGen::StartInterop(const Device& device, bool engine_interop,
         };
         HANDLE handle{};
         vk::Check(get_semaphore_handle(*logical, &info, &handle));
-        handles.push_back(handle);
+        handles->list.push_back(handle);
         return reinterpret_cast<intptr_t>(handle);
     };
 
@@ -543,7 +636,7 @@ void FlyHighFrameGen::StartInterop(const Device& device, bool engine_interop,
             });
             vk::Check(dld.vkBindBufferMemory(*logical, buffer, *ring_slot.memory[i], 0));
             const HANDLE handle = ring_slot.memory[i].GetMemoryWin32HandleKHR();
-            handles.push_back(handle);
+            handles->list.push_back(handle);
             dst.buffers[i] = FhVkMemory{
                 .handle = reinterpret_cast<intptr_t>(handle),
                 .allocation_size = requirements.size,
@@ -560,7 +653,11 @@ void FlyHighFrameGen::StartInterop(const Device& device, bool engine_interop,
     }
 
     worker->Run(std::chrono::steady_clock::now() + START_DEADLINE,
-                [exported, size, pitch = shared->pitch](Worker::Engine& state) {
+                [shared, imported_handles = std::move(handles), exported, size,
+                 pitch = shared->pitch](Worker::Engine& state) {
+                    SCOPE_EXIT {
+                        imported_handles->Close();
+                    };
                     const auto& lib = state.fh;
                     const auto import_buffer = [&](const FhVkMemory& memory) {
                         FhVkBuffer* const buffer = lib.fh_vk_buffer_import(state.engine, &memory, size);
@@ -577,6 +674,9 @@ void FlyHighFrameGen::StartInterop(const Device& device, bool engine_interop,
                         }
                         return semaphore;
                     };
+                    // Pin host Interop lifetime on the Engine before importing any handle so
+                    // exported Vulkan objects always outlive FlyHigh's imported handles.
+                    state.host_interop = shared;
                     try {
                         for (size_t s = 0; s < INTEROP_SLOTS; ++s) {
                             auto& dst = state.slots[s];
@@ -593,6 +693,7 @@ void FlyHighFrameGen::StartInterop(const Device& device, bool engine_interop,
                         state.pitch = pitch;
                     } catch (...) {
                         state.DropInterop();
+                        state.host_interop.reset();
                         throw;
                     }
                 });
@@ -601,16 +702,18 @@ void FlyHighFrameGen::StartInterop(const Device& device, bool engine_interop,
 }
 
 FlyHighFrameGen::~FlyHighFrameGen() {
-    if (interop) {
-        // FlyHigh lets go of the shared buffers and semaphores before they are freed.
-        try {
-            worker->Run(std::chrono::steady_clock::now() + std::chrono::seconds{5},
-                        [](Worker::Engine& state) { state.DropInterop(); });
-        } catch (const std::exception& error) {
-            LOG_WARNING(Render_Vulkan, "FlyHigh kept the shared buffers: {}", error.what());
+    // Release the presenter's reference first; Engine::host_interop keeps exported Vulkan buffers,
+    // memory, and semaphores alive until DropInterop() and fh_stream/model/engine_destroy() finish
+    // on the worker thread (even if teardown exceeds the 5s wait).
+    interop.reset();
+    if (worker) {
+        worker->late = {};
+        if (!worker->StopAndWait(std::chrono::seconds{5})) {
+            LOG_WARNING(Render_Vulkan,
+                        "FlyHigh did not finish shutting down within 5s; keeping shared interop "
+                        "resources alive until the worker exits");
         }
     }
-    worker->Stop();
 }
 
 void FlyHighFrameGen::Reset() {

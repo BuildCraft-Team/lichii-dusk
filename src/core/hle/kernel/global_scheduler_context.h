@@ -80,7 +80,7 @@ private:
     s64 m_schedule_sequence{0};
     KSchedulerPriorityQueue m_priority_queue;
     LockType m_scheduler_lock;
-    std::mutex m_global_list_guard;
+    alignas(64) std::mutex m_global_list_guard;
     /// Lists dummy threads pending wakeup on lock release
     ThreadList m_woken_dummy_threads;
     /// Lists all thread ids that aren't deleted/etc.
