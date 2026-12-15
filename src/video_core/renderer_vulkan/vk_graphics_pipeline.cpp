@@ -570,6 +570,15 @@ GraphicsPipeline::GraphicsPipeline(
                                               static_cast<u16>(handle_words.size() - first)};
         }
     }
+    for (size_t stage = 0; stage < NUM_STAGES; ++stage) {
+        for (u32 mask = handle_constant_buffers[stage]; mask != 0; mask &= mask - 1) {
+            const u32 slot = static_cast<u32>(std::countr_zero(mask));
+            handle_word_value_offset[stage][slot] = static_cast<u16>(total_handle_word_u32s);
+            for (const auto& [begin, end] : HandleWords(stage, slot)) {
+                total_handle_word_u32s += (end - begin) / sizeof(u32);
+            }
+        }
+    }
 
     DescriptorLayoutBuilder builder{MakeBuilder(device, stage_infos, mesh_emulation)};
     // Mesh emulation binds one descriptor set to both the compute dispatch and the draw.
@@ -985,13 +994,9 @@ KeptGraphicsStages GraphicsPipeline::TakeKeptStages() {
 
 void GraphicsPipeline::AddTransition(GraphicsPipeline* transition) {
     hot_transitions.push_back(HotTransition{
-        .ps_hash = transition->key.unique_hashes[5],
-        .vs_hash = transition->key.unique_hashes[1],
-        .raw1 = transition->key.state.raw1,
-        .raw2 = transition->key.state.raw2,
+        .tag = transition->key.TransitionTag(),
         .pipeline = transition,
     });
-    transition_keys.push_back(transition->key);
 }
 
 template <typename Spec>
@@ -1359,6 +1364,33 @@ bool GraphicsPipeline::ConfigureImpl(bool is_indexed, std::optional<PreparedBind
         configured_stages = Spec::enabled_stages;
         delta_views_valid = true;
         kept_images_valid = false;
+        delta_handle_words_valid = false;
+        if (total_handle_word_u32s > 0 && total_handle_word_u32s <= 64) {
+            delta_handle_word_values.resize(total_handle_word_u32s);
+            bool ok_handles = true;
+            for (size_t stage = 0; stage < NUM_STAGES && ok_handles; ++stage) {
+                if (!Spec::enabled_stages[stage]) {
+                    continue;
+                }
+                const auto& cbufs = maxwell3d->state.shader_stages[stage].const_buffers;
+                for (u32 mask = handle_constant_buffers[stage]; mask != 0; mask &= mask - 1) {
+                    const u32 slot = static_cast<u32>(std::countr_zero(mask));
+                    if (!cbufs[slot].enabled) {
+                        ok_handles = false;
+                        break;
+                    }
+                    u32 val_idx = handle_word_value_offset[stage][slot];
+                    const GPUVAddr base = cbufs[slot].address;
+                    for (const auto& [begin, end] : HandleWords(stage, slot)) {
+                        for (u32 off = begin; off < end; off += sizeof(u32)) {
+                            delta_handle_word_values[val_idx++] =
+                                buffer_cache.ReadCbufU32(base + off);
+                        }
+                    }
+                }
+            }
+            delta_handle_words_valid = ok_handles;
+        }
     }
     if (captured_delta) {
         kept_image_entries.clear();
@@ -1583,6 +1615,51 @@ bool GraphicsPipeline::ConfigureImpl(bool is_indexed, std::optional<PreparedBind
 
 bool GraphicsPipeline::DeltaImagesChange() const noexcept {
     return texture_cache.SampledViewsChange(delta_views);
+}
+
+bool GraphicsPipeline::ReboundHandleWordsMatch(const std::array<u32, NUM_STAGES>& binds) const {
+    if (!delta_handle_words_valid) {
+        return false;
+    }
+    for (size_t stage = 0; stage < NUM_STAGES; ++stage) {
+        u32 mask = binds[stage] & handle_constant_buffers[stage];
+        if (mask == 0) {
+            continue;
+        }
+        if (!configured_stages[stage]) {
+            continue;
+        }
+        const auto& cbufs = maxwell3d->state.shader_stages[stage].const_buffers;
+        while (mask != 0) {
+            const u32 slot = static_cast<u32>(std::countr_zero(mask));
+            mask &= mask - 1;
+            if (!cbufs[slot].enabled) {
+                return false;
+            }
+            u32 val_idx = handle_word_value_offset[stage][slot];
+            const GPUVAddr base = cbufs[slot].address;
+            for (const auto& [begin, end] : HandleWords(stage, slot)) {
+                const u32 bytes = end - begin;
+                const GPUVAddr addr = base + begin;
+                if (((addr & 0xFFFULL) + bytes) <= 0x1000ULL) [[likely]] {
+                    if (const u8* const ptr = gpu_memory->GetPointer(addr); ptr != nullptr)
+                        [[likely]] {
+                        if (std::memcmp(ptr, &delta_handle_word_values[val_idx], bytes) != 0) {
+                            return false;
+                        }
+                        val_idx += bytes / sizeof(u32);
+                        continue;
+                    }
+                }
+                for (u32 off = begin; off < end; off += sizeof(u32)) {
+                    if (gpu_memory->Read<u32>(base + off) != delta_handle_word_values[val_idx++]) {
+                        return false;
+                    }
+                }
+            }
+        }
+    }
+    return true;
 }
 
 bool GraphicsPipeline::ComputedHandlesChanged() const {

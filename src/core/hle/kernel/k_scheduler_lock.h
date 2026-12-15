@@ -123,6 +123,17 @@ public:
     void UnlockRaw() {
         m_spin_lock.Unlock();
     }
+    /// Promote an already-held LockRaw() acquisition to full scheduler lock ownership.
+    /// Caller must hold m_spin_lock via LockRaw() with GetDisableDispatchCount() == 0.
+    void PromoteRaw(KThread* cur_thread) {
+        DEBUG_ASSERT(cur_thread == GetCurrentThreadPointer(m_kernel));
+        DEBUG_ASSERT(cur_thread->GetDisableDispatchCount() == 0);
+        DEBUG_ASSERT(m_lock_count == 0);
+        DEBUG_ASSERT(m_owner_thread.load(std::memory_order_relaxed) == nullptr);
+        cur_thread->DisableDispatch(m_kernel);
+        m_owner_thread.store(cur_thread, std::memory_order_relaxed);
+        m_lock_count = 1;
+    }
 
 private:
     friend class GlobalSchedulerContext;

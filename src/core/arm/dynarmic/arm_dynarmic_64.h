@@ -63,6 +63,7 @@ public:
     void InstructionCacheOperationRaised(Dynarmic::A64::InstructionCacheOperation op, u64 value) override;
     void ExceptionRaised(u64 pc, Dynarmic::A64::Exception exception) override;
     void CallSVC(u32 svc) override;
+    template <u32 PauseMode>
     static void FastSvc0B(void* cb);
     static void FastSvc1A(void* cb);
     static void FastSvc1B(void* cb);
@@ -89,6 +90,7 @@ public:
     u64 m_tpidr_el0{};
     u64 m_last_cntpct{}; ///< The previous counter read (GetCNTPCT spin detection)
     u64 m_spin_ticks{32}; ///< Reads closer than this (~1.7 us) count as a polling loop
+    u32 m_noop_yield_streak{}; ///< Consecutive no-op SVC 0x0B yields on current thread
     Kernel::KProcess* m_process{};
     Kernel::KThread* m_current_thread{};
     Kernel::KScheduler* m_current_scheduler{};

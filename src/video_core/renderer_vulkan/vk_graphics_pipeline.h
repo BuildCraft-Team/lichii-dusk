@@ -45,9 +45,32 @@ struct GraphicsPipelineCacheKey {
     std::array<u64, 6> unique_hashes;
     FixedPipelineState state;
 
+    // A cheap rejection test only. Next still checks the complete key on every hit.
+    [[nodiscard]] u64 TransitionTag() const noexcept {
+        return unique_hashes[1] ^ (unique_hashes[5] * 0x9e3779b97f4a7c15ULL) ^
+               (u64{state.raw1} << 32) ^ state.raw2;
+    }
+
     size_t Hash() const noexcept;
 
-    bool operator==(const GraphicsPipelineCacheKey& rhs) const noexcept;
+    [[nodiscard]] bool operator==(const GraphicsPipelineCacheKey& rhs) const noexcept {
+        if (unique_hashes[5] != rhs.unique_hashes[5] || unique_hashes[1] != rhs.unique_hashes[1] ||
+            state.raw1 != rhs.state.raw1 || state.raw2 != rhs.state.raw2 ||
+            unique_hashes != rhs.unique_hashes) {
+            return false;
+        }
+        const auto* const lhs_bytes = reinterpret_cast<const char*>(&state);
+        const auto* const rhs_bytes = reinterpret_cast<const char*>(&rhs.state);
+        if (!state.xfb_enabled && state.dynamic_vertex_input) [[likely]] {
+            if (state.extended_dynamic_state_3_blend) [[likely]] {
+                return std::memcmp(lhs_bytes, rhs_bytes,
+                                   offsetof(FixedPipelineState, attachments)) == 0;
+            }
+            return std::memcmp(lhs_bytes, rhs_bytes,
+                               offsetof(FixedPipelineState, attributes)) == 0;
+        }
+        return std::memcmp(lhs_bytes, rhs_bytes, state.Size()) == 0;
+    }
 
     bool operator!=(const GraphicsPipelineCacheKey& rhs) const noexcept {
         return !operator==(rhs);
@@ -372,16 +395,12 @@ public:
             key.state.raw1 == raw1 && key.state.raw2 == raw2 && key == current_key) {
             return this;
         }
-        const size_t count = hot_transitions.size();
-        const HotTransition* const hot = hot_transitions.data();
-        for (size_t i = 0; i < count; ++i) {
-            if (hot[i].ps_hash == ps_hash && hot[i].vs_hash == vs_hash &&
-                hot[i].raw1 == raw1 && hot[i].raw2 == raw2 &&
-                transition_keys[i] == current_key) {
-                GraphicsPipeline* const found = hot[i].pipeline;
-                if (i > 0) {
-                    std::swap(hot_transitions[0], hot_transitions[i]);
-                    std::swap(transition_keys[0], transition_keys[i]);
+        const u64 tag = current_key.TransitionTag();
+        for (auto& next : hot_transitions) {
+            if (next.tag == tag && next.pipeline->key == current_key) {
+                GraphicsPipeline* const found = next.pipeline;
+                if (&next != hot_transitions.data()) {
+                    std::swap(hot_transitions.front(), next);
                 }
                 return found;
             }
@@ -421,7 +440,6 @@ public:
     /// Forgets the transitions, which may point to pipelines the cache evicted.
     void ClearTransitions() noexcept {
         hot_transitions.clear();
-        transition_keys.clear();
     }
 
     [[nodiscard]] bool WritesStorage() const noexcept {
@@ -514,6 +532,13 @@ public:
     /// Whether an image the kept views sample has an upload pending or a newer alias to copy in:
     /// ConfigureDelta prepares none, Configure does.
     [[nodiscard]] bool DeltaImagesChange() const noexcept;
+
+    /// Whether the last captured delta draw saved raw constant-buffer texture handle words, and
+    /// whether rebound handle constant buffers in `binds` still hold those exact words.
+    [[nodiscard]] bool HasDeltaHandleWords() const noexcept {
+        return delta_handle_words_valid;
+    }
+    [[nodiscard]] bool ReboundHandleWordsMatch(const std::array<u32, NUM_STAGES>& binds) const;
 
     template <typename Spec>
     static auto MakeConfigureSpecFunc() {
@@ -667,16 +692,12 @@ private:
     };
 
     struct HotTransition {
-        u64 ps_hash;
-        u64 vs_hash;
-        u32 raw1;
-        u32 raw2;
+        u64 tag;
         GraphicsPipeline* pipeline;
     };
-    static_assert(sizeof(HotTransition) == 32);
+    static_assert(sizeof(HotTransition) == 16);
 
     std::vector<HotTransition> hot_transitions;
-    std::vector<GraphicsPipelineCacheKey> transition_keys;
     VideoCommon::EvictedPointerSlots::Slots mapped_pointers;
     u64 last_use_frame{};
     bool used{};
@@ -718,6 +739,11 @@ private:
     std::array<std::array<std::pair<u16, u16>, Tegra::Engines::Maxwell3D::Regs::MaxConstBuffers>,
                NUM_STAGES>
         handle_word_index{};
+    std::array<std::array<u16, Tegra::Engines::Maxwell3D::Regs::MaxConstBuffers>, NUM_STAGES>
+        handle_word_value_offset{};
+    u32 total_handle_word_u32s{};
+    std::vector<u32> delta_handle_word_values;
+    bool delta_handle_words_valid{};
     std::vector<VideoCommon::ImageViewInOut> delta_views;
     std::vector<VideoCommon::SamplerId> delta_samplers;
     /// A descriptor whose handles the captured Configure computed at draw time: the descriptor

@@ -75,6 +75,21 @@ inline std::atomic<bool> g_dynamic_vertex_input{};
 /// and the vertex buffer binds record them for every draw. Set with g_dynamic_vertex_input.
 inline std::atomic<bool> g_dynamic_vertex_streams{};
 
+/// Vulkan renderer dynamic state capabilities (set once by PipelineCache before GPU threads run).
+/// Default false so OpenGL and standalone unit tests keep strict register-break semantics.
+inline std::atomic<bool> g_dynamic_core_states{};
+inline std::atomic<bool> g_dynamic_extended_state{};
+inline std::atomic<bool> g_dynamic_extended_state2{};
+
+[[nodiscard]] inline u8 DynamicStateFlags() noexcept {
+    return static_cast<u8>(
+        (g_dynamic_vertex_input.load(std::memory_order_relaxed) ? 1u : 0u) |
+        (g_dynamic_vertex_streams.load(std::memory_order_relaxed) ? 2u : 0u) |
+        (g_dynamic_core_states.load(std::memory_order_relaxed) ? 4u : 0u) |
+        (g_dynamic_extended_state.load(std::memory_order_relaxed) ? 8u : 0u) |
+        (g_dynamic_extended_state2.load(std::memory_order_relaxed) ? 16u : 0u));
+}
+
 /// Any thread: whether fast draws run (always, unless a test turned them off). The rasterizer
 /// latches it per draw (on the thread that draws) and starts with a full resolve when it turns on.
 [[nodiscard]] inline bool Enabled() {
