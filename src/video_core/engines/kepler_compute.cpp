@@ -1813,6 +1813,24 @@ bool KeplerCompute::ScaleDlssRenderRegion(GPUVAddr constants,
     if (width == 0 || height == 0 || width > input->Width() || height > input->Height()) {
         return false;
     }
+    // The part of the output the network's output pass writes, from its constants (height at
+    // OutputRowsOffset, width at OutputColumnsOffset): in handheld mode 1536x864 of the 1920x1080
+    // output, which a later pass scales to the screen. Zero (all of it) if they don't fit.
+    std::array<u32, 2> output_region{};
+    if (launch_description.const_buffer_config[0].size.Value() >= OutputColumnsOffset + 4) {
+        const u32 columns = memory_manager.Read<u32>(constants + OutputColumnsOffset);
+        const u32 rows = memory_manager.Read<u32>(constants + OutputRowsOffset);
+        if (columns >= width && rows >= height && columns <= output->Width() &&
+            rows <= output->Height()) {
+            output_region = {columns, rows};
+        }
+        if (static std::array<u32, 2> logged{}; logged != std::array{columns, rows}) {
+            logged = {columns, rows};
+            LOG_INFO(HW_GPU, "Duskbloods upscale: output region {}x{} of {}x{}{}", columns, rows,
+                     output->Width(), output->Height(),
+                     output_region[0] != 0 ? "" : " (ignored: the whole output is drawn)");
+        }
+    }
     const auto surface = [](const Texture::TICEntry& tic) {
         Fermi2D::Surface result{};
         result.format = Tegra::RenderTargetFormat::B10G11R11_FLOAT;
@@ -1934,7 +1952,7 @@ bool KeplerCompute::ScaleDlssRenderRegion(GPUVAddr constants,
             surface(*input), surface(*output), motion_surface,
             use_history && !from_draws && depth ? &*depth : nullptr,
             used_jitter.value_or(std::array{0.0f, 0.0f}), motion_scale, use_history,
-            std::array{width, height}, use_history && from_draws);
+            std::array{width, height}, use_history && from_draws, output_region);
     };
     bool done = false;
     if (tracked_valid) {

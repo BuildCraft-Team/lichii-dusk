@@ -3575,7 +3575,8 @@ bool TextureCache<P>::TemporalUpscale(const Tegra::Engines::Fermi2D::Surface& ds
                                       std::array<f32, 2> jitter, std::array<f32, 2> motion_scale,
                                       bool use_history,
                                       std::optional<std::array<u32, 2>> render_region,
-                                      const std::pair<ImageInfo, GPUVAddr>* depth_target) {
+                                      const std::pair<ImageInfo, GPUVAddr>* depth_target,
+                                      std::array<u32, 2> output_region) {
     if constexpr (FRAMEBUFFER_BLITS) {
         return false;
     } else {
@@ -3768,7 +3769,7 @@ bool TextureCache<P>::TemporalUpscale(const Tegra::Engines::Fermi2D::Surface& ds
             dst_framebuffer, slot_image_views[dst_view->second], slot_image_views[src_view->second],
             slot_image_views[motion_view->second],
             depth_view ? &slot_image_views[depth_view] : nullptr, render_size, jitter,
-            motion_scale, use_history);
+            motion_scale, use_history, output_region);
         if (!upscaled) {
             Nx2Perf::SetUpscaleOutcome(Nx2Perf::UpscaleOutcome::Declined);
         }
