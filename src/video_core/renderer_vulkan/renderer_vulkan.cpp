@@ -156,9 +156,11 @@ bool FrameGenGateOpen(f32 interval_s) {
     constexpr f32 HYSTERESIS_FPS = 5.0f;
     constexpr Clock::duration PAUSE_AFTER = std::chrono::milliseconds(1000);
     constexpr Clock::duration RESUME_AFTER = std::chrono::milliseconds(1500);
+    // Pauses below 24 real FPS and resumes at 29: a game paced to 30 measures about 29.3 with
+    // jitter, so a gate at 30 (resuming at 35) kept 30 -> 60 generation off for good.
     static const f32 min_fps = [] {
         const char* const value = std::getenv("EDEN_NX2_FG_MIN_FPS");
-        return value ? static_cast<f32>(std::strtod(value, nullptr)) : 30.0f;
+        return value ? static_cast<f32>(std::strtod(value, nullptr)) : 24.0f;
     }();
     static bool open = true;
     static f32 gate_interval = 0.0f;
