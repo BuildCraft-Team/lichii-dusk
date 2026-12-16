@@ -2671,7 +2671,17 @@ private:
         if (forced_interval != 0) {
             swap_interval = forced_interval;
         }
-        const u32 refresh_rate = (timing & 0xffff) >= 30 && (timing & 0xffff) <= 240 ? timing & 0xffff : 60;
+        // EDEN_NX2_REFRESH_HZ=<n>: present at no less than n Hz, whatever rate the game asks for
+        // (The Duskbloods asks for 30 Hz in play and 60 Hz in cutscenes: 60 unlocks its play).
+        static const u32 forced_refresh = [] {
+            const char* value = std::getenv("EDEN_NX2_REFRESH_HZ");
+            return value ? std::clamp<u32>(static_cast<u32>(std::strtoul(value, nullptr, 10)), 30, 240)
+                         : 0U;
+        }();
+        u32 refresh_rate = (timing & 0xffff) >= 30 && (timing & 0xffff) <= 240 ? timing & 0xffff : 60;
+        if (forced_refresh != 0 && refresh_rate < forced_refresh) {
+            refresh_rate = forced_refresh;
+        }
         if (trace) {
             m_frame_trace.interval = swap_interval;
             m_frame_trace.refresh = refresh_rate;
