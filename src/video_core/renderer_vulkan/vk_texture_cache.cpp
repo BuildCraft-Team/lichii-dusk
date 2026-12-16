@@ -2321,11 +2321,16 @@ bool TextureCacheRuntime::UpscaleWithFsr3(Framebuffer* dst_framebuffer, ImageVie
                                           std::array<u32, 2> render_size,
                                           std::array<f32, 2> jitter,
                                           std::array<f32, 2> motion_scale,
-                                          std::array<u32, 2> max_render_size) {
+                                          std::array<u32, 2> max_render_size,
+                                          std::array<u32, 2> output_region) {
     if (!WantsTemporalUpscaleDepth()) {
         return false;
     }
-    const VkExtent2D extent = dst_framebuffer->RenderArea();
+    // Only the part of the output the game's network writes (zero: all of it), see TemporalUpscale.
+    const VkExtent2D target = dst_framebuffer->RenderArea();
+    const VkExtent2D extent{
+        output_region[0] != 0 && output_region[0] < target.width ? output_region[0] : target.width,
+        output_region[1] != 0 && output_region[1] < target.height ? output_region[1] : target.height};
     // A gap in the evaluations (a menu, a movie, a load) starts the history again. The gap is 4
     // smoothed frame intervals, at least 250 ms: at 8 FPS ordinary frame time spikes passed a
     // fixed 250 ms and restarted the history (a visible pop) several times a minute.
@@ -2429,7 +2434,7 @@ bool TextureCacheRuntime::UpscaleWithFsr3(Framebuffer* dst_framebuffer, ImageVie
         return false;
     }
     DrawUpscaledOutput(dst_framebuffer, fsr3_upscaler->OutputView(), fsr3_upscaler->OutputImage(),
-                       fsr3_upscaler->PointSampler(), extent);
+                       fsr3_upscaler->PointSampler(), extent, extent);
     VideoCommon::Nx2Perf::g_upscaler.store(1, std::memory_order_relaxed);
     static bool logged{};
     if (!logged) {
@@ -2442,11 +2447,12 @@ bool TextureCacheRuntime::UpscaleWithFsr3(Framebuffer* dst_framebuffer, ImageVie
 
 void TextureCacheRuntime::DrawUpscaledOutput(Framebuffer* dst_framebuffer, VkImageView view,
                                              VkImage output, VkSampler sampler,
-                                             VkExtent2D source_size) {
+                                             VkExtent2D source_size,
+                                             std::optional<VkExtent2D> dst_size) {
     // Draw the result into the DLSS output, which keeps its own format; the blit leaves the
     // upscaler's output image in SHADER_READ_ONLY_OPTIMAL, so return it to GENERAL for the next
     // frame. A smaller result (DLAA's render-sized one) is stretched over it with the sampler.
-    const VkExtent2D extent = dst_framebuffer->RenderArea();
+    const VkExtent2D extent = dst_size.value_or(dst_framebuffer->RenderArea());
     const Region2D region{
         .start = {0, 0},
         .end = {static_cast<s32>(extent.width), static_cast<s32>(extent.height)},
@@ -2607,7 +2613,8 @@ bool TextureCacheRuntime::TemporalUpscale(Framebuffer* dst_framebuffer, ImageVie
                                           ImageView& input_color, ImageView& motion_vectors,
                                           ImageView* depth, std::array<u32, 2> render_size,
                                           std::array<f32, 2> jitter,
-                                          std::array<f32, 2> motion_scale, bool use_history) {
+                                          std::array<f32, 2> motion_scale, bool use_history,
+                                          std::array<u32, 2> output_region) {
     // Which backend drew the DLSS output and why, logged when that changes. A rejection is not
     // logged: the caller may retry without history or depth, and the retry reports what drew.
     const auto report = [this](std::string_view backend, std::string_view reason) {
@@ -2670,7 +2677,7 @@ bool TextureCacheRuntime::TemporalUpscale(Framebuffer* dst_framebuffer, ImageVie
     const std::array<u32, 2> max_render_size =
         whole_input ? render_size : host_extent(input_color).value_or(render_size);
     if (use_history && depth && UpscaleWithFsr3(dst_framebuffer, input_color, motion_vectors, *depth, render_size,
-                                 jitter, motion_scale, max_render_size)) {
+                                 jitter, motion_scale, max_render_size, output_region)) {
         report(UsesNvidiaDlss() ? "NVIDIA DLSS" : "FSR 3.1", "all inputs present");
         return true;
     }
@@ -2773,9 +2780,16 @@ bool TextureCacheRuntime::TemporalUpscale(Framebuffer* dst_framebuffer, ImageVie
                                    VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, {}, {}, barriers);
         });
     }
+    // The part of the output the game's network writes (The Duskbloods handheld: 1536x864 of a
+    // 1920x1080 target, which a later pass scales to the screen); zero: all of it. Drawn over the
+    // whole output, the game showed only that part of the picture, its top left 80%.
+    const auto region_side = [](u32 region, u32 side) {
+        return static_cast<s32>(region != 0 && region < side ? region : side);
+    };
     const Region2D dst_region{
         .start = {0, 0},
-        .end = {static_cast<s32>(extent.width), static_cast<s32>(extent.height)},
+        .end = {region_side(output_region[0], extent.width),
+                region_side(output_region[1], extent.height)},
     };
     // Each frame weighs at most 0.1 against the history (scaled by how close its samples land to
     // the pixel; the neighbourhood clip limits what older samples contribute). Still pixels use a

@@ -7402,10 +7402,11 @@ bool RasterizerVulkan::AccelerateTemporalUpscale(
     const Tegra::Engines::Fermi2D::Surface& src, const Tegra::Engines::Fermi2D::Surface& dst,
     const Tegra::Engines::Fermi2D::Surface& motion_vectors, const Tegra::Texture::TICEntry* depth,
     std::array<f32, 2> jitter, std::array<f32, 2> motion_scale, bool use_history,
-    std::optional<std::array<u32, 2>> render_region, bool depth_from_draws) {
+    std::optional<std::array<u32, 2>> render_region, bool depth_from_draws,
+    std::array<u32, 2> output_region) {
     RENDER_LEND_RESULT(AccelerateTemporalUpscale(src, dst, motion_vectors, depth, jitter,
                                                  motion_scale, use_history, render_region,
-                                                 depth_from_draws))
+                                                 depth_from_draws, output_region))
     FlushPendingVolumeClear();
     std::optional<std::pair<VideoCommon::ImageInfo, GPUVAddr>> depth_target;
     if (depth_from_draws) {
@@ -7422,7 +7423,7 @@ bool RasterizerVulkan::AccelerateTemporalUpscale(
         depth_from_draws ? dusk_targets.depth_reversed : std::nullopt);
     return texture_cache.TemporalUpscale(dst, src, motion_vectors, depth, jitter, motion_scale,
                                           use_history, render_region,
-                                          depth_target ? &*depth_target : nullptr);
+                                          depth_target ? &*depth_target : nullptr, output_region);
 }
 
 void RasterizerVulkan::TrackDuskDrawTargets() {
