@@ -1,11 +1,31 @@
 # Plugins
 
-Lichii can load one native plugin (a Windows DLL or a Linux/macOS shared object) that sees four
-things and nothing more. The whole interface is the C header
+Lichii can load one native plugin (a Windows DLL or a Linux/macOS shared object). The emulator
+interface consists of four hooks defined in the C header
 [`src/core/plugin/lichii_plugin.h`](../src/core/plugin/lichii_plugin.h).
 
 Nothing in it is game-, server- or service-specific. A plugin is opt-in per launch; a build with no
 plugin set behaves exactly like a build without this code.
+
+## Security and trust
+
+- **Full in-process permissions:** A native plugin is loaded directly into the Lichii process and
+  runs with the user's full operating-system permissions (filesystem, network, memory, and process
+  access).
+- **Interface, not a sandbox:** The four hooks in `lichii_plugin.h` describe the supported emulator
+  interface, not a security sandbox or isolation boundary. Nothing prevents a loaded native library
+  from executing arbitrary code or accessing anything the user can access.
+- **Same trust level as an executable:** Treat setting `EDEN_NX2_PLUGIN` with the same trust level
+  as running an executable directly. Only load plugins from sources you trust.
+- **Loading safeguards:** To prevent untrusted files or search paths from silently injecting a
+  plugin:
+  - `EDEN_NX2_PLUGIN` is read only from the real process environment and is explicitly ignored in
+    `nx2_switches.txt` (both app-adjacent and user-config copies).
+  - The path must be an absolute, canonical, local regular file. Empty paths, relative paths,
+    UNC/network paths (`\\server\share`, `\\?\UNC\...`), and device paths (`\\.\...`) are refused.
+  - On Windows, the variable is read via the Unicode Win32 API (`GetEnvironmentVariableW`) and DLL
+    dependency lookup is restricted to the plugin's own directory and `System32`
+    (`LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32`).
 
 ## Loading
 
@@ -23,8 +43,9 @@ lichii.exe
   - `Plugin: refused <path>: <reason>`. Reasons include: library not found, no init symbol, init
     returned null, a struct too small, or ABI major mismatch. After a refusal the emulator runs as
     if the variable were unset.
-- The plugin stays loaded until the `System` is destroyed. Its `shutdown` is called then, and the
-  library is not unmapped.
+- The plugin stays loaded until the `System` is destroyed. `Unload()` stops new callbacks from
+  entering, waits for all in-flight callbacks to finish, calls the plugin's `shutdown` callback,
+  clears hook state, and unloads the library.
 
 ## The four parts
 

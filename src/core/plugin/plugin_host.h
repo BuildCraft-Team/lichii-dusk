@@ -7,9 +7,12 @@
 
 #pragma once
 
+#include <atomic>
 #include <cstdint>
+#include <filesystem>
 #include <memory>
 #include <span>
+#include <string>
 #include <string_view>
 
 #include "common/common_types.h"
@@ -28,12 +31,19 @@ class Jit;
 namespace Core::Plugin {
 
 namespace Detail {
-extern const LichiiPlugin* g_plugin; // null unless a plugin loaded (set once at start-up)
-}
+extern std::atomic<const LichiiPlugin*> g_plugin; // null unless a plugin is active
+
+/// Validates and canonicalizes a candidate plugin path (absolute local regular file only).
+bool ValidatePluginPath(const std::filesystem::path& raw_path,
+                        std::filesystem::path& out_canonical, std::string& error);
+
+/// Validates a plugin-returned LichiiPlugin struct (checking struct_size before any other field).
+bool ValidatePluginStruct(const LichiiPlugin* plugin, LichiiPlugin& out_copy, std::string& error);
+} // namespace Detail
 
 /// True when a plugin is loaded. The only check on every hook path.
 inline bool Loaded() {
-    return Detail::g_plugin != nullptr;
+    return Detail::g_plugin.load(std::memory_order_acquire) != nullptr;
 }
 
 /// Reads EDEN_NX2_PLUGIN once and loads the plugin (or logs why not). Safe to call again.

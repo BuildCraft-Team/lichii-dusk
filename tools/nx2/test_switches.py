@@ -57,7 +57,7 @@ int main(int argc, char** argv) {
         image.touch()
         forbidden = ("LD_PRELOAD", "LD_LIBRARY_PATH", "LIBVULKAN_PATH", "QT_PLUGIN_PATH",
                      "PATH", "HOME", "XDG_CONFIG_HOME", "LICHII_DO_STARTUP_CHECKS",
-                     "EDEN_STREAMLINE_DIR")
+                     "EDEN_STREAMLINE_DIR", "EDEN_NX2_PLUGIN")
         for folder in (self.bin, outer):
             sidecar = folder / "nx2_switches.txt"
             sidecar.write_text("".join(f"{name}=/untrusted\n" for name in forbidden))
@@ -79,8 +79,11 @@ int main(int argc, char** argv) {
             with self.subTest(name=name):
                 self.assertEqual(self.run_probe(self.bin / "lichii", name), "1")
                 self.assertEqual(self.run_probe(self.bin / "lichii", name, **{name: "2"}), "2")
-        (self.config / "nx2_switches.txt").write_text("EDEN_STREAMLINE_DIR=/trusted\n")
+        (self.config / "nx2_switches.txt").write_text(
+            "EDEN_STREAMLINE_DIR=/trusted\nEDEN_NX2_PLUGIN=/untrusted/plugin.so\n"
+        )
         self.assertEqual(self.run_probe(self.bin / "lichii", "EDEN_STREAMLINE_DIR"), "/trusted")
+        self.assertEqual(self.run_probe(self.bin / "lichii", "EDEN_NX2_PLUGIN"), "unset")
 
     def test_invalid_config_base_does_not_search_cwd(self):
         cwd_config = self.root / "lichii"
