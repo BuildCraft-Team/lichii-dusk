@@ -93,6 +93,10 @@ struct Profile {
     /// architecture. Applying an offset does fix this mismatching rounding behaviour.
     bool need_gather_subpixel_offset{};
 
+    /// NoContraction left out (MoltenVK): its SPIRV-Cross writes each such add and multiply as a
+    /// call of a [[clang::optnone]] helper that Metal's compiler cannot inline.
+    /// 0: kept, 1: dropped in fragment and compute stages, 2: dropped in every stage
+    u32 drop_no_contraction{};
     /// OpFClamp is broken and OpFMax + OpFMin should be used instead
     bool has_broken_spirv_clamp{};
     /// The Position builtin needs to be wrapped in a struct when used as an input

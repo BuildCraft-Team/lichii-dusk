@@ -10,7 +10,10 @@ namespace Shader::Backend::SPIRV {
 namespace {
 Id Decorate(EmitContext& ctx, IR::Inst* inst, Id op) {
     const auto flags{inst->Flags<IR::FpControl>()};
-    if (flags.no_contraction) {
+    const u32 drop{ctx.profile.drop_no_contraction};
+    const bool dropped{drop >= 2 || (drop == 1 && (ctx.stage == Stage::Fragment ||
+                                                   ctx.stage == Stage::Compute))};
+    if (flags.no_contraction && !dropped) {
         ctx.Decorate(op, spv::Decoration::NoContraction);
     }
     return op;

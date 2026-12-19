@@ -232,7 +232,10 @@ public:
 
         ReserveHostQuery();
 
-        const bool use_precise = Settings::IsGPULevelHigh();
+        // Always precise on MoltenVK: Metal's non-precise visibility results are 0 or 1 sample,
+        // and The Duskbloods culled anything whose count came back that small (the player's
+        // head in front of a lit doorway, the whole player against the sky).
+        const bool use_precise = Settings::IsGPULevelHigh() || device.IsMoltenVK();
         scheduler.Record([query_pool = current_query_pool, query_index = current_bank_slot,
                           use_precise](vk::CommandBuffer cmdbuf) {
             cmdbuf.BeginQuery(query_pool, static_cast<u32>(query_index),

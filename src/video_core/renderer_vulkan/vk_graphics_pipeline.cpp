@@ -582,7 +582,13 @@ GraphicsPipeline::GraphicsPipeline(
 
     DescriptorLayoutBuilder builder{MakeBuilder(device, stage_infos, mesh_emulation)};
     // Mesh emulation binds one descriptor set to both the compute dispatch and the draw.
-    uses_push_descriptor = !mesh_emulation && builder.CanUsePushDescriptor();
+    // MoltenVK runs a tessellated draw's vertex stage as a compute pass writing its outputs to a
+    // Metal buffer slot; push descriptors take one slot each (Metal argument buffers can't hold
+    // them), and with a guest's many buffers no slot was left: "Vertex shader requires per-vertex
+    // output buffer, but there is no free slot to pass it" (The Duskbloods' heads and hair).
+    const bool mvk_tessellation = device.IsMoltenVK() && (infos[1] || infos[2]);
+    uses_push_descriptor =
+        !mesh_emulation && !mvk_tessellation && builder.CanUsePushDescriptor();
     uses_descriptor_buffer = !mesh_emulation && builder.CanUseDescriptorBuffer() &&
                              descriptor_buffer_ring.IsValid();
     // After every stage's descriptors: the output buffer, then with a task program its payload,

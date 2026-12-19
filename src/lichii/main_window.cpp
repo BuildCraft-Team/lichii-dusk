@@ -4990,10 +4990,23 @@ void MainWindow::ResetWindowSize(u32 width, u32 height) {
         }
     }
 
+    QWidget* const sized = single_window ? static_cast<QWidget*>(this) : render_window;
     if (!single_window) {
         render_window->resize(target_w, target_h);
     } else {
         resize(target_w, target_h + extra_height);
+    }
+    // The size fits the screen, but the window keeps its corner: one placed right of centre on a
+    // small screen (a 1512-point MacBook screen, x=252 for a 1280-wide window) ran off its edge.
+    if (!available.isEmpty() && sized && !sized->isFullScreen() && !sized->isMaximized()) {
+        const QRect frame = sized->frameGeometry();
+        const int x = std::clamp(frame.x(), available.left(),
+                                 (std::max)(available.left(), available.right() + 1 - frame.width()));
+        const int y = std::clamp(frame.y(), available.top(),
+                                 (std::max)(available.top(), available.bottom() + 1 - frame.height()));
+        if (x != frame.x() || y != frame.y()) {
+            sized->move(x, y);
+        }
     }
 }
 

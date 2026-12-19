@@ -724,6 +724,26 @@ PipelineCache::PipelineCache(Tegra::MaxwellDeviceMemoryManager& device_memory_,
         .min_ssbo_alignment = device.GetStorageBufferAlignment(),
         .max_user_clip_distances = device.GetMaxUserClipDistances()
     };
+    if (device.IsMoltenVK()) {
+        // Metal: with SignedZeroInfNanPreserve SPIRV-Cross writes precise:: math and MoltenVK
+        // compiles the whole program without fast math, and NoContraction turns each add and
+        // multiply into a non-inlined call. Both cost The Duskbloods' lighting a lot of GPU time.
+        // LICHII_MVK_NAN_PRESERVE=1 and LICHII_MVK_NO_CONTRACTION=0/1/2 override the defaults.
+        const auto env_u32 = [](const char* name, u32 fallback) {
+            const char* value = std::getenv(name);
+            return value && *value ? static_cast<u32>(std::strtoul(value, nullptr, 10)) : fallback;
+        };
+        if (env_u32("LICHII_MVK_NAN_PRESERVE", 0) == 0) {
+            profile.support_fp16_signed_zero_nan_preserve = false;
+            profile.support_fp32_signed_zero_nan_preserve = false;
+        }
+        profile.drop_no_contraction = env_u32("LICHII_MVK_NO_CONTRACTION", 1);
+        LOG_INFO(Render_Vulkan, "MoltenVK: SignedZeroInfNanPreserve {}, NoContraction {}",
+                 profile.support_fp32_signed_zero_nan_preserve ? "kept" : "dropped",
+                 profile.drop_no_contraction == 0   ? "kept"
+                 : profile.drop_no_contraction == 1 ? "dropped in fragment and compute stages"
+                                                    : "dropped");
+    }
     profile.support_cooperative_hmma =
         device.IsCooperativeHmmaSupported() && TestCooperativeHmma(device);
     profile.support_cooperative_hmma_16x16x16 =
