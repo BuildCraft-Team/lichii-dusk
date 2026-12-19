@@ -52,7 +52,7 @@
 
 ## Installation and launcher setup
 
-**Requirements:** Windows 10/11 (64-bit), a Vulkan 1.3 GPU (NVIDIA recommended; AMD and GTX 10-series fixes included in v4.6), `prod.keys` and `title.keys`, a Switch 2 firmware dump (tested with 23.0.1), and your copy of the game.
+**Requirements:** Windows 10/11 (64-bit), a Vulkan 1.3 GPU (NVIDIA recommended), `prod.keys` and `title.keys`, a Switch 2 firmware dump (tested with 23.0.1), and your copy of the game.
 
 1. **Extract** `Lichii-Duskbloods.zip` to a short path like `C:\Games\Lichii-Duskbloods\`, and keep the `user` folder next to `lichii.exe`.
 2. **Keys and firmware:** copy the keys into `user\keys\` (or use **Tools > Install Decryption Keys**). Then start `lichii.exe`, install the firmware from **Tools > Install Firmware**, and close it (this creates the settings files).
@@ -75,9 +75,9 @@
 ### 2) NVIDIA DLSS (optional, RTX cards; other GPUs use FSR 3.1 automatically)
 Open **Emulation > Configure > Graphics**, tick **NVIDIA DLSS**, press **Download from NVIDIA** (or put the four Streamline 2.14.16 files in `user\streamline\`), then restart the emulator once. Press **F7** in game to switch modes (**Quality** recommended).
 
-### 3) Frame Generation (optional — new in v4.6)
+### 3) Frame Generation (optional)
 Enable Frame Generation in **Emulation > Configure > Graphics**:
-- **Lichii Optical Flow (default):** works out of the box on all GPUs (NVIDIA / AMD / Intel, SDR & HDR) with minimal base-FPS cost, using *The Duskbloods*' real motion vectors and depth in `v4.6`.
+- **Lichii Optical Flow (default):** works out of the box on all GPUs (NVIDIA / AMD / Intel, SDR & HDR) with minimal base-FPS cost, using *The Duskbloods*' real motion vectors and depth.
 - **FlyHigh:** higher visual quality for strong GPUs (RTX / RDNA 3+, or at `1x` resolution); click **Download** once in Graphics settings to fetch the model *(SDR only)*.
 - **Lossless Scaling (LSFG):** also supported *(NVIDIA DLSS Frame Generation is not supported for this game yet)*.
 
@@ -103,23 +103,6 @@ Enable Frame Generation in **Emulation > Configure > Graphics**:
 ## Automatic updates (from v4.2.1 on)
 
 When the status bar shows **"vX is available — press Stop to install"**, choose **Emulation > Stop** (not the X button), then **Install**, and start again from the launcher. Updates keep the `user` folder and `nx2_switches.txt`. To undo: **Help > Roll Back to the Previous Version**. To check by hand: **Help > Check for Updates**.
-
----
-
-## Highlights of v4.6
-
-Updated to the latest upstream [zortos293/Lichii](https://github.com/zortos293/Lichii) ([`build-457`](https://github.com/zortos293/Lichii/releases/tag/build-457)), bringing new features and fixes for The Duskbloods, including:
-
-- Two new Frame Generation engines: **FlyHigh** and **Lichii Optical Flow** (replacing the old FSR 3), alongside **Lossless Scaling (LSFG)** *(NVIDIA DLSS Frame Generation is not supported for this game yet)*
-- GPU fixes (specifically **GTX 10-series** and **AMD** cards), lower VRAM usage, and out-of-memory recovery instead of sudden crashes
-- Improvements to **HDR**, audio, networking, shaders, save-file safety to protect against corruption, and lower idle CPU usage when no game is running
-
-Along with our `v4.6` fork improvements:
-
-- Better performance and smoother frame pacing over `v4.5`; in our paired heavy-scene testing we measured **+3% to +7.8%** higher FPS (**~+4.5%** avg), **-3% to -6.4%** lower `P99` frametimes, and **~7–10%** lower `GPUBack` CPU load, with faster shader cache boot loading and no cache rebuild needed
-- Fixed steady-state texture flicker on **GPU accuracy: Low** without needing to raise accuracy settings
-- Major Frame Generation upgrades tuned for *The Duskbloods*: **Lichii Optical Flow** now uses the game's real motion vectors and depth, and **FlyHigh** uses zero-copy GPU sharing with higher stability
-- **Nintendo Switch 2 Pro Controller** support over **USB** and **Bluetooth LE** with rumble and motion *(for BLE: do not pair it in Windows Bluetooth settings—just press the sync button while Lichii is open)*
 
 ---
 
