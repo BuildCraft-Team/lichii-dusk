@@ -40,11 +40,11 @@
 
 ## Download (two separate files)
 
-1. **The emulator:** **[Download v4.6 (`Lichii-Duskbloods.zip`)](https://github.com/BuildCraft-Team/lichii-dusk/releases/tag/duskbloods-v4.6)** — ([all releases](https://github.com/BuildCraft-Team/lichii-dusk/releases))
-2. **The launcher (required, separate):** **[Download `Play.Duskbloods.exe`](https://github.com/sikoGD/playDB-CNT/releases/latest)** and put it next to `lichii.exe`.
+1. **The emulator:** **[Download the latest release (`Lichii-Duskbloods.zip`)](https://github.com/BuildCraft-Team/lichii-dusk/releases/latest)** — ([all releases](https://github.com/BuildCraft-Team/lichii-dusk/releases))
+2. **The launcher (required, separate):** **[Download `Play-Duskbloods-win.zip`](https://github.com/sikoGD/playDB-CNT/releases/latest)**.
 3. **Support & beta testing:** **[Join the Community Discord](https://discord.gg/gVYjtxh6m3)** for support, beta test builds, and bug reports.
 
-> **🛡️ Windows Defender warning (false positive):** Defender may block the launcher as something like `Trojan:Win32/Wacatac.B!ml`, because it is a Python program packed with PyInstaller and not digitally signed (its code is open in [playDB-CNT](https://github.com/sikoGD/playDB-CNT), and Lichii's own files are clean). To restore it: **Windows Security > Virus & threat protection > Protection history**, pick the file, then **Actions > Allow / Restore**.
+> Extract the entire launcher ZIP. Keep `Play Duskbloods.exe` and the `_internal` folder together.
 
 > **🔄 The repo moved to `BuildCraft-Team`:** on **v4.2 or older**, download the latest version by hand once (extract it into a new folder, copy your old `user` folder into it, and pick the new `lichii.exe` in the launcher). From `v4.2.1` on, Lichii updates itself.
 
@@ -56,7 +56,7 @@
 
 1. **Extract** `Lichii-Duskbloods.zip` to a short path like `C:\Games\Lichii-Duskbloods\`, and keep the `user` folder next to `lichii.exe`.
 2. **Keys and firmware:** copy the keys into `user\keys\` (or use **Tools > Install Decryption Keys**). Then start `lichii.exe`, install the firmware from **Tools > Install Firmware**, and close it (this creates the settings files).
-3. **Set up `Play.Duskbloods.exe`:** put it next to `lichii.exe` and run it:
+3. **Set up the launcher:** Run `Play Duskbloods.exe` from the extracted folder:
    - **Setup > Game:** pick the game folder (the one with `base\exefs\main`) or a `.nup` file.
    - **Setup > Emulator:** pick this build's `lichii.exe`. **Do not press Patch** (online support is built in).
    - **Online:** keep **Just me** (no Firewall change needed; friends' rooms don't start matches yet).
@@ -89,7 +89,7 @@ Enable Frame Generation in **Emulation > Configure > Graphics**:
 
 | Problem | Fix |
 |---|---|
-| **Stuck at start / "checking save data" / asks to be online** | Start from `Play.Duskbloods.exe`, try once more after the first extraction, turn off **Host redirect** in Lichii's Network settings, choose **Just me**, and check the launcher log has no red lines (`Port 18443` or missing keys). Edited `launcher_settings.json` by hand? Delete it. |
+| **Stuck at start / "checking save data" / asks to be online** | Start from `Play Duskbloods.exe`, try once more after the first extraction, turn off **Host redirect** in Lichii's Network settings, choose **Just me**, and check the launcher log has no red lines (`Port 18443` or missing keys). Edited `launcher_settings.json` by hand? Delete it. |
 | **Error `2321-4992`** | The launcher is starting an older Lichii — pick the new `lichii.exe` in the Setup tab. |
 | **Error `2153-0513`** | Corrupted save — move the save folder in `user\nand\user\save\` aside and start again. |
 | **Black screen after updating / loading** | Delete `user\cache\shader\` after updating, or restart the game. *(The first start stutters a little while shaders rebuild.)* |

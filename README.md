@@ -41,11 +41,11 @@
 
 ## التحميل (ملفّان منفصلان)
 
-1. **المحاكي:** **[حمّل الإصدار 4.6 (`Lichii-Duskbloods.zip`)](https://github.com/BuildCraft-Team/lichii-dusk/releases/tag/duskbloods-v4.6)** — ([كل الإصدارات](https://github.com/BuildCraft-Team/lichii-dusk/releases))
-2. **المشغّل (مطلوب ومنفصل):** **[حمّل `Play.Duskbloods.exe`](https://github.com/sikoGD/playDB-CNT/releases/latest)** وضعه بجانب `lichii.exe`.
+1. **المحاكي:** **[حمّل أحدث إصدار (`Lichii-Duskbloods.zip`)](https://github.com/BuildCraft-Team/lichii-dusk/releases/latest)** — ([كل الإصدارات](https://github.com/BuildCraft-Team/lichii-dusk/releases))
+2. **المشغّل (مطلوب ومنفصل):** **[حمّل `Play-Duskbloods-win.zip`](https://github.com/sikoGD/playDB-CNT/releases/latest)**.
 3. **الدعم والاختبارات التجريبية:** **[انضم لسيرفر Discord](https://discord.gg/gVYjtxh6m3)** لمتابعة النسخ التجريبية، الإبلاغ عن المشاكل، والدعم الفني.
 
-> **🛡️ تحذير Windows Defender (إنذار كاذب):** قد يحظر Defender المشغّل باسم مثل `Trojan:Win32/Wacatac.B!ml` لأنه ملف Python محزوم بـ PyInstaller وغير موقّع رقميًا (كوده مفتوح في [playDB-CNT](https://github.com/sikoGD/playDB-CNT)، وملفات Lichii نفسها نظيفة). لاستعادته: **Windows Security > Virus & threat protection > Protection history** ← اختر الملف ← **Actions > Allow / Restore**.
+> فكّ ضغط حزمة المشغّل بالكامل، وأبقِ ملف `Play Duskbloods.exe` ومجلد `_internal` معًا في المجلد نفسه.
 
 > **🔄 انتقل المستودع إلى `BuildCraft-Team`:** إذا كنت على **v4.2 أو أقدم**، حمّل آخر إصدار يدويًا مرة واحدة (فكّه في مجلد جديد، انسخ إليه مجلد `user` القديم، واختر `lichii.exe` الجديد في المشغّل). من `v4.2.1` فصاعدًا يحدّث Lichii نفسه تلقائيًا.
 
@@ -57,7 +57,7 @@
 
 1. **فكّ الضغط** عن `Lichii-Duskbloods.zip` في مسار قصير مثل `C:\Games\Lichii-Duskbloods\`، وأبقِ مجلد `user` بجانب `lichii.exe`.
 2. **المفاتيح والـ Firmware:** انسخ المفاتيح إلى `user\keys\` (أو من **Tools > Install Decryption Keys**)، ثم شغّل `lichii.exe` وثبّت الـ firmware من **Tools > Install Firmware** وأغلقه (لإنشاء ملفات الإعدادات).
-3. **إعداد `Play.Duskbloods.exe`:** ضعه بجانب `lichii.exe` وشغّله:
+3. **إعداد المشغّل:** شغّل `Play Duskbloods.exe` من المجلد الذي فككت الضغط فيه:
    - **Setup > Game:** اختر مجلد اللعبة (يحتوي على `base\exefs\main`) أو ملف `.nup`.
    - **Setup > Emulator:** اختر `lichii.exe` لهذه النسخة. **لا تضغط زر Patch** (الاتصال مدمج أصلًا).
    - **Online:** اتركه على **Just me** (لا يحتاج تعديل Firewall؛ غرف الأصدقاء لا تبدأ المباريات بعد).
@@ -90,7 +90,7 @@
 
 | المشكلة | الحل |
 |---|---|
-| **توقف عند البداية / "checking save data" / يطلب إنترنت** | شغّل من `Play.Duskbloods.exe`، أعد المحاولة مرة بعد أول فكّ ضغط، أوقف **Host redirect** في إعدادات Network داخل Lichii، اختر **Just me**، وتأكد من عدم وجود أسطر حمراء في سجل المشغّل (`Port 18443` أو مفاتيح ناقصة). إذا عدّلت `launcher_settings.json` يدويًا فاحذفه. |
+| **توقف عند البداية / "checking save data" / يطلب إنترنت** | شغّل من `Play Duskbloods.exe`، أعد المحاولة مرة بعد أول فكّ ضغط، أوقف **Host redirect** في إعدادات Network داخل Lichii، اختر **Just me**، وتأكد من عدم وجود أسطر حمراء في سجل المشغّل (`Port 18443` أو مفاتيح ناقصة). إذا عدّلت `launcher_settings.json` يدويًا فاحذفه. |
 | **الخطأ `2321-4992`** | المشغّل يفتح نسخة Lichii قديمة — اختر `lichii.exe` الجديد من تبويب Setup. |
 | **الخطأ `2153-0513`** | تلف ملف الحفظ — انقل مجلد الحفظ داخل `user\nand\user\save\` وأعد التشغيل. |
 | **شاشة سوداء بعد التحديث / التحميل** | احذف `user\cache\shader\` بعد التحديث، أو أعد تشغيل اللعبة. *(أول تشغيل يقطّع قليلًا لإعادة بناء الـ shaders).* |
