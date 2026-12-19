@@ -25,6 +25,10 @@ namespace Core::WindowTrace {
 class Session;
 }
 
+namespace Core::Plugin {
+class InstructionHooks;
+}
+
 namespace Kernel {
 enum class DebugWatchpointType : u8;
 class KProcess;
@@ -95,6 +99,9 @@ public:
     Kernel::KThread* m_current_thread{};
     Kernel::KScheduler* m_current_scheduler{};
     std::shared_ptr<WindowTrace::Session> m_window_trace;
+    // EDEN_NX2_PLUGIN instruction hooks of this process (null: none); looked up at the first fetch
+    std::shared_ptr<const Plugin::InstructionHooks> m_plugin_hooks;
+    bool m_plugin_hooks_looked_up{};
     const bool m_debugger_enabled{};
     const bool m_check_memory_access{};
     const bool m_allow_ro_const_fold{};

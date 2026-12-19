@@ -130,6 +130,10 @@ std::optional<IPv4Address> GetHostIPv4Address();
 /// @return nullopt outside a room, while still joining it and while LAN play is active
 std::optional<IPv4Address> GetRoomIPv4Address();
 
+/// EDEN_NX2_PLUGIN: lets a loaded plugin replace the console's own IPv4 address as the guest
+/// sees it (nifm); does nothing without a plugin.
+void ApplyPluginOwnAddress(IPv4Address& address);
+
 /// While LAN play carries LDN, the guest keeps host sockets and its real address in a room too
 bool IsDirectLanActive();
 void SetDirectLanActive(bool active);
