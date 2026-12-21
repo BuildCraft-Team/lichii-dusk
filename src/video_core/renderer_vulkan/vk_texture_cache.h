@@ -24,6 +24,7 @@
 #include "video_core/renderer_vulkan/vk_streamline_dlss.h"
 #endif
 #include "video_core/renderer_vulkan/vk_render_pass_cache.h"
+#include "video_core/renderer_vulkan/present/frame_gen_game_inputs.h"
 #include "video_core/renderer_vulkan/vk_staging_buffer_pool.h"
 #include "video_core/texture_cache/depth_image_reuse.h"
 #include "video_core/texture_cache/image_view_base.h"
@@ -370,6 +371,13 @@ public:
     /// The game DLSS network's health check (ProbeGameDlssOutput), created on first use.
     std::unique_ptr<DlssNetworkProbe> dlss_network_probe;
     std::optional<std::chrono::steady_clock::time_point> fsr3_last_evaluation;
+    /// The Duskbloods' motion vectors and depth, kept for frame generation (FrameGenGameInputs).
+    FrameGenGameInputs frame_gen_inputs;
+    /// Copies an evaluation's motion vectors and depth (render_size of them) into
+    /// frame_gen_inputs.
+    void CaptureFrameGenInputs(ImageView& motion_vectors, ImageView& depth,
+                               std::array<u32, 2> render_size, std::array<f32, 2> motion_scale,
+                               bool reset);
 
     /// Draws an upscaler's RGBA16F output into the DLSS output and returns it to GENERAL.
     void DrawUpscaledOutput(Framebuffer* dst_framebuffer, VkImageView view, VkImage image,

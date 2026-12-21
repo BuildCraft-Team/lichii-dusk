@@ -26,11 +26,15 @@ layout(push_constant) uniform PushConstants {
 // still.
 const float MOTION_COST = 0.002;
 // In the refinement, prefer the motion the coarser level predicted for this pixel, so flat areas
-// (sky) follow their surroundings instead of matching noise.
-const float PREDICTOR_COST = 0.01;
+// (sky) follow their surroundings instead of matching noise. At 0.01 leaving a wrong (0, 0) for a
+// neighbour's camera pan cost more than a whole dark wall's match, pinning buildings in place.
+const float PREDICTOR_COST = 0.002;
 // Per-tap difference cap, so a few mismatched taps (a static HUD edge in the block) cannot
 // outweigh the rest of the block.
 const float TAP_LIMIT = 0.1;
+// Weight of the blocks' brightness difference, which the zero-mean comparison ignores: without it
+// a dark wall matches bright sky of the same pattern. A fade changes every candidate alike.
+const float MEAN_WEIGHT = 0.5;
 
 // 5x5 blocks: 3x3 ones match the wrong offset on pixel art and other fine, repeating detail. Each
 // block is compared without its mean, so fades and menus darkening the scene don't make the search
@@ -55,7 +59,7 @@ float Cost(ivec2 p, ivec2 d, ivec2 last) {
         sum += min(abs((current_block[i] - current_mean) - (previous_block[i] - previous_mean)),
                    TAP_LIMIT);
     }
-    return sum;
+    return sum + MEAN_WEIGHT * abs(current_mean - previous_mean);
 }
 
 void main() {
@@ -107,6 +111,9 @@ void main() {
                 if (n > 0 && predictor == own) {
                     continue;
                 }
+            } else if (own == ivec2(0)) {
+                // The search around zero already ran as this pixel's own prediction.
+                continue;
             }
             for (int y = -radius; y <= radius; ++y) {
                 for (int x = -radius; x <= radius; ++x) {

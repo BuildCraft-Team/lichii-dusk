@@ -33,6 +33,12 @@ public:
 
     void Reset();
 
+    /// The generations really made for the frame just planned: none while the FPS gate pauses
+    /// frame generation or during its warm-up, so the rate without generation is measured then.
+    void NoteGenerated(size_t generations) {
+        issued_generations = generations;
+    }
+
     /// The smoothed time between real frames in seconds, or 0 while it is unknown.
     [[nodiscard]] f32 SmoothedInterval() const {
         return smoothed_interval;

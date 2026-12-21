@@ -63,6 +63,9 @@ std::optional<Loaded> Load() {
     if (!complete) {
         return std::nullopt;
     }
+#define FLYHIGH_OPTIONAL_SYMBOL(name) (void)loaded.library.GetSymbol(#name, &loaded.functions.name);
+    FLYHIGH_VULKAN_INTEROP_FUNCTIONS(FLYHIGH_OPTIONAL_SYMBOL)
+#undef FLYHIGH_OPTIONAL_SYMBOL
     return loaded;
 }
 

@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -265,18 +266,28 @@ void CopyPresentedFrame(vk::CommandBuffer cmdbuf, VkImage source, LsfgImage& des
 FrameGen::FrameGen(MemoryAllocator& memory_allocator_, Scheduler& scheduler_)
     : memory_allocator{memory_allocator_}, scheduler{scheduler_} {}
 
-FrameGen::~FrameGen() = default;
+FrameGen::~FrameGen() {
+#ifdef HAS_FLYHIGH
+    flyhigh.reset();
+    if (flyhigh_device_lifetime) {
+        std::scoped_lock lock{flyhigh_device_lifetime->mutex};
+        flyhigh_device_lifetime->alive = false;
+    }
+#endif
+}
 
 void FrameGen::Process(const Device& device, Frame* frame, VkFormat format,
-                       VkExtent2D guest_extent) {
+                       VkExtent2D guest_extent, bool gate_open,
+                       const FrameGenGameInputs& game_inputs, const FrameGenScreen& screen) {
     generated = false;
 
+    const bool frame_gen_enabled = Settings::values.frame_gen.GetValue();
     const Settings::FrameGenType chosen = Settings::values.frame_gen_type.GetValue();
     Settings::FrameGenType type = chosen == Settings::FrameGenType::NvidiaDlssG
                                       ? VideoCore::ActiveFrameGenType(chosen, DlssgBlocked())
                                       : chosen;
     // Like DLSS-G, FlyHigh gives way to Optical Flow while it can't run here.
-    const bool flyhigh_blocked = Settings::values.frame_gen.GetValue() &&
+    const bool flyhigh_blocked = frame_gen_enabled &&
                                  type == Settings::FrameGenType::FlyHigh &&
                                  FlyHighBlocked(frame->color_space);
     if (flyhigh_blocked) {
@@ -285,15 +296,31 @@ void FrameGen::Process(const Device& device, Frame* frame, VkFormat format,
     if (type == Settings::FrameGenType::Lsfg && !shaders) {
         shaders.emplace(device);
     }
-    unavailable = type == Settings::FrameGenType::Lsfg && !shaders->IsValid();
+    if (frame_gen_enabled && type == Settings::FrameGenType::OpticalFlow &&
+        !optical_flow_supported.has_value()) {
+        optical_flow_supported = OpticalFlowFrameGen::IsSupported(device);
+        if (!*optical_flow_supported) {
+            LOG_WARNING(
+                Render_Vulkan,
+                "Optical flow frame generation unavailable: this GPU lacks required Vulkan "
+                "storage image features (shaderStorageImageExtendedFormats={}, R32_UINT storage "
+                "atomics, or required storage image formats); frame generation disabled",
+                device.IsStorageImageExtendedFormatsSupported());
+        }
+    }
+    const bool lsfg_unavailable = type == Settings::FrameGenType::Lsfg && !shaders->IsValid();
+    const bool optical_flow_unavailable = frame_gen_enabled &&
+                                          type == Settings::FrameGenType::OpticalFlow &&
+                                          !optical_flow_supported.value_or(true);
+    unavailable = lsfg_unavailable || optical_flow_unavailable;
     const bool use_flyhigh = type == Settings::FrameGenType::FlyHigh;
 
     const bool nvidia_frame_gen = type == Settings::FrameGenType::NvidiaDlssG;
-    if (unavailable || !Settings::values.frame_gen.GetValue() || nvidia_frame_gen) {
-        if (!Settings::values.frame_gen.GetValue()) {
-            SetState(VideoCore::FrameGenState::Pending, format);
+    if (unavailable || !frame_gen_enabled || nvidia_frame_gen) {
+        if (!frame_gen_enabled) {
+            SetState(VideoCore::FrameGenState::Pending, format, type);
         } else if (nvidia_frame_gen) {
-            SetState(VideoCore::FrameGenState::NvidiaFrameGen, format);
+            SetState(VideoCore::FrameGenState::NvidiaFrameGen, format, type);
         }
         if (chain || optical_flow_chain || HasFlyHigh()) {
             scheduler.Finish();
@@ -302,16 +329,17 @@ void FrameGen::Process(const Device& device, Frame* frame, VkFormat format,
             ResetFlyHigh();
         }
         warm_streak = 0;
-        if (unavailable && Settings::values.frame_gen.GetValue()) {
-            SetState(shaders->IsDeviceSupported() ? VideoCore::FrameGenState::MissingLosslessDll
-                                                  : VideoCore::FrameGenState::UnsupportedGpu,
-                     format);
+        if (unavailable && frame_gen_enabled) {
+            SetState(lsfg_unavailable && shaders->IsDeviceSupported()
+                         ? VideoCore::FrameGenState::MissingLosslessDll
+                         : VideoCore::FrameGenState::UnsupportedGpu,
+                     format, type);
         }
         return;
     }
 
     if (!frame->storage_view && !use_flyhigh) {
-        SetState(VideoCore::FrameGenState::UnsupportedSurface, format);
+        SetState(VideoCore::FrameGenState::UnsupportedSurface, format, type);
         warm_streak = 0;
         return;
     }
@@ -320,19 +348,86 @@ void FrameGen::Process(const Device& device, Frame* frame, VkFormat format,
     peak_guest_extent.height = (std::max)(peak_guest_extent.height, guest_extent.height);
 
     const f32 flow_scale = ConfiguredFlowScale(peak_guest_extent, extent);
-    // FlyHigh has no flow scale: rebuilding it would only cost a warm-up.
+    // Only LSFG has a flow scale: rebuilding the others for it would only cost a warm-up.
     if ((!chain && !optical_flow_chain && !HasFlyHigh()) || built_type != type ||
         built_extent.width != extent.width || built_extent.height != extent.height ||
-        built_format != format || (built_flow_scale != flow_scale && !use_flyhigh) ||
+        built_format != format ||
+        (built_flow_scale != flow_scale && type == Settings::FrameGenType::Lsfg) ||
         FlyHighSettingsChanged()) {
         Rebuild(device, extent, format, flow_scale, type);
         if (use_flyhigh && !HasFlyHigh()) {
-            SetState(VideoCore::FrameGenState::MissingFlyHigh, format);
+            SetState(VideoCore::FrameGenState::MissingFlyHigh, format, type);
+            return;
+        }
+        if (type == Settings::FrameGenType::OpticalFlow && !optical_flow_chain) {
+            SetState(VideoCore::FrameGenState::UnsupportedGpu, format, type);
             return;
         }
     }
     SetState(flyhigh_blocked ? VideoCore::FrameGenState::MissingFlyHigh
-                             : VideoCore::FrameGenState::Running, format);
+                             : VideoCore::FrameGenState::Running,
+             format, type);
+
+    // No captures of the game's motion while paused: nothing would read them.
+    game_inputs.paused.store(!gate_open, std::memory_order_relaxed);
+    if (!gate_open) {
+        // Paused: no flow, model or LSFG pass on the GPU and no generated frames counted. The
+        // warm-up starts over on resume as after a rebuild (count 0 re-primes the optical flow
+        // history), so the first generated frame is made from fresh frames, never from one held
+        // since before the pause.
+        game_inputs.ClearPending();
+        frame_count = 0;
+        warm_streak = 0;
+        pacer.NoteGenerated(0);
+#ifdef HAS_FLYHIGH
+        if (flyhigh && !paused) {
+            flyhigh->Reset();
+        }
+#endif
+        paused = true;
+        LogActivity();
+        return;
+    }
+    paused = false;
+
+    const bool use_optical_flow = type == Settings::FrameGenType::OpticalFlow;
+    // Optical flow follows the game's motion vectors and depth while its upscaler ran within the
+    // last few presents (ring-buffered FIFO matches FRAMES_AHEAD=2), and searches for motion
+    // otherwise (menus, movies, loads). Either switch, and the upscaler's own restart (a cut, a
+    // load), start the warm-up again: nothing is generated across them.
+    std::optional<OpticalFlowGameMotion> game;
+    {
+        constexpr u32 GAME_MOTION_HOLD = 4;
+        const FrameGenGameInputs::Capture capture = game_inputs.PopForPresent();
+        const bool fresh = capture.sequence != game_sequence;
+        game_sequence = capture.sequence;
+        presents_without_capture =
+            fresh ? 0 : (std::min)(presents_without_capture, GAME_MOTION_HOLD) + 1;
+        if (use_optical_flow && capture.sequence != 0 &&
+            presents_without_capture < GAME_MOTION_HOLD && screen.rect.extent.width != 0 &&
+            screen.rect.extent.height != 0) {
+            game = OpticalFlowGameMotion{
+                .motion = capture.motion,
+                .depth = capture.depth,
+                .render_size = capture.render_size,
+                .motion_scale = capture.motion_scale,
+                .screen = screen.rect,
+                .crop = screen.crop,
+                .depth_inverted = capture.depth_inverted,
+            };
+        }
+        if (game.has_value() != game_motion || (game && fresh && capture.reset)) {
+            frame_count = 0;
+            warm_streak = 0;
+        }
+        if (game.has_value() != game_motion) {
+            LOG_INFO(Render_Vulkan, "Frame generation (optical flow): {}",
+                     game ? fmt::format("follows the game's motion vectors and depth ({}x{})",
+                                        capture.render_size.width, capture.render_size.height)
+                          : std::string{"searches for motion (no game motion vectors)"});
+        }
+        game_motion = game.has_value();
+    }
 
     const u64 count = frame_count++;
     last_count = count;
@@ -341,14 +436,14 @@ void FrameGen::Process(const Device& device, Frame* frame, VkFormat format,
     const bool warm = plan.warm && count + 1 >= LSFG_REQUIRED_FRAMES;
     warm_streak = warm ? warm_streak + 1 : 0;
     generated = warm && warm_streak >= LSFG_RECURRENCE_FRAMES && plan.generations > 0;
+    pacer.NoteGenerated(GeneratedFrameCount());
     generated_frames.fetch_add(GeneratedFrameCount(), std::memory_order_relaxed);
     LogActivity();
 
-    const bool use_optical_flow = type == Settings::FrameGenType::OpticalFlow;
-
     if (use_optical_flow && optical_flow_chain) {
         scheduler.RequestOutsideRenderPassOperationContext();
-        optical_flow_chain->Process(device, scheduler, *frame->image, *frame->storage_view, count);
+        optical_flow_chain->Process(device, scheduler, *frame->image, *frame->storage_view, count,
+                                    game ? &*game : nullptr);
 #ifdef HAS_FLYHIGH
     } else if (flyhigh) {
         const size_t wanted = GeneratedFrameCount();
@@ -365,7 +460,7 @@ void FrameGen::Process(const Device& device, Frame* frame, VkFormat format,
                         error.what());
             flyhigh.reset();
             flyhigh_failed = true;
-            SetState(VideoCore::FrameGenState::MissingFlyHigh, format);
+            SetState(VideoCore::FrameGenState::MissingFlyHigh, format, type);
         }
         if (made != wanted) {
             generated = made > 0;
@@ -393,7 +488,8 @@ void FrameGen::Process(const Device& device, Frame* frame, VkFormat format,
     }
 }
 
-void FrameGen::SetState(VideoCore::FrameGenState new_state, VkFormat format) {
+void FrameGen::SetState(VideoCore::FrameGenState new_state, VkFormat format,
+                        Settings::FrameGenType active_type) {
     if (state.exchange(new_state, std::memory_order_relaxed) == new_state) {
         return;
     }
@@ -441,9 +537,11 @@ void FrameGen::SetState(VideoCore::FrameGenState new_state, VkFormat format) {
 #endif
         break;
     case VideoCore::FrameGenState::UnsupportedGpu:
-        LOG_WARNING(Render_Vulkan,
-                    "Frame generation is on but not running: this GPU lacks Vulkan features LSFG "
-                    "needs. Optical flow may still work");
+        if (active_type == Settings::FrameGenType::Lsfg) {
+            LOG_WARNING(Render_Vulkan,
+                        "Frame generation is on but not running: this GPU lacks Vulkan features "
+                        "LSFG needs. Optical flow may still work");
+        }
         break;
     default:
         break;
@@ -470,7 +568,8 @@ void FrameGen::LogActivity() {
         if (activity.generated == 0) {
             LOG_INFO(Render_Vulkan,
                      "Frame generation ({}) idle: {:.0f} game FPS, no frames generated. It waits "
-                     "while the game is below 10 FPS, after hitches, once the target is met and "
+                     "while the game is below the FPS gate (EDEN_NX2_FG_MIN_FPS), after hitches, "
+                     "once the target is met and "
                      "while the display takes no more presents",
                      ModeText(built_type), static_cast<f32>(activity.frames) / seconds);
         } else {
@@ -502,22 +601,20 @@ size_t FrameGen::GeneratedFrameCount() const {
     return generated ? last_generations : 0;
 }
 
-void FrameGen::GenerateInto(const Device& device, Frame* destination, size_t generation) {
+VkSemaphore FrameGen::GenerateInto(const Device& device, Frame* destination, size_t generation) {
     const bool use_optical_flow = built_type == Settings::FrameGenType::OpticalFlow;
 
 #ifdef HAS_FLYHIGH
     if (flyhigh) {
-        flyhigh->Generate(scheduler, *destination->image, generation);
-        return;
+        return flyhigh->Generate(scheduler, *destination->image, generation);
     }
 #endif
     if (use_optical_flow && optical_flow_chain) {
         const f32 blend = static_cast<f32>(generation + 1) / static_cast<f32>(last_generations + 1);
-        const f32 flow_scale = ConfiguredFlowScale(peak_guest_extent, built_extent);
 
         scheduler.RequestOutsideRenderPassOperationContext();
         optical_flow_chain->Generate(device, scheduler, *destination->image,
-                                     *destination->storage_view, blend, flow_scale);
+                                     *destination->storage_view, blend);
     } else if (chain) {
         chain->SetTarget(device, last_generations, generation, destination->index,
                          *destination->storage_view);
@@ -532,6 +629,17 @@ void FrameGen::GenerateInto(const Device& device, Frame* destination, size_t gen
                                       extent);
         });
     }
+    return VK_NULL_HANDLE;
+}
+
+void FrameGen::NoteGeneratedSubmitTick(u64 tick) {
+#ifdef HAS_FLYHIGH
+    if (flyhigh) {
+        flyhigh->NoteSubmittedTick(tick);
+    }
+#else
+    (void)tick;
+#endif
 }
 
 bool FrameGen::FlyHighBlocked(VkColorSpaceKHR color_space) const {
@@ -583,12 +691,23 @@ void FrameGen::Rebuild(const Device& device, VkExtent2D extent, VkFormat format,
     built_type = type;
 
     if (built_type == Settings::FrameGenType::OpticalFlow) {
+        if (!optical_flow_supported.has_value()) {
+            optical_flow_supported = OpticalFlowFrameGen::IsSupported(device);
+        }
+        if (!*optical_flow_supported) {
+            unavailable = true;
+            return;
+        }
         optical_flow_chain.emplace(device, memory_allocator, extent, format);
     } else if (built_type == Settings::FrameGenType::FlyHigh) {
 #ifdef HAS_FLYHIGH
         built_flyhigh = ConfiguredFlyHighSettings();
+        if (!flyhigh_device_lifetime) {
+            flyhigh_device_lifetime = std::make_shared<FlyHighFrameGen::DeviceLifetime>();
+        }
         try {
-            flyhigh.emplace(device, memory_allocator, extent, format, built_flyhigh);
+            flyhigh.emplace(device, memory_allocator, extent, format, built_flyhigh,
+                            flyhigh_device_lifetime);
             unavailable = false;
         } catch (const vk::Exception& error) {
             if (error.GetResult() == VK_ERROR_DEVICE_LOST) {

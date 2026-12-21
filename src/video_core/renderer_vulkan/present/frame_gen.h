@@ -5,11 +5,13 @@
 
 #include <atomic>
 #include <chrono>
+#include <memory>
 #include <optional>
 
 #include "common/common_types.h"
 #include "common/settings_enums.h"
 #include "video_core/renderer_base.h"
+#include "video_core/renderer_vulkan/present/frame_gen_game_inputs.h"
 #include "video_core/renderer_vulkan/present/frame_gen_pacer.h"
 #include "video_core/renderer_vulkan/present/lsfg_chain.h"
 #include "video_core/renderer_vulkan/present/lsfg_shaders.h"
@@ -30,7 +32,13 @@ public:
     explicit FrameGen(MemoryAllocator& memory_allocator, Scheduler& scheduler);
     ~FrameGen();
 
-    void Process(const Device& device, Frame* frame, VkFormat format, VkExtent2D guest_extent);
+    /// gate_open: false while the FPS gate (FrameGenGateOpen) pauses frame generation; then no
+    /// frame generation work runs and the warm-up starts over on resume.
+    /// game_inputs, screen: the game's motion vectors and depth (The Duskbloods) and where its
+    /// image lies in the frame; optical flow follows them while the game's upscaler runs.
+    void Process(const Device& device, Frame* frame, VkFormat format, VkExtent2D guest_extent,
+                 bool gate_open, const FrameGenGameInputs& game_inputs,
+                 const FrameGenScreen& screen);
 
     /// free_frames: the present frames free now (PresentManager::FreeFrames).
     /// blocked: the time the renderer waited for the present thread since the last call.
@@ -44,7 +52,9 @@ public:
         return pacer.SmoothedInterval();
     }
 
-    void GenerateInto(const Device& device, Frame* destination, size_t generation);
+    [[nodiscard]] VkSemaphore GenerateInto(const Device& device, Frame* destination,
+                                           size_t generation);
+    void NoteGeneratedSubmitTick(u64 tick);
     void DrainFlyHighSubmissions();
 
     [[nodiscard]] VideoCore::FrameGenStatus CurrentStatus() const {
@@ -60,7 +70,8 @@ private:
     [[nodiscard]] bool FlyHighBlocked(VkColorSpaceKHR color_space) const;
     void ResetFlyHigh();
     /// Updates the status bar state and logs each change with its reason.
-    void SetState(VideoCore::FrameGenState new_state, VkFormat format);
+    void SetState(VideoCore::FrameGenState new_state, VkFormat format,
+                  Settings::FrameGenType active_type);
     /// Logs every 10 s how many frames were generated, when that changes.
     void LogActivity();
     void DumpDebugImages(u64 count);
@@ -71,7 +82,9 @@ private:
     std::optional<LsfgShaders> shaders;
     std::optional<LsfgChain> chain;
     std::optional<OpticalFlowFrameGen> optical_flow_chain;
+    std::optional<bool> optical_flow_supported;
 #ifdef HAS_FLYHIGH
+    std::shared_ptr<FlyHighFrameGen::DeviceLifetime> flyhigh_device_lifetime;
     std::optional<FlyHighFrameGen> flyhigh;
     bool flyhigh_failed{};
     FlyHighSettings built_flyhigh{};
@@ -87,6 +100,12 @@ private:
     u64 last_count{};
     size_t last_generations{};
     u32 warm_streak{};
+    /// The last game input capture seen, the presents since a new one, and whether optical flow
+    /// follows the game's motion.
+    u64 game_sequence{};
+    u32 presents_without_capture{~0U};
+    bool game_motion{};
+    bool paused{};
     bool generated{};
     bool unavailable{};
     bool dumped{};

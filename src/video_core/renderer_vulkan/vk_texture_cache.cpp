@@ -60,6 +60,7 @@
 #include "video_core/texture_cache/util.h"
 #include "video_core/dlss_contract.h"
 #include "video_core/dlss_evaluation.h"
+#include "video_core/fire_emblem_upscale.h"
 #include "video_core/legends_za_upscale.h"
 #include "video_core/scarlet_upscale.h"
 #include "video_core/vulkan_common/vulkan_device.h"
@@ -2460,6 +2461,257 @@ std::optional<VideoCore::GameDlssProbe> TextureCacheRuntime::ProbeGameDlssOutput
                                      input_region.value_or(std::array<u32, 2>{}));
 }
 
+/// Optical flow frame generation follows The Duskbloods' motion vectors and depth: frame
+/// generation is on with optical flow and EDEN_NX2_FG_GAME_MV is not 0.
+static bool FrameGenWantsGameInputs() {
+    static const bool enabled = [] {
+        const char* const value = std::getenv("EDEN_NX2_FG_GAME_MV");
+        return value == nullptr || value[0] != '0';
+    }();
+    return enabled && Settings::values.frame_gen.GetValue() &&
+           Settings::values.frame_gen_type.GetValue() == Settings::FrameGenType::OpticalFlow &&
+           Settings::GetCurrentProgramID() == VideoCommon::FireEmblemUpscale::DuskbloodsProgramId;
+}
+
+static bool IsReversedZDepth(PixelFormat depth_fmt) {
+    return depth_fmt == PixelFormat::D32_FLOAT || depth_fmt == PixelFormat::D32_FLOAT_S8_UINT ||
+           Settings::GetCurrentProgramID() == VideoCommon::FireEmblemUpscale::DuskbloodsProgramId;
+}
+
+void TextureCacheRuntime::CaptureFrameGenInputs(ImageView& motion_vectors, ImageView& depth,
+                                                std::array<u32, 2> render_size,
+                                                std::array<f32, 2> motion_scale, bool reset) {
+    const Image* const backing_depth = depth.BackingImage();
+    const PixelFormat depth_pixel_format =
+        backing_depth ? backing_depth->info.format : depth.format;
+    const auto warn_once = [](const char* reason, PixelFormat depth_fmt, PixelFormat motion_fmt,
+                              VkFormat host_fmt) {
+        static bool logged{};
+        if (!std::exchange(logged, true)) {
+            LOG_WARNING(Render_Vulkan,
+                        "Frame generation skipped game motion/depth ({}): guest depth {}, host "
+                        "VkFormat {}, motion {}; falling back to luma search",
+                        reason, static_cast<u32>(depth_fmt), static_cast<u32>(host_fmt),
+                        static_cast<u32>(motion_fmt));
+        }
+    };
+    if (!VideoCommon::DlssContract::IsUpscalerDepthFormat(depth_pixel_format) ||
+        motion_vectors.format != PixelFormat::R16G16_FLOAT || render_size[0] == 0 ||
+        render_size[1] == 0) {
+        warn_once("unsupported format or empty render size", depth_pixel_format,
+                  motion_vectors.format, VK_FORMAT_UNDEFINED);
+        return;
+    }
+    FrameGenGameInputs& inputs = frame_gen_inputs;
+    const VkFormat depth_format =
+        MaxwellToVK::SurfaceFormat(device, FormatType::Optimal, false, depth_pixel_format).format;
+    const VkExtent2D size{render_size[0], render_size[1]};
+    const VkExtent2D capacity{(std::max)(inputs.capacity.width, size.width),
+                              (std::max)(inputs.capacity.height, size.height)};
+    const bool recreate = !inputs.slots[0].motion_image || inputs.depth_format != depth_format ||
+                          capacity.width > inputs.capacity.width ||
+                          capacity.height > inputs.capacity.height;
+    if (recreate) {
+        constexpr VkFormatFeatureFlags REQUIRED_FEATURES =
+            VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT | VK_FORMAT_FEATURE_TRANSFER_DST_BIT;
+        if ((device.GetPhysical().GetFormatProperties(depth_format).optimalTilingFeatures &
+             REQUIRED_FEATURES) != REQUIRED_FEATURES) {
+            warn_once("depth format lacks SAMPLED/TRANSFER_DST", depth_pixel_format,
+                      motion_vectors.format, depth_format);
+            return;
+        }
+        if (inputs.slots[0].motion_image) {
+            scheduler.Finish(); // frame generation may still read the old ring slots
+        }
+        const auto create = [&](VkFormat format) {
+            return memory_allocator.CreateImage(VkImageCreateInfo{
+                .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+                .pNext = nullptr,
+                .flags = 0,
+                .imageType = VK_IMAGE_TYPE_2D,
+                .format = format,
+                .extent = {capacity.width, capacity.height, 1},
+                .mipLevels = 1,
+                .arrayLayers = 1,
+                .samples = VK_SAMPLE_COUNT_1_BIT,
+                .tiling = VK_IMAGE_TILING_OPTIMAL,
+                .usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+                .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
+                .queueFamilyIndexCount = 0,
+                .pQueueFamilyIndices = nullptr,
+                .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+            });
+        };
+        const auto view_of = [&](const vk::Image& image, VkFormat format,
+                                 VkImageAspectFlags aspect) {
+            return device.GetLogical().CreateImageView(VkImageViewCreateInfo{
+                .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+                .pNext = nullptr,
+                .flags = 0,
+                .image = *image,
+                .viewType = VK_IMAGE_VIEW_TYPE_2D,
+                .format = format,
+                .components{},
+                .subresourceRange{
+                    .aspectMask = aspect,
+                    .baseMipLevel = 0,
+                    .levelCount = 1,
+                    .baseArrayLayer = 0,
+                    .layerCount = 1,
+                },
+            });
+        };
+        std::array<FrameGenGameInputs::Slot, FrameGenGameInputs::RING_SIZE> new_slots;
+        for (auto& slot : new_slots) {
+            slot.motion_image = create(VK_FORMAT_R16G16_SFLOAT);
+            slot.motion_view =
+                view_of(slot.motion_image, VK_FORMAT_R16G16_SFLOAT, VK_IMAGE_ASPECT_COLOR_BIT);
+            slot.depth_image = create(depth_format);
+            slot.depth_view = view_of(slot.depth_image, depth_format, VK_IMAGE_ASPECT_DEPTH_BIT);
+            slot.initialized = false;
+        }
+        std::scoped_lock lock{inputs.mutex};
+        inputs.slots = std::move(new_slots);
+        inputs.write_cursor = 0;
+        inputs.read_cursor = 0;
+        inputs.last_popped = {};
+        inputs.depth_format = depth_format;
+        inputs.capacity = capacity;
+    }
+
+    const bool depth_inverted = IsReversedZDepth(depth_pixel_format);
+    {
+        static VkFormat logged_format{VK_FORMAT_UNDEFINED};
+        static bool logged_polarity{};
+        static bool logged_once{};
+        if (!logged_once || logged_format != depth_format || logged_polarity != depth_inverted) {
+            logged_once = true;
+            logged_format = depth_format;
+            logged_polarity = depth_inverted;
+            LOG_INFO(Render_Vulkan,
+                     "Frame generation game inputs ready: {}x{} (capacity {}x{}, {} ring slots), "
+                     "guest depth {} (VkFormat {}), reversed_z={}",
+                     size.width, size.height, capacity.width, capacity.height,
+                     FrameGenGameInputs::RING_SIZE, static_cast<u32>(depth_pixel_format),
+                     static_cast<u32>(depth_format), depth_inverted);
+        }
+    }
+
+    const size_t slot_index = inputs.write_cursor % FrameGenGameInputs::RING_SIZE;
+    FrameGenGameInputs::Slot& slot = inputs.slots[slot_index];
+    const bool slot_fresh = !slot.initialized;
+    slot.initialized = true;
+
+    scheduler.RequestOutsideRenderPassOperationContext();
+    scheduler.Record([source_motion = motion_vectors.ImageHandle(),
+                      motion_mip = static_cast<u32>(motion_vectors.range.base.level),
+                      motion_layer = static_cast<u32>(motion_vectors.range.base.layer),
+                      source_depth = depth.ImageHandle(),
+                      depth_mip = static_cast<u32>(depth.range.base.level),
+                      depth_layer = static_cast<u32>(depth.range.base.layer),
+                      depth_aspects = ImageAspectMask(depth_pixel_format),
+                      motion_copy = *slot.motion_image, depth_copy = *slot.depth_image,
+                      slot_fresh, size](vk::CommandBuffer cmdbuf) {
+        constexpr VkAccessFlags WRITES =
+            VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT |
+            VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+        const auto barrier = [](VkImage image, VkImageAspectFlags aspects, u32 mip, u32 layer,
+                                VkAccessFlags src_access, VkAccessFlags dst_access,
+                                VkImageLayout old_layout) {
+            return VkImageMemoryBarrier{
+                .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+                .pNext = nullptr,
+                .srcAccessMask = src_access,
+                .dstAccessMask = dst_access,
+                .oldLayout = old_layout,
+                .newLayout = VK_IMAGE_LAYOUT_GENERAL,
+                .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .image = image,
+                .subresourceRange{
+                    .aspectMask = aspects,
+                    .baseMipLevel = mip,
+                    .levelCount = 1,
+                    .baseArrayLayer = layer,
+                    .layerCount = 1,
+                },
+            };
+        };
+        const VkImageLayout copy_layout =
+            slot_fresh ? VK_IMAGE_LAYOUT_UNDEFINED : VK_IMAGE_LAYOUT_GENERAL;
+        const std::array before{
+            barrier(source_motion, VK_IMAGE_ASPECT_COLOR_BIT, motion_mip, motion_layer, WRITES,
+                    VK_ACCESS_TRANSFER_READ_BIT, VK_IMAGE_LAYOUT_GENERAL),
+            barrier(source_depth, depth_aspects, depth_mip, depth_layer, WRITES,
+                    VK_ACCESS_TRANSFER_READ_BIT, VK_IMAGE_LAYOUT_GENERAL),
+            barrier(motion_copy, VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, VK_ACCESS_SHADER_READ_BIT,
+                    VK_ACCESS_TRANSFER_WRITE_BIT, copy_layout),
+            barrier(depth_copy, depth_aspects, 0, 0, VK_ACCESS_SHADER_READ_BIT,
+                    VK_ACCESS_TRANSFER_WRITE_BIT, copy_layout),
+        };
+        cmdbuf.PipelineBarrier(VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                               0, {}, {}, before);
+        const auto region = [&](VkImageAspectFlags aspect, u32 mip, u32 layer) {
+            return VkImageCopy{
+                .srcSubresource{
+                    .aspectMask = aspect,
+                    .mipLevel = mip,
+                    .baseArrayLayer = layer,
+                    .layerCount = 1,
+                },
+                .srcOffset = {0, 0, 0},
+                .dstSubresource{
+                    .aspectMask = aspect,
+                    .mipLevel = 0,
+                    .baseArrayLayer = 0,
+                    .layerCount = 1,
+                },
+                .dstOffset = {0, 0, 0},
+                .extent = {size.width, size.height, 1},
+            };
+        };
+        cmdbuf.CopyImage(source_motion, VK_IMAGE_LAYOUT_GENERAL, motion_copy,
+                         VK_IMAGE_LAYOUT_GENERAL,
+                         region(VK_IMAGE_ASPECT_COLOR_BIT, motion_mip, motion_layer));
+        cmdbuf.CopyImage(source_depth, VK_IMAGE_LAYOUT_GENERAL, depth_copy,
+                         VK_IMAGE_LAYOUT_GENERAL,
+                         region(depth_aspects, depth_mip, depth_layer));
+        const std::array after{
+            barrier(source_motion, VK_IMAGE_ASPECT_COLOR_BIT, motion_mip, motion_layer,
+                    VK_ACCESS_TRANSFER_READ_BIT, VK_ACCESS_SHADER_READ_BIT | WRITES,
+                    VK_IMAGE_LAYOUT_GENERAL),
+            barrier(source_depth, depth_aspects, depth_mip, depth_layer,
+                    VK_ACCESS_TRANSFER_READ_BIT,
+                    VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT |
+                        WRITES,
+                    VK_IMAGE_LAYOUT_GENERAL),
+            barrier(motion_copy, VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, VK_ACCESS_TRANSFER_WRITE_BIT,
+                    VK_ACCESS_SHADER_READ_BIT, VK_IMAGE_LAYOUT_GENERAL),
+            barrier(depth_copy, depth_aspects, 0, 0, VK_ACCESS_TRANSFER_WRITE_BIT,
+                    VK_ACCESS_SHADER_READ_BIT, VK_IMAGE_LAYOUT_GENERAL),
+        };
+        cmdbuf.PipelineBarrier(VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                               0, {}, {}, after);
+    });
+
+    std::scoped_lock lock{inputs.mutex};
+    const u64 next_seq = inputs.write_cursor + 1;
+    slot.capture = FrameGenGameInputs::Capture{
+        .motion = *slot.motion_view,
+        .depth = *slot.depth_view,
+        .render_size = size,
+        .motion_scale = motion_scale,
+        .sequence = next_seq,
+        .depth_inverted = depth_inverted,
+        .reset = reset,
+    };
+    inputs.write_cursor = next_seq;
+    if (inputs.write_cursor - inputs.read_cursor > FrameGenGameInputs::RING_SIZE) {
+        inputs.read_cursor = inputs.write_cursor - FrameGenGameInputs::RING_SIZE;
+        inputs.slots[inputs.read_cursor % FrameGenGameInputs::RING_SIZE].capture.reset = true;
+    }
+}
+
 bool TextureCacheRuntime::UpscaleWithFsr3(Framebuffer* dst_framebuffer, ImageView& input_color,
                                           ImageView& motion_vectors, ImageView& depth,
                                           std::array<u32, 2> render_size,
@@ -2477,6 +2729,9 @@ bool TextureCacheRuntime::UpscaleWithFsr3(Framebuffer* dst_framebuffer, ImageVie
             : 1000.0f / 30.0f;
     const bool reset = !fsr3_last_evaluation || frame_time_ms > 250.0f;
     fsr3_last_evaluation = now;
+    if (FrameGenWantsGameInputs() && !frame_gen_inputs.paused.load(std::memory_order_relaxed)) {
+        CaptureFrameGenInputs(motion_vectors, depth, render_size, motion_scale, reset);
+    }
 #ifdef EGLANTINE_STREAMLINE
     if (UpscaleWithDlss(dst_framebuffer, input_color, motion_vectors, depth, render_size, jitter,
                         motion_scale, reset, preserve_native)) {
@@ -2486,8 +2741,10 @@ bool TextureCacheRuntime::UpscaleWithFsr3(Framebuffer* dst_framebuffer, ImageVie
     if (fsr3_unsupported) {
         return false;
     }
-    // Reversed D32 depth (Fire Emblem, The Duskbloods) or standard D24 depth (Fast Fusion).
-    const auto fsr3_profile = depth.format == PixelFormat::D32_FLOAT
+    // [LICHII-DUSK] Reversed-Z depth for D32/D32S8 and The Duskbloods' reversed-Z D24S8 target.
+    const Image* const backing_depth = depth.BackingImage();
+    const PixelFormat depth_fmt = backing_depth ? backing_depth->info.format : depth.format;
+    const auto fsr3_profile = IsReversedZDepth(depth_fmt)
                                   ? Fsr3Upscaler::Profile::HdrReversedDepth
                                   : Fsr3Upscaler::Profile::HdrStandardDepth;
     if (fsr3_upscaler && fsr3_upscaler->GetProfile() != fsr3_profile) {
@@ -2574,7 +2831,8 @@ void TextureCacheRuntime::DrawUpscaledOutput(Framebuffer* dst_framebuffer, VkIma
             .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
             .pNext = nullptr,
             .srcAccessMask = VK_ACCESS_SHADER_READ_BIT,
-            .dstAccessMask = VK_ACCESS_SHADER_WRITE_BIT,
+            .dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT |
+                             VK_ACCESS_TRANSFER_WRITE_BIT,
             .oldLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
             .newLayout = VK_IMAGE_LAYOUT_GENERAL,
             .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
@@ -2589,7 +2847,9 @@ void TextureCacheRuntime::DrawUpscaledOutput(Framebuffer* dst_framebuffer, VkIma
             },
         };
         cmdbuf.PipelineBarrier(VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
-                               VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, barrier);
+                               VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT |
+                                   VK_PIPELINE_STAGE_TRANSFER_BIT,
+                               0, barrier);
     });
 }
 
@@ -2626,10 +2886,14 @@ bool TextureCacheRuntime::UpscaleWithDlss(Framebuffer* dst_framebuffer, ImageVie
         }
     }
     const auto image = [&](ImageView& view, VkImageView handle, VkImageAspectFlags aspect) {
+        const Image* const backing = view.BackingImage();
+        const PixelFormat backing_format = backing ? backing->info.format : view.format;
+        const PixelFormat format =
+            aspect == VK_IMAGE_ASPECT_DEPTH_BIT ? backing_format : view.format;
         return StreamlineDlssUpscaler::Image{
             .view = handle,
             .image = view.ImageHandle(),
-            .format = MaxwellToVK::SurfaceFormat(device, FormatType::Optimal, false, view.format)
+            .format = MaxwellToVK::SurfaceFormat(device, FormatType::Optimal, false, format)
                           .format,
             .range{
                 .aspectMask = aspect,
@@ -2638,13 +2902,15 @@ bool TextureCacheRuntime::UpscaleWithDlss(Framebuffer* dst_framebuffer, ImageVie
                 .baseArrayLayer = static_cast<u32>(view.range.base.layer),
                 .layerCount = 1,
             },
-            .barrier_aspect = ImageAspectMask(view.format),
+            .barrier_aspect = ImageAspectMask(backing_format),
         };
     };
     const bool native_resolution =
         Settings::GetNvidiaDlssRuntimeSettings().quality == Settings::NvidiaDlssQuality::Native;
     const VkExtent2D extent = native_resolution ? VkExtent2D{render_size[0], render_size[1]}
                                                 : dst_framebuffer->RenderArea();
+    const Image* const backing_depth = depth.BackingImage();
+    const PixelFormat depth_fmt = backing_depth ? backing_depth->info.format : depth.format;
     bool upscaled{};
     try {
         upscaled = dlss_upscaler->Upscale({
@@ -2660,9 +2926,8 @@ bool TextureCacheRuntime::UpscaleWithDlss(Framebuffer* dst_framebuffer, ImageVie
             .motion_vector_scale = {motion_scale[0] * static_cast<f32>(render_size[0]),
                                     motion_scale[1] * static_cast<f32>(render_size[1])},
             .reset = reset,
-            // Reversed D32 depth (Fire Emblem, The Duskbloods) or standard D24 (Fast Fusion), as
-            // in UpscaleWithFsr3.
-            .depth_inverted = depth.format == PixelFormat::D32_FLOAT,
+            // Reversed D32/D32S8 depth (Fire Emblem) and The Duskbloods' reversed-Z D24S8.
+            .depth_inverted = IsReversedZDepth(depth_fmt),
         });
     } catch (const vk::Exception& exception) {
         LOG_WARNING(Render_Vulkan, "NVIDIA DLSS evaluation unavailable ({}); {}", exception.what(),
@@ -3277,6 +3542,53 @@ void TextureCacheRuntime::CopyImage(Image& dst, Image& src,
     const VkImage src_image = src.Handle();
     scheduler.RequestOutsideRenderPassOperationContext();
     scheduler.Record([dst_image, src_image, aspect_mask, vk_copies](vk::CommandBuffer cmdbuf) {
+        static constexpr VkAccessFlags WRITE_ACCESS =
+            VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT |
+            VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+        static constexpr VkAccessFlags ALL_ACCESS =
+            WRITE_ACCESS | VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_READ_BIT |
+            VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT;
+        if (src_image == dst_image) {
+            // Keep VK_IMAGE_LAYOUT_GENERAL for self-copies (VUID-vkCmdCopyImage-srcImageLayout-00128).
+            RangedBarrierRange combined_range;
+            for (const VkImageCopy& copy : vk_copies) {
+                combined_range.AddLayers(copy.dstSubresource);
+                combined_range.AddLayers(copy.srcSubresource);
+            }
+            const VkImageSubresourceRange subresource_range =
+                combined_range.SubresourceRange(aspect_mask);
+            const VkImageMemoryBarrier pre_barrier{
+                .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+                .pNext = nullptr,
+                .srcAccessMask = ALL_ACCESS,
+                .dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT,
+                .oldLayout = VK_IMAGE_LAYOUT_GENERAL,
+                .newLayout = VK_IMAGE_LAYOUT_GENERAL,
+                .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .image = src_image,
+                .subresourceRange = subresource_range,
+            };
+            const VkImageMemoryBarrier post_barrier{
+                .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+                .pNext = nullptr,
+                .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+                .dstAccessMask = ALL_ACCESS,
+                .oldLayout = VK_IMAGE_LAYOUT_GENERAL,
+                .newLayout = VK_IMAGE_LAYOUT_GENERAL,
+                .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .image = src_image,
+                .subresourceRange = subresource_range,
+            };
+            cmdbuf.PipelineBarrier(vk::PIPELINE_STAGE_GRAPHICS_COMPUTE_TRANSFER,
+                                   VK_PIPELINE_STAGE_TRANSFER_BIT, 0, pre_barrier);
+            cmdbuf.CopyImage(src_image, VK_IMAGE_LAYOUT_GENERAL, dst_image, VK_IMAGE_LAYOUT_GENERAL,
+                             vk_copies);
+            cmdbuf.PipelineBarrier(VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                   vk::PIPELINE_STAGE_GRAPHICS_COMPUTE_TRANSFER, 0, post_barrier);
+            return;
+        }
         RangedBarrierRange dst_range;
         RangedBarrierRange src_range;
         for (const VkImageCopy& copy : vk_copies) {
@@ -3287,9 +3599,7 @@ void TextureCacheRuntime::CopyImage(Image& dst, Image& src,
             VkImageMemoryBarrier{
                 .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
                 .pNext = nullptr,
-                .srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT |
-                                 VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT |
-                                 VK_ACCESS_TRANSFER_WRITE_BIT,
+                .srcAccessMask = WRITE_ACCESS,
                 .dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT,
                 .oldLayout = VK_IMAGE_LAYOUT_GENERAL,
                 .newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
@@ -3301,9 +3611,7 @@ void TextureCacheRuntime::CopyImage(Image& dst, Image& src,
             VkImageMemoryBarrier{
                 .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
                 .pNext = nullptr,
-                .srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT |
-                                 VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT |
-                                 VK_ACCESS_TRANSFER_WRITE_BIT,
+                .srcAccessMask = ALL_ACCESS,
                 .dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
                 .oldLayout = VK_IMAGE_LAYOUT_GENERAL,
                 .newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
@@ -3318,7 +3626,7 @@ void TextureCacheRuntime::CopyImage(Image& dst, Image& src,
                 .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
                 .pNext = nullptr,
                 .srcAccessMask = 0,
-                .dstAccessMask = 0,
+                .dstAccessMask = ALL_ACCESS,
                 .oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                 .newLayout = VK_IMAGE_LAYOUT_GENERAL,
                 .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
@@ -3330,12 +3638,7 @@ void TextureCacheRuntime::CopyImage(Image& dst, Image& src,
                 .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
                 .pNext = nullptr,
                 .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
-                .dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT |
-                                 VK_ACCESS_COLOR_ATTACHMENT_READ_BIT |
-                                 VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT |
-                                 VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT |
-                                 VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT |
-                                 VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT,
+                .dstAccessMask = ALL_ACCESS,
                 .oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
                 .newLayout = VK_IMAGE_LAYOUT_GENERAL,
                 .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
@@ -3344,18 +3647,13 @@ void TextureCacheRuntime::CopyImage(Image& dst, Image& src,
                 .subresourceRange = dst_range.SubresourceRange(aspect_mask),
             },
         };
-        cmdbuf.PipelineBarrier(
-                VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT |
-                VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
-                VK_PIPELINE_STAGE_TRANSFER_BIT,
-                0, nullptr, nullptr, pre_barriers);
+        cmdbuf.PipelineBarrier(vk::PIPELINE_STAGE_GRAPHICS_COMPUTE_TRANSFER,
+                               VK_PIPELINE_STAGE_TRANSFER_BIT, 0, nullptr, nullptr, pre_barriers);
         cmdbuf.CopyImage(src_image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, dst_image,
                          VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, vk_copies);
-        cmdbuf.PipelineBarrier(
-                VK_PIPELINE_STAGE_TRANSFER_BIT,
-                VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT |
-                VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
-                0, nullptr, nullptr, post_barriers);
+        cmdbuf.PipelineBarrier(VK_PIPELINE_STAGE_TRANSFER_BIT,
+                               vk::PIPELINE_STAGE_GRAPHICS_COMPUTE_TRANSFER, 0, nullptr, nullptr,
+                               post_barriers);
     });
 }
 

@@ -195,6 +195,10 @@ public:
                                    std::array<f32, 2> jitter,
                                    std::array<f32, 2> motion_scale, bool use_history,
                                    std::optional<std::array<u32, 2>> render_region) override;
+    /// The game's motion vectors and depth kept for frame generation.
+    [[nodiscard]] const FrameGenGameInputs& FrameGenInputs() const noexcept {
+        return texture_cache_runtime.frame_gen_inputs;
+    }
     VideoCommon::OotNetwork::BypassState* OotNetworkBypass() override;
     Tegra::Engines::AccelerateDMAInterface& AccessAccelerateDMA() override;
     void AccelerateInlineToMemory(GPUVAddr address, size_t copy_size,

@@ -5,6 +5,8 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
+#include <cstdlib>
 #include <cstring>
 #include <memory>
 #include <optional>
@@ -21,6 +23,7 @@
 #include "core/core_timing.h"
 #include "core/frontend/graphics_context.h"
 #include "video_core/capture.h"
+#include "video_core/framebuffer_config.h"
 #include "video_core/gpu.h"
 #include "video_core/gpu_split.h"
 #include "video_core/nx2_profile.h"
@@ -143,6 +146,54 @@ VkSurfaceFormatKHR ChooseOutputFormat(const vk::PhysicalDevice& physical, VkSurf
     return {VK_FORMAT_B8G8R8A8_UNORM, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR};
 #endif
 }
+
+#ifdef HAS_LSFG
+/// [LICHII-DUSK] Frame generation shows its frames only while the real frame rate is at least
+/// EDEN_NX2_FG_MIN_FPS (default 30; 0 always): below it generated frames carry large interpolation
+/// errors and add latency. Uses a 12-frame EMA and dwell hysteresis (1.0 s pause / 1.5 s resume,
+/// +5 FPS) so loading screens pause cleanly while mid-match dips never flap or trap FG off.
+bool FrameGenGateOpen(f32 interval_s) {
+    using Clock = std::chrono::steady_clock;
+    constexpr f32 GATE_SMOOTHING = 0.08f;
+    constexpr f32 HYSTERESIS_FPS = 5.0f;
+    constexpr Clock::duration PAUSE_AFTER = std::chrono::milliseconds(1000);
+    constexpr Clock::duration RESUME_AFTER = std::chrono::milliseconds(1500);
+    static const f32 min_fps = [] {
+        const char* const value = std::getenv("EDEN_NX2_FG_MIN_FPS");
+        return value ? static_cast<f32>(std::strtod(value, nullptr)) : 30.0f;
+    }();
+    static bool open = true;
+    static f32 gate_interval = 0.0f;
+    static std::optional<Clock::time_point> crossed_since;
+    if (min_fps <= 0.0f) {
+        return open = true;
+    }
+    if (interval_s <= 0.0f) {
+        crossed_since.reset();
+        return open;
+    }
+    gate_interval = gate_interval > 0.0f
+                        ? gate_interval + (interval_s - gate_interval) * GATE_SMOOTHING
+                        : interval_s;
+    const f32 fps = 1.0f / gate_interval;
+    const bool next = open ? fps >= min_fps : fps >= min_fps + HYSTERESIS_FPS;
+    if (next == open) {
+        crossed_since.reset();
+        return open;
+    }
+    const Clock::time_point now = Clock::now();
+    if (!crossed_since) {
+        crossed_since = now;
+    }
+    if (now - *crossed_since < (open ? PAUSE_AFTER : RESUME_AFTER)) {
+        return open;
+    }
+    crossed_since.reset();
+    LOG_INFO(Render_Vulkan, "Frame generation {} at {:.1f} real FPS (gate {:.0f}-{:.0f} FPS)",
+             next ? "resumes" : "pauses", fps, min_fps, min_fps + HYSTERESIS_FPS);
+    return open = next;
+}
+#endif
 
 } // Anonymous namespace
 
@@ -334,7 +385,26 @@ void RendererVulkan::Composite(std::span<const Tegra::FramebufferConfig> framebu
                                      present_manager.FreeFrames(),
                                      present_manager.TakeBlockedTime()));
 
-    frame_gen.Process(device, frame, frame->image_format, GuestExtent(framebuffers));
+    // Before Process: a paused gate also skips the frame generation GPU work.
+    const bool gate_open = FrameGenGateOpen(frame_gen.FrameInterval());
+    // Where the game's image lies in the frame, for frame generation with its motion vectors.
+    FrameGenScreen game_screen{};
+    if (framebuffers.size() == 1 && framebuffers.front().width != 0 &&
+        framebuffers.front().height != 0) {
+        const Tegra::FramebufferConfig& framebuffer = framebuffers.front();
+        const auto screen = render_window.GetFramebufferLayout().screen;
+        const auto crop =
+            Tegra::NormalizeCrop(framebuffer, framebuffer.width, framebuffer.height);
+        game_screen = FrameGenScreen{
+            .rect{
+                .offset = {static_cast<s32>(screen.left), static_cast<s32>(screen.top)},
+                .extent = {screen.GetWidth(), screen.GetHeight()},
+            },
+            .crop = {crop.left, crop.top, crop.right, crop.bottom},
+        };
+    }
+    frame_gen.Process(device, frame, frame->image_format, GuestExtent(framebuffers), gate_open,
+                      rasterizer.FrameGenInputs(), game_screen);
 
     const size_t generated_frames = frame_gen.GeneratedFrameCount();
     // Each generated frame keeps the screen for an equal share of the real frame interval. Sent
@@ -350,8 +420,9 @@ void RendererVulkan::Composite(std::span<const Tegra::FramebufferConfig> framebu
         generated->present_spacing = spacing;
         generated->game_frame_presents = game_frame_presents;
         blit_swapchain.PrepareFrame(device, generated, render_window.GetFramebufferLayout());
-        frame_gen.GenerateInto(device, generated, generation);
-        scheduler.Flush(*generated->render_ready);
+        const VkSemaphore wait_semaphore = frame_gen.GenerateInto(device, generated, generation);
+        const u64 gen_tick = scheduler.Flush(*generated->render_ready, wait_semaphore);
+        frame_gen.NoteGeneratedSubmitTick(gen_tick);
         present_manager.Present(generated);
     }
 #endif
