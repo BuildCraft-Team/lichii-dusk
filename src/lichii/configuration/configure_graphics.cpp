@@ -209,6 +209,7 @@ void ConfigureGraphics::UpdateDeviceSelection(int device) {
         vulkan_device = device;
     }
     UpdateAmdFsr4Visibility();
+    UpdateNvidiaDlssVisibility();
 }
 
 ConfigureGraphics::~ConfigureGraphics() = default;
@@ -300,6 +301,7 @@ void ConfigureGraphics::Setup(const ConfigurationShared::Builder& builder, bool 
                                      setting->Id() == Settings::values.nvidia_dlss_preset.Id())) {
             widget->setVisible(nvidia_dlss_checkbox->isChecked());
             connect(nvidia_dlss_checkbox, &QCheckBox::toggled, widget, &QWidget::setVisible);
+            nvidia_dlss_options.push_back(widget);
         }
 
         if (setting->Id() == Settings::values.hdr_mode.Id() ||
@@ -398,6 +400,8 @@ void ConfigureGraphics::Setup(const ConfigurationShared::Builder& builder, bool 
             nvidia_dlss_panel = new NvidiaDlssPanel(group);
             group_layout->addWidget(nvidia_dlss_panel);
             hold_graphics.emplace(setting->Id(), group);
+            nvidia_dlss_group = group;
+            dlss_checkbox = widget->checkbox;
         } else if (auto* options = nvidia_dlss_panel != nullptr
                                        ? nvidia_dlss_panel->findChild<QVBoxLayout*>(
                                              QStringLiteral("dlssRuntimeOptions"))
@@ -678,6 +682,22 @@ void ConfigureGraphics::UpdateAPILayout() {
         vulkan_device_combobox->setCurrentIndex(vulkan_device);
     }
     UpdateAmdFsr4Visibility();
+    UpdateNvidiaDlssVisibility();
+}
+
+void ConfigureGraphics::UpdateNvidiaDlssVisibility() {
+    // Only GeForce RTX cards run DLSS; Streamline still checks the card when a game starts.
+    if (nvidia_dlss_group == nullptr) {
+        return;
+    }
+    const int device = vulkan_device_combobox->currentIndex();
+    const bool rtx = GetCurrentGraphicsBackend() == Settings::RendererBackend::Vulkan &&
+                     device >= 0 && static_cast<size_t>(device) < records.size() &&
+                     records[device].nvidia_rtx;
+    nvidia_dlss_group->setVisible(rtx);
+    for (QWidget* const widget : nvidia_dlss_options) {
+        widget->setVisible(rtx && dlss_checkbox->isChecked());
+    }
 }
 
 void ConfigureGraphics::UpdateAmdFsr4Visibility() {
