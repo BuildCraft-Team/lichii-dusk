@@ -5,6 +5,7 @@
 
 #pragma once
 
+#include <array>
 #include <memory>
 #include <string>
 #include <variant>
@@ -149,7 +150,9 @@ private:
 #endif
     std::optional<TurboMode> turbo_mode;
 
-    Frame applet_frame;
+    // Keep the last completed recording available for applet readback while the GPU uses it.
+    std::array<Frame, 2> applet_frames{};
+    size_t latest_applet{};
 
     u64 output_format_key{~u64{}};
     u32 output_luminance_key{};

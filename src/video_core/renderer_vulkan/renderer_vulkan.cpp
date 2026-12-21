@@ -60,11 +60,6 @@
 namespace Vulkan {
 namespace {
 
-constexpr VkExtent2D CaptureImageSize{
-    .width = VideoCore::Capture::LinearWidth,
-    .height = VideoCore::Capture::LinearHeight,
-};
-
 #ifdef HAS_LSFG
 [[nodiscard]] VkExtent2D GuestExtent(std::span<const Tegra::FramebufferConfig> framebuffers) {
     if (framebuffers.empty()) {
@@ -630,6 +625,7 @@ std::vector<u8> RendererVulkan::GetAppletCaptureBuffer() {
 
     std::vector<u8> out(VideoCore::Capture::TiledSize);
 
+    const Frame& applet_frame = applet_frames[latest_applet];
     if (!applet_frame.image) {
         return out;
     }
@@ -658,19 +654,18 @@ void RendererVulkan::RenderAppletCaptureLayer(
     const auto capture_layers = Tegra::FilterLayerStack(
         framebuffers, Service::Nvnflinger::LayerStackId::LastFrame, applet_capture_layers);
 
-    if (capture_layers.empty())
+    if (capture_layers.empty()) {
         return;
-
-    if (!applet_frame.image) {
-        applet_frame.image = CreateWrappedImage(memory_allocator, CaptureImageSize, CaptureFormat);
-        applet_frame.image_view = CreateWrappedImageView(device, applet_frame.image, CaptureFormat);
-        applet_frame.framebuffer = blit_applet.CreateFramebuffer(device,
-            VideoCore::Capture::Layout, *applet_frame.image_view, CaptureFormat);
     }
 
+    // Rotate the target along with the layer's descriptor sets. A single slot waits for
+    // the previous submission on every frame, even when no applet requests a readback.
+    const size_t next = (latest_applet + 1) % applet_frames.size();
     scheduler.RequestOutsideRenderPassOperationContext();
-    blit_applet.DrawToFrame(device, rasterizer, &applet_frame, capture_layers, VideoCore::Capture::Layout, 1,
-                            CaptureFormat, CaptureHdrPresent());
+    blit_applet.DrawToFrame(device, rasterizer, &applet_frames[next], capture_layers,
+                            VideoCore::Capture::Layout, applet_frames.size(), CaptureFormat,
+                            CaptureHdrPresent());
+    latest_applet = next;
 }
 
 #ifdef EGLANTINE_STREAMLINE

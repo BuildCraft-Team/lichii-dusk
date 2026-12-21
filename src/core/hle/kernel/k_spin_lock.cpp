@@ -24,11 +24,14 @@ void Pause() {
 } // Anonymous namespace
 
 void KSpinLock::Lock() {
-    u32 expected = 0;
-    if (m_state.compare_exchange_strong(expected, 1, std::memory_order_acquire,
-                                        std::memory_order_relaxed)) {
-        return;
+    if (m_state.load(std::memory_order_relaxed) == 0) [[likely]] {
+        u32 expected = 0;
+        if (m_state.compare_exchange_strong(expected, 1, std::memory_order_acquire,
+                                            std::memory_order_relaxed)) [[likely]] {
+            return;
+        }
     }
+    u32 expected = 0;
     for (int spin = 0; spin < SpinCount; ++spin) {
         Pause();
         if (m_state.load(std::memory_order_relaxed) == 0) {
@@ -53,6 +56,9 @@ void KSpinLock::Unlock() {
 }
 
 bool KSpinLock::TryLock() {
+    if (m_state.load(std::memory_order_relaxed) != 0) {
+        return false;
+    }
     u32 expected = 0;
     return m_state.compare_exchange_strong(expected, 1, std::memory_order_acquire,
                                            std::memory_order_relaxed);
