@@ -26,14 +26,21 @@ namespace UpdateInstaller {
 namespace {
 
 constexpr std::string_view ProtectedFolder = "user";
+constexpr std::string_view ProtectedSwitchesFile = "nx2_switches.txt";
 
 // The portable data folder is user/ beside the executable on Windows, but user/ in the working
 // directory on Linux, which can be usr/bin. No package has a folder of that name anywhere.
+// [LICHII-DUSK] Also keep a player's top-level nx2_switches.txt across in-place updates.
 bool IsProtected(const fs::path& relative) {
-    return std::ranges::any_of(relative, [](const fs::path& part) {
+    const auto ci_eq = [](std::string_view a, std::string_view b) {
         return std::ranges::equal(
-            part.generic_string(), ProtectedFolder,
-            [](unsigned char a, unsigned char b) { return std::tolower(a) == std::tolower(b); });
+            a, b, [](unsigned char x, unsigned char y) { return std::tolower(x) == std::tolower(y); });
+    };
+    if (ci_eq(relative.generic_string(), ProtectedSwitchesFile)) {
+        return true;
+    }
+    return std::ranges::any_of(relative, [&](const fs::path& part) {
+        return ci_eq(part.generic_string(), ProtectedFolder);
     });
 }
 

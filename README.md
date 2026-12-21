@@ -2,106 +2,117 @@
 # SPDX-FileCopyrightText: Copyright 2025 Eden Emulator Project
 # SPDX-License-Identifier: GPL-3.0-or-later
 
+# SPDX-FileCopyrightText: 2018 yuzu Emulator Project
 # SPDX-License-Identifier: GPL-2.0-or-later
 -->
 
-<h2 align="center">⚠️ Lichii has no official website ⚠️</h2>
 
-> [!CAUTION]
-> **Lichii has no official website.** The only site run by this project is the **game compatibility website, [lichii.zortos.me](https://lichii.zortos.me)**, for compatibility reports only. Download Lichii **only** from this repository's [releases page](https://github.com/zortos293/Lichii/releases). Any other "Lichii" website or download (such as lichii.org) is not ours and may contain malware ([#545](https://github.com/zortos293/Lichii/issues/545)).
 
 <p align="center">
-  <img src="dist/branding/lichii_icon_with_logo.png" alt="Lichii" width="600">
+  <img src="lichii-dusk.png" width="400" alt="Lichii Duskbloods">
 </p>
 
-# Lichii
+<h1 align="center">Lichii for The Duskbloods (Network Test)</h1>
 
-[![Total downloads](https://img.shields.io/github/downloads/zortos293/Lichii/total)](https://github.com/zortos293/Lichii/releases) [![Latest release downloads](https://img.shields.io/github/downloads/zortos293/Lichii/latest/total)](https://github.com/zortos293/Lichii/releases) [![Latest release](https://img.shields.io/github/v/release/zortos293/Lichii)](https://github.com/zortos293/Lichii/releases)
+<h3 align="center">
+   <a href="README.md">Arabic</a> &nbsp;|&nbsp; <a href="README.en.md">English</a>
+</h3>
 
-Lichii is an experimental, open-source Nintendo Switch and Switch 2 emulator written in C++. It builds on Eglantine, Eden, yuzu and Sudachi, preserving their contributions while developing this fork's game compatibility and renderer fixes.
+<p align="center">
+  <a href="https://discord.gg/gVYjtxh6m3">
+    <img src="https://img.shields.io/badge/Discord-Community%20%26%20Beta%20Testing-5865F2?logo=discord&logoColor=white&style=for-the-badge" alt="Discord">
+  </a>
+</p>
 
-This is an independent fork, not an official release of those upstream projects. Lichii is not affiliated with Nintendo.
+<br>
+<div dir="rtl">
 
-Visit the [Lichii game compatibility website](https://lichii.zortos.me) to find games and compare community compatibility reports.
+### القائمون على هذا المشروع:
+[Mr-Tb](https://github.com/Mr-Tb)(المؤسس) - [NKrN2](https://github.com/NKrN2) - [Nameless](https://github.com/Nameless-p1q8)
 
-## Downloads and setup
+<br>
 
-Download Lichii only from this repository's [releases page](https://github.com/zortos293/Lichii/releases). Lichii has no other download site: archives offered elsewhere, such as lichii.org, are not built by this project, and one has been reported to install malware ([#545](https://github.com/zortos293/Lichii/issues/545)).
+> **🤝 اللعب أونلاين مع لاعبين آخرين متاح الآن عبر Discord (والدعم المباشر في نسختنا قادم قريبًا):** يمكنك اللعب أونلاين الآن عبر **[سيرفر Discord](https://discord.gg/gVYjtxh6m3)**. تعاونّا ونعمل عن قرب مع فريقهم لتعمل نسخنا المستقلة معه مباشرة في التحديثات القادمة — انضم للسيرفر للمباريات أونلاين، النسخ التجريبية، والتحديثات.
 
-Linux ARM64 now ships only the standard AppImage and tarball. If no update appears on an older ARM64 PGO build, download the standard ARM64 package from the releases page.
+**نسخة معدّلة من [zortos293/Lichii](https://github.com/zortos293/Lichii) (nx2) ومحسّنة لتشغيل *The Duskbloods Network Test* (`0400D1D02399A000`) على Windows** عبر مشغّل [playDB-CNT](https://github.com/sikoGD/playDB-CNT).
 
-On Windows, extract the entire build archive and run **lichii.exe**. Use homebrew you have permission to run, or your own games and system files dumped from a console you own, where permitted by applicable law. Games, keys and firmware are not included. The project does not provide download sources for them. Owning a console or game does not by itself establish permission to bypass access controls or redistribute its files.
+> غير تابع لـ Nintendo أو FromSoftware. لا يتضمن أي ألعاب أو مفاتيح أو firmware؛ استخدم فقط ملفاتك المستخرجة قانونيًا.
 
-### Existing saves and settings
 
-Lichii uses its own profile: `%APPDATA%\lichii` on Windows, and the `lichii` directories under `$XDG_DATA_HOME`, `$XDG_CONFIG_HOME` and `$XDG_CACHE_HOME` on Linux and macOS. Without XDG overrides, these are `~/.local/share/lichii`, `~/.config/lichii` and `~/.cache/lichii`. An existing portable `user/` directory still takes priority and is not imported or changed by the wizard.
+## التحميل (ملفّان منفصلان)
 
-On the first non-portable GUI launch, Lichii offers to import Eden and other detected emulator profiles. Back up `%APPDATA%\eden` first on Windows, or the old data, config and cache directories on Unix, and close the source emulator. Choose **Keep Old Data** to copy without changing the source, then check your saves and relaunch. Existing destination data is retained in backup directories rather than merged. Move also retains a source backup until you remove it yourself; Link deliberately shares settings and saves. Paths outside the imported data root remain shared and unchanged. An interrupted import offers recovery on the next launch. `eden-cli`, including `--help` and `--version`, refuses to initialize configuration until you import or explicitly choose **Start fresh** in the GUI.
+1. **المحاكي:** **[حمّل أحدث إصدار (`Lichii-Duskbloods.zip`)](https://github.com/BuildCraft-Team/lichii-dusk/releases/latest)** — ([كل الإصدارات](https://github.com/BuildCraft-Team/lichii-dusk/releases))
+2. **المشغّل (مطلوب ومنفصل):** **[حمّل `Play-Duskbloods-win.zip`](https://github.com/sikoGD/playDB-CNT/releases/latest)**.
+3. **الدعم والاختبارات التجريبية:** **[انضم لسيرفر Discord](https://discord.gg/gVYjtxh6m3)** لمتابعة النسخ التجريبية، الإبلاغ عن المشاكل، والدعم الفني.
 
-## Compatibility and issue reports
+> فكّ ضغط حزمة المشغّل بالكامل، وأبقِ ملف `Play Duskbloods.exe` ومجلد `_internal` معًا في المجلد نفسه.
 
-Compatibility and performance vary by game, hardware and driver. Rendering errors, stutters and crashes remain possible. Passing automated tests does not establish that a game renders correctly, and this project makes no universal frame-rate guarantee.
+> **🔄 انتقل المستودع إلى `BuildCraft-Team`:** إذا كنت على **v4.2 أو أقدم**، حمّل آخر إصدار يدويًا مرة واحدة (فكّه في مجلد جديد، انسخ إليه مجلد `user` القديم، واختر `lichii.exe` الجديد في المشغّل). من `v4.2.1` فصاعدًا يحدّث Lichii نفسه تلقائيًا.
 
-Browse [community compatibility reports](https://lichii.zortos.me/reports) for results with each player's build and setup.
+---
 
-Desktop reporting requires a build containing [PR #303](https://github.com/zortos293/Lichii/pull/303) and is not available in build 88. In builds that include it, play and stop a Switch 2 game, then right-click that game and choose **Submit compatibility report**. Only the latest session in the current Lichii process is eligible.
+## التثبيت وإعداد المشغّل
 
-Confirm the matching website catalog entry and review the editable machine, game, setup, and enabled add-on details prefilled where available. Check the public preview and give explicit consent before submitting. Nothing uploads automatically, and the native v1 reporter does not read or upload logs or files.
+**المتطلبات:** Windows 10/11 (64-bit)، كرت شاشة Vulkan 1.3 (يُنصح بـ NVIDIA)، ملفّا `prod.keys` و`title.keys`، نسخة Switch 2 firmware (جُرّبت 23.0.1)، ونسختك من اللعبة.
 
-When [reporting an issue](https://github.com/zortos293/Eglantine/issues), include:
+1. **فكّ الضغط** عن `Lichii-Duskbloods.zip` في مسار قصير مثل `C:\Games\Lichii-Duskbloods\`، وأبقِ مجلد `user` بجانب `lichii.exe`.
+2. **المفاتيح والـ Firmware:** انسخ المفاتيح إلى `user\keys\` (أو من **Tools > Install Decryption Keys**)، ثم شغّل `lichii.exe` وثبّت الـ firmware من **Tools > Install Firmware** وأغلقه (لإنشاء ملفات الإعدادات).
+3. **إعداد المشغّل:** شغّل `Play Duskbloods.exe` من المجلد الذي فككت الضغط فيه:
+   - **Setup > Game:** اختر مجلد اللعبة (يحتوي على `base\exefs\main`) أو ملف `.nup`.
+   - **Setup > Emulator:** اختر `lichii.exe` لهذه النسخة. **لا تضغط زر Patch** (الاتصال مدمج أصلًا).
+   - **Online:** اتركه على **Just me** (لا يحتاج تعديل Firewall؛ غرف الأصدقاء لا تبدأ المباريات بعد).
+   - **Mods (1.5.0+):** أبقِ **Bot Match** و**CPU player names** مفعّلين وأوقف الإضافات التجريبية.
+4. **اللعب:** اضغط **Start game** وأبقِ المشغّل مفتوحًا. *(شغّل اللعبة دائمًا من المشغّل، ولا تعدّل `launcher_settings.json` يدويًا).*
 
-- The exact build, game version, CPU, GPU and driver version.
-- Relevant settings and steps to reproduce the problem.
-- A screenshot and the log from the affected session, after checking it for personal information.
+---
 
-Do not upload game files, keys, firmware or private account information. Bug bundles, GPU traces, shader dumps, pipeline caches and crash dumps can also contain game data. Do not attach them to public reports; ask a maintainer for handling instructions before sharing them. Plain-text logs should be checked for sensitive information before posting.
+## ضبط الأداء والدقة وDLSS وتوليد الإطارات
 
-## Building and contributing
+### 1) الدقة (اللعبة ترسم 1108×624 ثم تُرفع بـ DLSS أو FSR 3.1)
+- **`1x`:** للكروت الضعيفة واللابتوبات (RTX 2060/3050).
+- **`1.5x` (مقترح):** لفئة RTX 3060 وأعلى على شاشات 1080p و1440p.
+- **`2x`:** لكروت الفئة العالية (RTX 4070 / 5070 Ti+) على 1440p *(تجنّبه على الكروت المتوسطة)*.
 
-See the [build guide](docs/Build.md), [user documentation](docs/user/README.md) and [coding guidelines](docs/Coding.md). Some inherited documentation and internal build target names still use upstream names. The GUI build target is `lichii`; its output is `lichii.exe` on Windows and `lichii` on other desktop platforms.
+### 2) NVIDIA DLSS (اختياري لكروت RTX؛ غيرها يستخدم FSR 3.1 تلقائيًا)
+افتح **Emulation > Configure > Graphics** ← فعّل **NVIDIA DLSS** ← اضغط **Download from NVIDIA** (أو ضع ملفات Streamline 2.14.16 الأربعة في `user\streamline\`) ثم أعد تشغيل المحاكي مرة واحدة. اضغط **F7** أثناء اللعب للتبديل بين الأوضاع (يُنصح بـ **Quality**).
 
-Keep changes focused and distinguish code-level checks from actual gameplay testing.
+### 3) توليد الإطارات Frame Generation (اختياري)
+من **Emulation > Configure > Graphics** يمكنك تفعيل توليد الإطارات:
+- **Lichii Optical Flow (الافتراضي):** يعمل مباشرة على كل الكروت (NVIDIA / AMD / Intel ويدعم HDR) بأقل تأثير على الإطارات الأصلية، ويعتمد على بيانات الحركة والعمق الحقيقية للعبة.
+- **FlyHigh:** جودة بصرية أعلى للكروت القوية (RTX / RDNA 3+ أو على دقة `1x`)؛ يتطلب تحميل النموذج مرة واحدة من نفس صفحة الإعدادات *(SDR فقط)*.
+- **Lossless Scaling (LSFG):** مدعوم كخيار إضافي *(NVIDIA DLSS Frame Generation غير مدعوم للعبة حاليًا)*.
 
-## Artwork
-Art created by YOB (yobslab)
-The supplied Lichii logo, icon and library artwork are in [dist/branding](dist/branding). Windows, Linux and macOS icon resources are generated from that artwork by [Generate-LichiiIcons.ps1](tools/Generate-LichiiIcons.ps1).
+> **الإعدادات المقترحة مضبوطة مسبقًا في الملف المضغوط:** `Resolution: 1x`، `Anti-aliasing: None`، `GPU Mode: Fast`، `Async shaders: On`، `VSync: Mailbox`، `Async presentation: Off`، `Filter: Bilinear`، `Error applet: HLE`، `Docked: On`.
 
-## Support Lichii
+---
 
-Lichii is free and stays free. If you want to help, you can donate in crypto. Donations help pay for the AI tools and build machines used to develop this open-source project faster.
+## حل المشاكل الشائعة
 
-**Solana (SOL)**
-```text
-JepEjfyWjGjhJvHSrqj52KtLjcbbbmUh1iGqerYBF4w
-```
+| المشكلة | الحل |
+|---|---|
+| **توقف عند البداية / "checking save data" / يطلب إنترنت** | شغّل من `Play Duskbloods.exe`، أعد المحاولة مرة بعد أول فكّ ضغط، أوقف **Host redirect** في إعدادات Network داخل Lichii، اختر **Just me**، وتأكد من عدم وجود أسطر حمراء في سجل المشغّل (`Port 18443` أو مفاتيح ناقصة). إذا عدّلت `launcher_settings.json` يدويًا فاحذفه. |
+| **الخطأ `2321-4992`** | المشغّل يفتح نسخة Lichii قديمة — اختر `lichii.exe` الجديد من تبويب Setup. |
+| **الخطأ `2153-0513`** | تلف ملف الحفظ — انقل مجلد الحفظ داخل `user\nand\user\save\` وأعد التشغيل. |
+| **شاشة سوداء بعد التحديث / التحميل** | احذف `user\cache\shader\` بعد التحديث، أو أعد تشغيل اللعبة. *(أول تشغيل يقطّع قليلًا لإعادة بناء الـ shaders).* |
+| **اختفاء صور / وميض / إضاءة خاطئة** | جرّب **GPU accuracy: High** مع **DMA accuracy: Unsafe**، أو في `nx2_switches.txt` احذف `#` قبل: `EDEN_NX2_SYNC_SUBMIT=1` و`EDEN_NX2_SYNC_SUBMIT_LAG=8` (`4` للكروت الضعيفة، `8` للمتوسطة، `12` للعالية)، أو `EDEN_NX2_SELECTIVE_READ_TRAPS=0` (لوميض الإضاءة والظلال)، أو `EDEN_NX2_FRAMES_AHEAD=0` (للوميض والتشوّه)، أو `EDEN_NX2_DUSK_LOADED_REBASE=0` (للإضاءة). أغلق المتصفحات إذا كانت الرام ممتلئة. |
+| **لا يظهر DLSS / رسائل DLL مفقودة** | لـ DLSS يلزم كرت RTX وملفات NVIDIA في `user\streamline\`. لرسائل DLL فكّ الضغط كاملًا ولا تشغّل من داخل الـ ZIP. |
 
-**Ethereum (ETH)**
-```text
-0x055ABa1b80Bc35C836Ce7E9F47c2b3d6C75b5534
-```
+**للإبلاغ عن مشكلة:** أغلق اللعبة وأرسل `user\log\eden_log.txt` (أو أحدث مجلد داخل `user\duskbloods_test\runs\` لمشاكل المشغّل) في **[سيرفر Discord](https://discord.gg/gVYjtxh6m3)** أو عبر **[GitHub Issues](https://github.com/BuildCraft-Team/lichii-dusk/issues)**.
 
-**Bitcoin (BTC)**
-```text
-bc1qcvxdpf4qvdhqp8ee4s355cjmxrzsphsdwpl8w4
-```
+---
 
-**BNB Smart Chain (BNB)**
-```text
-0x055ABa1b80Bc35C836Ce7E9F47c2b3d6C75b5534
-```
+## التحديث التلقائي (من v4.2.1 فصاعدًا)
 
-**Polygon**
-```text
-0x055ABa1b80Bc35C836Ce7E9F47c2b3d6C75b5534
-```
+عندما يظهر **"vX is available — press Stop to install"** في شريط الحالة، اختر **Emulation > Stop** (وليس زر X) ثم **Install**، وأعد التشغيل من المشغّل. التحديث يحفظ مجلد `user` و`nx2_switches.txt`. للتراجع: **Help > Roll Back to the Previous Version**، وللفحص اليدوي: **Help > Check for Updates**.
 
-Send each coin on its matching network. Coins sent on the wrong network can't be recovered.
+---
 
-> [!NOTE]
-> Donations are voluntary gifts and are non-refundable. A donation does not buy any product, service, perk, early access, exclusive build, priority support or say in the project. Every release stays free and public for everyone.
+## البناء من الكود المصدري
 
-## Credits and license
+الفرع الرئيسي [`nx2`](https://github.com/BuildCraft-Team/lichii-dusk/tree/nx2) (الإصدارات الأقدم: [`dusk-v4.5`](https://github.com/BuildCraft-Team/lichii-dusk/tree/dusk-v4.5)، [`dusk-v4.2.1`](https://github.com/BuildCraft-Team/lichii-dusk/tree/dusk-v4.2.1)، [`dusk-v3r`](https://github.com/BuildCraft-Team/lichii-dusk/tree/dusk-v3r)، [`dusk-v2`](https://github.com/BuildCraft-Team/lichii-dusk/tree/dusk-v2)، [`dusk-frizti`](https://github.com/BuildCraft-Team/lichii-dusk/tree/dusk-frizti)). يُبنى بـ MSYS2 UCRT64 + clang مثل Lichii الأصلي.
 
-Lichii inherits the work of the Eglantine, Eden, yuzu and Sudachi projects and their contributors, including Eglantine's original developer Camille LaVey. Upstream attribution and third-party license obligations continue to apply.
+## الشكر والترخيص
 
-See [LICENSE.txt](LICENSE.txt) and the source files for applicable license terms.
+مبني على [zortos293/Lichii](https://github.com/zortos293/Lichii) و[Frizti/Lichii](https://github.com/Frizti/Lichii). الترخيص: GPL-3.0-or-later ([LICENSE.txt](LICENSE.txt)). يعمل NVIDIA DLSS عبر NVIDIA Streamline (ترخيص MIT) ويحمّل المستخدم ملفات NVIDIA بنفسه، كما تتضمّن الحزمة إشعارات ترخيص **FlyHigh** داخل `licenses/flyhigh/`.
+
+</div>

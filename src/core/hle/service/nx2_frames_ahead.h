@@ -44,9 +44,13 @@ inline constexpr u64 MarioKartWorld = 0x0400C3F00006E000ULL;
     if (program_id == DonkeyKongBananza || program_id == SplatoonRaiders) {
         return 0;
     }
+    if (program_id == DuskbloodsNetworkTest) {
+        // [LICHII-DUSK] Wait for the previous frame only (=2) so a slightly late GPU frame never
+        // triggers a secondary full drain (~39 ms frame-time spikes on The Duskbloods).
+        return 2;
+    }
     if (program_id == OcarinaOfTime || program_id == FireEmblemFortunesWeave ||
-        program_id == DuskbloodsNetworkTest || program_id == KirbyAirRiders ||
-        program_id == MarioKartWorld) {
+        program_id == KirbyAirRiders || program_id == MarioKartWorld) {
         return 1;
     }
     return -1;
