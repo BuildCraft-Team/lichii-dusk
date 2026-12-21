@@ -179,7 +179,9 @@ public:
 
     void NoteRenderPassStores() {
         JoinRecorders();
-        render_pass_has_stores = true;
+        if (state.renderpass != VK_NULL_HANDLE) {
+            render_pass_has_stores = true;
+        }
         // A draw that writes buffers or images: a command hoisted over it could read them too
         // early.
         hoist_slot.reset();

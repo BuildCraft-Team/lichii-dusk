@@ -92,6 +92,7 @@
 #include "launch_timestamp_cache.h"
 #include "network/network.h"
 #include "video_core/host1x/host1x.h"
+#include "video_core/nx2_fast_draw.h"
 #include "video_core/nx2_debug_control.h"
 #include "video_core/nx2_stutter_trace.h"
 #include "video_core/renderer_base.h"
@@ -627,6 +628,13 @@ struct System::Impl {
 
         // Expose program id to dump sites and other global readers.
         Settings::SetCurrentProgramID(params.program_id);
+        {
+            const bool is_duskbloods = params.program_id == 0x0400D1D02399A000ULL;
+            const char* cb_skip_env = std::getenv("EDEN_NX2_CB_EQUAL_SKIP");
+            const bool cb_equal_skip =
+                cb_skip_env != nullptr ? cb_skip_env[0] != '0' : !is_duskbloods;
+            VideoCommon::Nx2FastDraw::SetCbEqualSkip(cb_equal_skip);
+        }
         // Without a catalogue only a Switch 2 title is known: a Switch 1 title stays locked until
         // the frontend's download decides.
         if (const auto cached_catalog = Common::Nextendo::LoadCachedGameCatalog();

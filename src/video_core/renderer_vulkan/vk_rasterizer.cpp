@@ -7003,8 +7003,19 @@ void RasterizerVulkan::FlushWork(bool ends_pass) {
         draw_counter = 0;
         draw_counter_tick = tick;
     }
+    static const int pass_boundary_override = [] {
+        const char* value = std::getenv("EDEN_NX2_PASS_BOUNDARY_FLUSH");
+        if (value != nullptr && value[0] != '\0') {
+            return value[0] != '0' ? 1 : 0;
+        }
+        return -1;
+    }();
+    const bool allow_pass_boundary =
+        pass_boundary_override >= 0 ? pass_boundary_override != 0
+                                    : Settings::GetCurrentProgramID() != 0x0400D1D02399A000ULL;
     bool pass_boundary = false;
-    if (native && !android && draw_counter + 1 >= budget / 2 && draw_counter + 1 < budget) {
+    if (allow_pass_boundary && native && !android && draw_counter + 1 >= budget / 2 &&
+        draw_counter + 1 < budget) {
         pass_boundary = ends_pass || scheduler.IsBetweenRenderPasses() ||
                         (texture_cache.RenderTargetsDirty() && scheduler.IsRenderPassActive());
     }
@@ -7215,8 +7226,9 @@ void RasterizerVulkan::UpdateDynamicStates(const GraphicsPipeline* pipeline) {
         (pipeline ? pipeline->ColorOutputMask() : ~0U) == last_color_output_mask;
     const auto driver_id = device.GetDriverID();
     const bool amd_logic_op =
-        driver_id == VkDriverIdKHR::VK_DRIVER_ID_AMD_OPEN_SOURCE ||
-        driver_id == VkDriverIdKHR::VK_DRIVER_ID_AMD_PROPRIETARY;
+        regs.logic_op.enable != 0 &&
+        (driver_id == VkDriverIdKHR::VK_DRIVER_ID_AMD_OPEN_SOURCE ||
+         driver_id == VkDriverIdKHR::VK_DRIVER_ID_AMD_PROPRIETARY);
     if (!emulated_mesh && !topology_changed && !far_plane && !state_tracker.StencilReset() &&
         device.IsExtExtendedDynamicStateSupported() && blending_clean && !amd_logic_op &&
         (flags & dynamic_state_mask).none()) [[likely]] {

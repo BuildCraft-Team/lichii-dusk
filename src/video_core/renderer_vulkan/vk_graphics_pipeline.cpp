@@ -893,7 +893,8 @@ GraphicsPipeline::GraphicsPipeline(
         return std::ranges::any_of(descriptors, [](const auto& desc) { return desc.is_written; });
     };
     writes_storage = std::ranges::any_of(stage_infos, [&](const Shader::Info& info) {
-        return info.stores_global_memory || any_written(info.storage_buffers_descriptors) ||
+        return info.stores_global_memory || info.uses_atomic_image_u32 ||
+               any_written(info.storage_buffers_descriptors) ||
                any_written(info.image_descriptors) || any_written(info.image_buffer_descriptors);
     });
     texture_memo_eligible = std::ranges::all_of(stage_infos, [](const Shader::Info& info) {
@@ -2205,7 +2206,7 @@ bool GraphicsPipeline::ConfigureRender(BackHalf& half,
             return false;
         }
         if (scheduler.HasFragmentBarrier() &&
-            (scheduler.RenderPassHasStores() || views_retired ||
+            (scheduler.RenderPassHasStores() || writes_storage || views_retired ||
              texture_cache.SamplesRenderTarget(view_span))) {
             scheduler.RequestOutsideRenderPassOperationContext();
         }
@@ -3101,7 +3102,7 @@ bool GraphicsPipeline::ConfigureImpl(bool is_indexed, std::optional<PreparedBind
             return false;
         }
         if (scheduler.HasFragmentBarrier() &&
-            (scheduler.RenderPassHasStores() || views_retired ||
+            (scheduler.RenderPassHasStores() || writes_storage || views_retired ||
              texture_cache.SamplesRenderTarget(sampled_span))) {
             scheduler.RequestOutsideRenderPassOperationContext();
         }
@@ -3393,7 +3394,7 @@ bool GraphicsPipeline::ConfigureDelta(bool is_indexed, std::optional<PreparedBin
             return false;
         }
         if (scheduler.HasFragmentBarrier() &&
-            (scheduler.RenderPassHasStores() || views_retired ||
+            (scheduler.RenderPassHasStores() || writes_storage || views_retired ||
              texture_cache.SamplesRenderTarget(view_span))) {
             scheduler.RequestOutsideRenderPassOperationContext();
         }

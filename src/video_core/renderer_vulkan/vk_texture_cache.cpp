@@ -5842,8 +5842,8 @@ bool Image::BlitScaleHelper(bool scale_up) {
         .end = {s32(dst_width), s32(dst_height)},
     };
     const VkExtent2D extent{
-        .width = (std::max)(scaled_width, info.size.width) >> samples_x,
-        .height = (std::max)(scaled_height, info.size.height) >> samples_y,
+        .width = dst_width,
+        .height = dst_height,
     };
 
     if (aspect_mask == VK_IMAGE_ASPECT_COLOR_BIT) {

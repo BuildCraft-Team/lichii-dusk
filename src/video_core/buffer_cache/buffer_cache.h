@@ -17,6 +17,7 @@
 #include <memory>
 #include <numeric>
 #include <stdexcept>
+#include <string_view>
 #include <utility>
 #include <vector>
 #if defined(_M_X64) || defined(__SSE2__)
@@ -6315,7 +6316,18 @@ Binding BufferCache<P>::StorageBufferBinding(GPUVAddr ssbo_addr, u32 cbuf_index,
                 // 64 MiB page pool through one (#1693). A compute binding takes a larger size word.
                 // Binding to the end of the mapping instead spanned Ocarina of Time's ~1 GiB heap
                 // and backed it with a 1 GiB buffer.
-                if (compute && next_qword_is_size && packed_size > bare) {
+                // [LICHII-DUSK] On Duskbloods, a written native compute SSBO declares a ~984 MiB
+                // size word (0x3d83f500) that spans the CPU's [0x179...] streaming block and marks
+                // it GPU-modified, triggering ~250 synchronous OnCPURead stalls/sec. Keep written
+                // compute SSBOs capped at 8 MiB on Duskbloods (override: EDEN_NX2_DUSK_SSBO_SIZE=written).
+                static const bool dusk_written_expand = [] {
+                    const char* value = std::getenv("EDEN_NX2_DUSK_SSBO_SIZE");
+                    return value != nullptr && std::string_view{value} == "written";
+                }();
+                const bool allow_compute_expand =
+                    !is_written || dusk_written_expand ||
+                    Settings::GetCurrentProgramID() != 0x0400D1D02399A000ULL;
+                if (compute && allow_compute_expand && next_qword_is_size && packed_size > bare) {
                     return (std::min)(packed_size, limit);
                 }
                 return bare;

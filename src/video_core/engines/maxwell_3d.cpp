@@ -1723,7 +1723,8 @@ bool Maxwell3D::WriteBoundConstantBuffer(u32 offset, const void* data, u32 bytes
         matches && !Tegra::Nx2MayBeGpuWritten(device, bytes) &&
         memory_manager.IsDeviceRangeCached(device, bytes);
     const bool skip_delta =
-        cached_unchanged && (!full_fast_draw || FastDraw::HandleMemoryUnchanged());
+        cached_unchanged &&
+        (!full_fast_draw || (FastDraw::CbEqualSkipEnabled() && FastDraw::HandleMemoryUnchanged()));
     if (!skip_delta) {
         if (full_fast_draw) {
             FastDraw::NoteConstantData(begin, begin + bytes);
