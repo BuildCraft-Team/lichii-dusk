@@ -255,15 +255,22 @@ void CoreTiming::WaitForEvent(s64 next_time, std::optional<s64> one_shot_time) {
     if (next_time <= start) {
         return;
     }
-    const s64 margin = t_host_wait_margin.Get(start);
-    const bool precise = one_shot_time && *one_shot_time - margin <= start;
-    const s64 wake = one_shot_time ? (std::min)(next_time, *one_shot_time - margin) : next_time;
+    static const int host_spin_env = [] {
+        const char* value = std::getenv("EDEN_NX2_HOSTTIMING_SPIN");
+        return value == nullptr ? -1 : (value[0] == '0' ? 0 : 1);
+    }();
+    const bool allow_one_shot_spin = host_spin_env != 0;
+    const s64 margin = allow_one_shot_spin ? t_host_wait_margin.Get(start) : 0;
+    const bool precise = allow_one_shot_spin && one_shot_time && *one_shot_time - margin <= start;
+    const s64 wake = (allow_one_shot_spin && one_shot_time)
+                         ? (std::min)(next_time, *one_shot_time - margin)
+                         : next_time;
     const bool signalled = precise ? event.SpinFor(std::chrono::nanoseconds{next_time - start})
                                    : event.SleepFor(std::chrono::nanoseconds{wake - start});
     const s64 end = GetGlobalTimeNs().count();
     if (precise) {
         t_host_wait_margin.OnPreciseWait(end - start);
-    } else if (!signalled) {
+    } else if (!signalled && allow_one_shot_spin) {
         t_host_wait_margin.OnOversleep(end - wake);
     }
     if (!host_wait_stats.load(std::memory_order_relaxed)) {

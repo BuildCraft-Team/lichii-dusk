@@ -4823,7 +4823,17 @@ void TextureCache<P>::RefreshContents(Image& image, ImageId image_id) {
 
     // Made where a dropped GPU-written image left stale bytes (MarkStale): nothing to upload.
     // Pages the buffer cache wrote on the GPU may hold data written back since: upload those.
-    if (Tegra::g_nx2_ampere.load(std::memory_order_relaxed) && image.dirty_layers.empty() &&
+    // [LICHII-DUSK] EDEN_NX2_UPLOAD_STALE: unset = upload anyway for The Duskbloods (prevents
+    // leftover host memory garbage in new targets), 1 = upload for every title, 0 = skip.
+    static const int upload_stale_env = [] {
+        const char* value = std::getenv("EDEN_NX2_UPLOAD_STALE");
+        return value == nullptr ? -1 : value[0] == '1' ? 1 : 0;
+    }();
+    const bool upload_stale =
+        upload_stale_env == -1 ? Settings::GetCurrentProgramID() == 0x0400D1D02399A000ULL
+                               : upload_stale_env == 1;
+    if (!upload_stale && Tegra::g_nx2_ampere.load(std::memory_order_relaxed) &&
+        image.dirty_layers.empty() &&
         False(image.flags &
               (ImageFlagBits::Sparse | ImageFlagBits::SparseLayers | ImageFlagBits::Unbacked)) &&
         stale_pages.IsAll(image.cpu_addr, image.guest_size_bytes)) {
@@ -6936,7 +6946,19 @@ ImageViewId TextureCache<P>::FindRenderTargetPending(const ImageInfo& info, GPUV
     } else {
         base = image.TryFindBase(gpu_addr).value();
     }
-    const s32 layers = image.info.type == ImageType::e3D ? info.size.depth : info.resources.layers;
+    s32 layers = image.info.type == ImageType::e3D ? info.size.depth : info.resources.layers;
+    // [LICHII-DUSK] The Duskbloods: layers come from the render target's own description. A 3D
+    // image can be bound as a layered (DefineArraySize) target, whose depth is in resources.layers,
+    // not size.depth; the game clears its 24-slice fog volumes one layer at a time this way.
+    if (Settings::GetCurrentProgramID() == 0x0400D1D02399A000ULL) {
+        layers = static_cast<s32>(info.type == ImageType::e3D
+                                      ? info.size.depth
+                                      : static_cast<u32>(info.resources.layers));
+        if (image.info.type == ImageType::e3D) {
+            layers = (std::min)(layers,
+                                (std::max)(static_cast<s32>(image.info.size.depth) - base.layer, 1));
+        }
+    }
     if (RenderTrace::SampleFrame(frame_tick)) {
         LOG_DEBUG(HW_GPU,
                   "Render trace target match: docked={} requested={:#x} {}x{} layers={} format={} "
@@ -8021,7 +8043,11 @@ void TextureCache<P>::SynchronizeAliases(ImageId image_id) {
     Image& image = slot_images[image_id];
     // Nothing aliased was modified after this image: skip walking its (possibly long) alias list
     // for every draw that samples it (~7% of the GPU back thread in DK Bananza's open areas).
-    if (image.newest_alias_tick <= image.modification_tick) {
+    // [LICHII-DUSK] Tiny images (<=16x16 exposure targets) skip the early-out on Duskbloods to
+    // prevent FSR 3.1 exposure flicker.
+    const bool walk_always = image.info.size.width <= 16 && image.info.size.height <= 16 &&
+                             Settings::GetCurrentProgramID() == 0x0400D1D02399A000ULL;
+    if (image.newest_alias_tick <= image.modification_tick && !walk_always) {
         DEBUG_ASSERT(std::ranges::none_of(image.aliased_images, [&](const AliasedImage& alias) {
             return slot_images[alias.id].modification_tick > image.modification_tick;
         }));

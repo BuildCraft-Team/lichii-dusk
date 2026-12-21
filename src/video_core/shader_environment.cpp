@@ -877,6 +877,24 @@ std::shared_ptr<const LoweredNativeCode> GenericEnvironment::LowerNativeCode(
             }
         }
     }
+    // [LICHII-DUSK] EDEN_NX2_DUSK_GATHER=skip (default) | draw: The Duskbloods' TLD4 0xf63 with a
+    // uniform-register handle and an AOFFI offset (bit 76) causes red line artifacts in the hub
+    // when lowered; skip its draw by default (EDEN_NX2_DUSK_GATHER=draw restores upstream).
+    if (Settings::GetCurrentProgramID() == 0x0400D1D02399A000ULL &&
+        std::ranges::any_of(native, [](const Instruction& insn) {
+            return (insn.words[0] & 0xfff) == 0xf63 && ((insn.words[0] >> 12) & 15) != 15 &&
+                   ((insn.words[2] >> 12) & 1) != 0;
+        })) {
+        static const bool skip = [] {
+            const char* value = std::getenv("EDEN_NX2_DUSK_GATHER");
+            return value == nullptr || std::string_view{value} != "draw";
+        }();
+        if (skip) {
+            throw Shader::RuntimeError("Duskbloods: native texture gather mode rejected (v2.5 behaviour), "
+                                       "draw skipped: native shader at {:#x} ({:016x})",
+                                       program_base, result->native_program_key);
+        }
+    }
     // The same list, changed at runtime by the debug server (docs/nx2/debug-mcp.md).
     if (VideoCore::Nx2Debug::AnyRejected()) {
         for (const u64 hash : {result->native_program_key, NativeShaderHash(lowered_code)}) {
@@ -1566,8 +1584,10 @@ void FileEnvironment::Deserialize(std::istream& file, std::streampos end) {
     }
     if (const auto it{cbuf_values.find(HEADER_BYTE_OFFSET_RULE_KEY)}; it != cbuf_values.end()) {
         cbuf_values.erase(it);
-    } else if (HasNativeInstructions() && !Tegra::Texture::UsesHeaderByteOffsetHandles(
-                                            true, Settings::GetCurrentProgramID())) {
+    } else if (HasNativeInstructions() &&
+               Settings::GetCurrentProgramID() != 0x0400D1D02399A000ULL &&
+               !Tegra::Texture::UsesHeaderByteOffsetHandles(
+                   true, Settings::GetCurrentProgramID())) {
         const auto ambiguous = [this](const auto& entry) {
             if (entry.first == 0 || entry.first % 32 != 0) {
                 return false;
