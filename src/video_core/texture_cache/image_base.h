@@ -235,6 +235,30 @@ void NoteStorageWrite(ImageBase& image, u32 levels_before, const SubresourceRang
 [[nodiscard]] bool HoldsStorageWrites(const ImageBase& image,
                                       const SubresourceRange& range) noexcept;
 
+/// [LICHII-DUSK] PR #2306: Whether a guest CPU read of this GPU-written image downloads it,
+/// instead of trusting what its first read left in guest memory. With `small_readbacks`, images
+/// of at most 4 KiB always download (The Duskbloods' 8x1 RG32F auto-exposure ring).
+[[nodiscard]] inline bool CpuReadDownloads(const ImageBase& image, bool small_readbacks) noexcept {
+    return !image.info.forced_flushed || (small_readbacks && image.guest_size_bytes <= 0x1000);
+}
+
+/// Whether an asynchronous download of a small readback image, staged at modification tick
+/// `download_tick`, leaves guest memory with the image's current contents once written back.
+[[nodiscard]] inline bool AsyncReadbackLands(const ImageBase& image, u64 download_tick,
+                                             bool small_readbacks) noexcept {
+    return small_readbacks && image.guest_size_bytes <= 0x1000 &&
+           image.modification_tick == download_tick && image.load_tick < download_tick &&
+           False(image.flags & ImageFlagBits::CpuModified);
+}
+
+/// Whether the write-back of a small readback image's async download is skipped because a newer
+/// write or upload superseded it.
+[[nodiscard]] inline bool SkipStaleReadbackWriteBack(const ImageBase& image, u64 download_tick,
+                                                     bool small_readbacks) noexcept {
+    return small_readbacks && image.guest_size_bytes <= 0x1000 &&
+           (image.modification_tick != download_tick || image.load_tick >= download_tick);
+}
+
 /// Bumped whenever an image may start to need PrepareImage before it is sampled: marked CPU
 /// modified, aliased, or a newer alias written (SamplingChangesImage). Views checked to need no
 /// preparation stay so while it is the same.

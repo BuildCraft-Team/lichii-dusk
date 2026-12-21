@@ -68,6 +68,16 @@ inline constexpr u64 PokemonScarletNs2ProgramId = 0x0400A3D008C5C000ULL;
 inline constexpr u64 Mk8DeluxeNs2ProgramId = 0x0400152000022000ULL;
 inline constexpr u64 SuperMarioOdysseyNs2ProgramId = 0x0400000000010000ULL;
 
+/// [LICHII-DUSK] PR #2306: Small readback images (CpuReadDownloads, AsyncReadbackLands): Switch 2
+/// titles only by default; EDEN_NX2_READBACK_TARGETS=0/1 forces it.
+[[nodiscard]] inline bool SmallReadbacks() {
+    static const int forced = [] {
+        const char* value = std::getenv("EDEN_NX2_READBACK_TARGETS");
+        return value == nullptr ? -1 : (value[0] == '0' ? 0 : 1);
+    }();
+    return forced >= 0 ? forced == 1 : Tegra::g_nx2_ampere.load(std::memory_order_relaxed);
+}
+
 // Sparse and disjoint images land in pieces, not just [cpu_addr, cpu_addr_end).
 [[nodiscard]] inline std::pair<DAddr, DAddr> LandingFor(const ImageBase& image) {
     if (True(image.flags & (ImageFlagBits::Sparse | ImageFlagBits::NonContiguous))) {
@@ -3605,6 +3615,7 @@ std::optional<VideoCore::RasterizerDownloadArea> TextureCache<P>::GetFlushArea(D
         }
         area->start_address = (std::min)(area->start_address, image.cpu_addr);
         area->end_address = (std::max)(area->end_address, image.cpu_addr_end);
+        const bool small_readbacks = SmallReadbacks();
         for (auto image_view_id : image.image_view_ids) {
             auto& image_view = slot_image_views[image_view_id];
             image_view.flags |= ImageViewFlagBits::PreemtiveDownload;
@@ -3613,7 +3624,7 @@ std::optional<VideoCore::RasterizerDownloadArea> TextureCache<P>::GetFlushArea(D
             auto& image_view = slot_image_views[image_view_id];
             image_view.flags |= ImageViewFlagBits::PreemtiveDownload;
         }
-        area->preemtive &= image.info.forced_flushed;
+        area->preemtive &= !CpuReadDownloads(image, small_readbacks);
         image.info.forced_flushed = true;
     });
     // Write-backs still on the GPU: DownloadMemory lands them.
@@ -4323,7 +4334,7 @@ void TextureCache<P>::PopAsyncFlushes() {
             auto& download_info = download_ids[i - 1];
             auto& download_buffer = download_map[download_info.async_buffer_id];
             if (download_info.is_swizzle) {
-                const ImageBase& image = download_info.GetImage(slot_images);
+                ImageBase& image = download_info.GetImage(slot_images);
                 if constexpr (requires { runtime.IsFree(u64{}); }) {
                     if (download_info.retired_image &&
                         !runtime.IsFree(download_info.retired_tick)) {
@@ -4344,12 +4355,20 @@ void TextureCache<P>::PopAsyncFlushes() {
                 download_buffer.offset -= Common::AlignUp(image.unswizzled_size_bytes, 64);
                 std::span<u8> download_span =
                     download_buffer.mapped_span.subspan(download_buffer.offset);
+                if (SkipStaleReadbackWriteBack(image, download_info.tick, SmallReadbacks())) {
+                    continue;
+                }
                 // Newer data written meanwhile stays: a write-back queued after this flush was
                 // committed can land before it pops, and the snapshot is older.
                 KeepRanges keep;
                 KeepNewerLanded(image, download_info.tick, keep);
                 if (WriteBackImage(image, copies, download_span, keep)) {
                     NoteFlushed(image, download_info.tick);
+                    // Guest memory holds its current contents, as after DownloadMemory: a CPU
+                    // read then downloads nothing.
+                    if (AsyncReadbackLands(image, download_info.tick, SmallReadbacks())) {
+                        image.flags &= ~ImageFlagBits::GpuModified;
+                    }
                 }
             } else {
                 const BufferDownload& buffer_info = slot_buffer_downloads[download_info.object_id];
@@ -8128,6 +8147,16 @@ void TextureCache<P>::PrepareImage(ImageId image_id, bool is_modification, bool 
             VideoCommon::Nx2FastDraw::Break(VideoCommon::Nx2FastDraw::Reason::Invalidation);
         }
         MarkModification(image);
+        // [LICHII-DUSK] PR #2306: A small image the CPU reads back (CpuReadDownloads) downloads
+        // at the next fence, so the read usually finds it landed instead of waiting for the GPU.
+        if (image.info.forced_flushed && image.guest_size_bytes <= 0x1000 && SmallReadbacks() &&
+            IsDownloadable(image) &&
+            std::ranges::none_of(uncommitted_downloads, [image_id](const PendingDownload& download) {
+                return download.is_swizzle && !download.retired_image &&
+                       download.object_id == image_id;
+            })) {
+            uncommitted_downloads.emplace_back(PendingDownload{true, 0, image_id});
+        }
         if (drawing_render_targets && image.first_written_frame == 0) {
             image.first_written_frame = frame_tick + 1;
         }

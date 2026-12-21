@@ -638,7 +638,8 @@ struct Memory::Impl {
             }();
             const bool reactive_flushing =
                 Settings::ReactiveFlushing() &&
-                !(nx2_no_reactive && Settings::CurrentProgramIsSwitch2());
+                !((nx2_no_reactive || SelectiveReadTrapsEnabled()) &&
+                  Settings::CurrentProgramIsSwitch2());
             if (!reactive_flushing || !cached) {
                 perm |= Common::MemoryPermission::Read;
             }
@@ -710,16 +711,21 @@ struct Memory::Impl {
         }
     }
 
-    /// Read traps replace reactive flushing's blanket read protection of every cached page when
-    /// reactive flushing is off: only pages the GPU writes are protected, and each one only until
-    /// its first read (EDEN_NX2_READ_TRAPS=0 turns them off). Under NCE every fault is taken as a
-    /// write, so they are not used there.
-    bool ReadTrapsEnabled() const {
-        static const bool disabled = [] {
-            const char* value = std::getenv("EDEN_NX2_READ_TRAPS");
-            return value != nullptr && value[0] == '0';
+    /// [LICHII-DUSK] Selective hardware read traps on Switch 2: keeps fastmem Read permission on
+    /// cached pages that have not been written by the GPU (avoiding blanket ACCESS_VIOLATION read
+    /// faults across large Switch 2 SSBO pools). EDEN_NX2_SELECTIVE_READ_TRAPS=0 restores blanket
+    /// reactive flushing.
+    bool SelectiveReadTrapsEnabled() const {
+        static const bool enabled = [] {
+            const char* value = std::getenv("EDEN_NX2_SELECTIVE_READ_TRAPS");
+            return value == nullptr || value[0] != '0';
         }();
-        return !Settings::ReactiveFlushing() && !disabled && current_page_table->fastmem_arena &&
+        static const bool nx2_no_reactive = [] {
+            const char* value = std::getenv("EDEN_NX2_NO_REACTIVE");
+            return value != nullptr && value[0] == '1';
+        }();
+        return enabled && !nx2_no_reactive && Settings::CurrentProgramIsSwitch2() &&
+               current_page_table && current_page_table->fastmem_arena != nullptr &&
 #ifdef HAS_NCE
                !Settings::IsNceEnabled();
 #else
@@ -727,15 +733,32 @@ struct Memory::Impl {
 #endif
     }
 
-    /// Lock-free software read traps when reactive flushing is enabled: filters slow-path cached
-    /// reads to GPU-written pages without modifying host page protections (avoiding per-page
-    /// VirtualProtect TLB shootdowns and extra fastmem faults).
+    /// Read traps replace reactive flushing's blanket read protection of every cached page when
+    /// reactive flushing is off (or selective read traps are active on Switch 2): only pages the
+    /// GPU writes are protected, and each one only until its first read (EDEN_NX2_READ_TRAPS=0
+    /// turns them off). Under NCE every fault is taken as a write, so they are not used there.
+    bool ReadTrapsEnabled() const {
+        static const bool disabled = [] {
+            const char* value = std::getenv("EDEN_NX2_READ_TRAPS");
+            return value != nullptr && value[0] == '0';
+        }();
+        return (!Settings::ReactiveFlushing() || SelectiveReadTrapsEnabled()) && !disabled &&
+               current_page_table->fastmem_arena &&
+#ifdef HAS_NCE
+               !Settings::IsNceEnabled();
+#else
+               Settings::values.cpu_backend.GetValue() != Settings::CpuBackend::Nce;
+#endif
+    }
+
+    /// Lock-free software read traps when blanket reactive flushing is enabled (not selective):
+    /// filters slow-path cached reads to GPU-written pages without modifying host page protections.
     bool SoftwareReadTrapsEnabled() const {
         static const bool disabled = [] {
             const char* value = std::getenv("EDEN_NX2_READ_TRAPS");
             return value != nullptr && value[0] == '0';
         }();
-        return Settings::ReactiveFlushing() && !disabled &&
+        return Settings::ReactiveFlushing() && !SelectiveReadTrapsEnabled() && !disabled &&
 #ifdef HAS_NCE
                !Settings::IsNceEnabled();
 #else

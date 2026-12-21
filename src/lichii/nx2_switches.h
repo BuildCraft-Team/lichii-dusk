@@ -11,6 +11,7 @@
 #include <map>
 #include <string>
 #include <string_view>
+#include <utility>
 
 #ifdef __APPLE__
 #include <mach-o/dyld.h>
@@ -100,9 +101,27 @@ static std::filesystem::path GetSwitchExeDirectory([[maybe_unused]] const char* 
 #endif
 }
 
+// [LICHII-DUSK] Built into lichii.exe, so an in-place update brings tuned defaults while the
+// player's nx2_switches.txt or real environment overrides any of them (NAME=0 turns one off).
+constexpr std::pair<const char*, const char*> DuskBuiltinSwitches[] = {
+    {"EDEN_NX2_SPLIT", "2"},
+    {"EDEN_NX2_FENCE_BATCH", "1"},
+    {"EDEN_NX2_FRAMES_AHEAD", "2"},
+    {"EDEN_NX2_HOSTTIMING_PRIO", "1"},
+    {"EDEN_NX2_HOSTTIMING_SPIN", "0"},
+    {"EDEN_NX2_PASS_TIMING", "0"},
+    {"EDEN_NX2_SYNC_SUBMIT", "0"},
+    {"EDEN_NX2_DUSK_FRONT_SPINS", "64"},
+    {"EDEN_NX2_SHORT_BACK_SPIN", "1"},
+    {"EDEN_NX2_FENCE_FLUSH_US", "2000"},
+    {"EDEN_NX2_READBACK_EAGER_SUBMIT", "0"},
+    {"EDEN_NX2_FLUSH_DRAWS", "384"},
+};
+
 static void LoadNx2Switches(const char* argv0) {
     // Later files overwrite earlier entries; the real environment is checked only at the end.
-    std::map<std::string, std::string> entries;
+    std::map<std::string, std::string> entries{std::begin(DuskBuiltinSwitches),
+                                               std::end(DuskBuiltinSwitches)};
     if (const auto exe_dir = GetSwitchExeDirectory(argv0); !exe_dir.empty()) {
         auto switches_dir = exe_dir;
 #ifdef __APPLE__
