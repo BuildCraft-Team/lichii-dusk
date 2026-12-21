@@ -107,12 +107,15 @@ private:
         // fence runs its operation at once, before the host GPU has run the work the report
         // follows, and Ocarina of Time then reads a wrong report (white flashes on leaves and walls
         // at low GPU accuracy).
-        const bool delay_by_setting = VideoCore::g_signaling_query_report_fence ||
-                                      (Settings::IsGPUFenceBehaviorDefault()
-                                           ? Settings::IsGPULevelHigh()
-                                           : Settings::IsGPUFenceBehaviorBalanced() ||
-                                                 Settings::IsGPUFenceBehaviorAccurate());
-        const bool delay_fence = delay_by_setting || forced_wait;
+        // [LICHII-DUSK] Split accurate_fence from delay_fence so Low-accuracy query report fences
+        // stay non-stubbed and wait on GPUFencingThread without forcing immediate SubmitDeferredWork()
+        // and tearing active render passes (-90% submits/s, -49% render passes/s on The Duskbloods).
+        const bool accurate_fence = Settings::IsGPUFenceBehaviorDefault()
+                                        ? Settings::IsGPULevelHigh()
+                                        : Settings::IsGPUFenceBehaviorBalanced() ||
+                                              Settings::IsGPUFenceBehaviorAccurate();
+        const bool delay_fence =
+            VideoCore::g_signaling_query_report_fence || accurate_fence || forced_wait;
         if constexpr (!can_async_check) {
             TryReleasePendingFences<false>();
         }
@@ -130,7 +133,7 @@ private:
         should_flush |= query_cache.HasUncommittedFlushes();
         query_cache.CommitAsyncFlushes();
         if constexpr (can_async_check) {
-            if (!should_flush && committed_flushes == 0 && !forced_wait) {
+            if (!should_flush && committed_flushes == 0 && !delay_fence) {
                 OperationList inline_ops;
                 VideoCommon::GpuSplit::FencedHold inline_hold;
                 bool inline_ok = false;
@@ -170,7 +173,7 @@ private:
                 }
             }
         }
-        TFence new_fence = CreateFence(!should_flush);
+        TFence new_fence = CreateFence(!should_flush && !delay_fence);
         if constexpr (can_async_check) {
             guard.lock();
         }
@@ -209,10 +212,10 @@ private:
             }
         }
         // A forced wait's caller submits the deferred work itself right after this returns.
-        // Stubbed fences on an empty queue already returned inline above; if we reached here,
-        // either should_flush is true or an earlier real fence sits ahead of us in `fences`
-        // and may still be awaiting a deferred submit.
-        if (delay_by_setting) {
+        // Low-accuracy query report fences batch via Scheduler::DeferFlush() instead of tearing
+        // active render passes; InnerFence::Wait() triggers the idle hook if GPUFencingThread
+        // catches up to an unsubmitted tick. OpenGL (!can_async_check) has no async fencing thread.
+        if (accurate_fence || (!can_async_check && delay_fence && !forced_wait)) {
             SubmitDeferredWork();
         }
         rasterizer.InvalidateGPUCache();
