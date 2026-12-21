@@ -31,7 +31,7 @@ FSR3::FSR3(const Device& device, MemoryAllocator& memory_allocator, size_t image
     CreateShaders(device);
     CreateDescriptorPool(device);
     CreateDescriptorSetLayout(device);
-    CreateDescriptorSets(device);
+    CreateDescriptorSets();
     CreatePipelineLayouts(device);
     CreatePipelines(device);
 }
@@ -39,30 +39,29 @@ FSR3::FSR3(const Device& device, MemoryAllocator& memory_allocator, size_t image
 FSR3::~FSR3() = default;
 
 void FSR3::CreateImages(const Device& device) {
+    constexpr VkImageUsageFlags fsr_usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT |
+                                            VK_IMAGE_USAGE_SAMPLED_BIT |
+                                            VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
     m_frames.resize(m_image_count);
-    m_dynamic_images[Easu] =
-        CreateWrappedImage(m_memory_allocator, m_extent, VK_FORMAT_R16G16B16A16_SFLOAT);
-    m_dynamic_images[Rcas] =
-        CreateWrappedImage(m_memory_allocator, m_extent, VK_FORMAT_R16G16B16A16_SFLOAT);
-    m_dynamic_image_views[Easu] =
-        CreateWrappedImageView(device, m_dynamic_images[Easu], VK_FORMAT_R16G16B16A16_SFLOAT);
-    m_dynamic_image_views[Rcas] =
-        CreateWrappedImageView(device, m_dynamic_images[Rcas], VK_FORMAT_R16G16B16A16_SFLOAT);
-
-    // Allocate a history image for temporal accumulation feedback.
-    m_prev_frame_image =
-        CreateWrappedImage(m_memory_allocator, m_extent, VK_FORMAT_R16G16B16A16_SFLOAT);
-    m_prev_frame_view =
-        CreateWrappedImageView(device, m_prev_frame_image, VK_FORMAT_R16G16B16A16_SFLOAT);
+    for (Frame& frame : m_frames) {
+        frame.dynamic_images[Easu] = CreateWrappedImage(m_memory_allocator, m_extent,
+                                                        VK_FORMAT_R16G16B16A16_SFLOAT, fsr_usage);
+        frame.dynamic_images[Rcas] = CreateWrappedImage(m_memory_allocator, m_extent,
+                                                        VK_FORMAT_R16G16B16A16_SFLOAT, fsr_usage);
+        frame.dynamic_image_views[Easu] = CreateWrappedImageView(device, frame.dynamic_images[Easu],
+                                                                 VK_FORMAT_R16G16B16A16_SFLOAT);
+        frame.dynamic_image_views[Rcas] = CreateWrappedImageView(device, frame.dynamic_images[Rcas],
+                                                                 VK_FORMAT_R16G16B16A16_SFLOAT);
+    }
 }
 
 void FSR3::CreateRenderPasses(const Device& device) {
     m_renderpass = CreateWrappedRenderPass(device, VK_FORMAT_R16G16B16A16_SFLOAT);
     for (Frame& frame : m_frames) {
-        frame.framebuffers[Easu] = CreateWrappedFramebuffer(device, m_renderpass,
-                                                            m_dynamic_image_views[Easu], m_extent);
-        frame.framebuffers[Rcas] = CreateWrappedFramebuffer(device, m_renderpass,
-                                                            m_dynamic_image_views[Rcas], m_extent);
+        frame.framebuffers[Easu] = CreateWrappedFramebuffer(
+            device, m_renderpass, frame.dynamic_image_views[Easu], m_extent);
+        frame.framebuffers[Rcas] = CreateWrappedFramebuffer(
+            device, m_renderpass, frame.dynamic_image_views[Rcas], m_extent);
     }
 }
 
@@ -92,7 +91,7 @@ void FSR3::CreateDescriptorSetLayout(const Device& device) {
         device, {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER});
 }
 
-void FSR3::CreateDescriptorSets(const Device& device) {
+void FSR3::CreateDescriptorSets() {
     std::vector<VkDescriptorSetLayout> layouts(MaxStage, *m_descriptor_set_layout);
     for (Frame& frame : m_frames) {
         frame.descriptor_sets = CreateWrappedDescriptorSets(m_descriptor_pool, layouts);
@@ -133,19 +132,20 @@ void FSR3::UpdateDescriptorSets(const Device& device, VkImageView image_view,
     std::vector<VkWriteDescriptorSet> updates{
         CreateWriteDescriptorSet(image_infos, *m_sampler, image_view,
                                  frame.descriptor_sets[Easu], 0),
-        CreateWriteDescriptorSet(image_infos, *m_sampler, *m_dynamic_image_views[Easu],
+        CreateWriteDescriptorSet(image_infos, *m_sampler, *frame.dynamic_image_views[Easu],
                                  frame.descriptor_sets[Rcas], 0),
     };
     device.GetLogical().UpdateDescriptorSets(updates, {});
 }
 
-void FSR3::UploadImages(const Device& device, Scheduler& scheduler) {
+void FSR3::UploadImages(Scheduler& scheduler) {
     if (!m_images_ready) {
         m_images_ready = true;
         scheduler.Record([&](vk::CommandBuffer cmdbuf) {
-            ClearColorImage(cmdbuf, *m_dynamic_images[Easu]);
-            ClearColorImage(cmdbuf, *m_dynamic_images[Rcas]);
-            ClearColorImage(cmdbuf, *m_prev_frame_image);
+            for (Frame& frame : m_frames) {
+                ClearColorImage(cmdbuf, *frame.dynamic_images[Easu]);
+                ClearColorImage(cmdbuf, *frame.dynamic_images[Rcas]);
+            }
         });
         scheduler.Finish();
     }
@@ -157,8 +157,8 @@ VkImageView FSR3::Draw(const Device& device, Scheduler& scheduler, size_t image_
                        const Common::Rectangle<f32>& crop_rect) {
     Frame& frame = m_frames[image_index];
 
-    VkImage easu_image = *m_dynamic_images[Easu];
-    VkImage rcas_image = *m_dynamic_images[Rcas];
+    VkImage easu_image = *frame.dynamic_images[Easu];
+    VkImage rcas_image = *frame.dynamic_images[Rcas];
     VkDescriptorSet easu_descriptor_set = frame.descriptor_sets[Easu];
     VkDescriptorSet rcas_descriptor_set = frame.descriptor_sets[Rcas];
     VkFramebuffer easu_framebuffer = *frame.framebuffers[Easu];
@@ -191,7 +191,7 @@ VkImageView FSR3::Draw(const Device& device, Scheduler& scheduler, size_t image_
         static_cast<float>(Settings::values.fsr_sharpening_slider.GetValue()) / 100.0f * 0.8f;
     FsrRcasCon(rcas_con.data(), sharpening);
 
-    UploadImages(device, scheduler);
+    UploadImages(scheduler);
     UpdateDescriptorSets(device, source_image_view, image_index);
 
     scheduler.RequestOutsideRenderPassOperationContext();
@@ -221,8 +221,7 @@ VkImageView FSR3::Draw(const Device& device, Scheduler& scheduler, size_t image_
         TransitionImageLayout(cmdbuf, rcas_image, VK_IMAGE_LAYOUT_GENERAL);
     });
 
-    ++m_frame_counter;
-    return *m_dynamic_image_views[Rcas];
+    return *frame.dynamic_image_views[Rcas];
 }
 
 } // namespace Vulkan

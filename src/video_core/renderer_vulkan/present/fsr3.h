@@ -48,12 +48,12 @@ private:
     void CreateShaders(const Device& device);
     void CreateDescriptorPool(const Device& device);
     void CreateDescriptorSetLayout(const Device& device);
-    void CreateDescriptorSets(const Device& device);
+    void CreateDescriptorSets();
     void CreatePipelineLayouts(const Device& device);
     void CreatePipelines(const Device& device);
 
     // ΓöÇΓöÇ per-frame helpers ΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇ
-    void UploadImages(const Device& device, Scheduler& scheduler);
+    void UploadImages(Scheduler& scheduler);
     void UpdateDescriptorSets(const Device& device, VkImageView image_view, size_t image_index);
 
     // ΓöÇΓöÇ members ΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇ
@@ -78,21 +78,16 @@ private:
     vk::RenderPass m_renderpass;
     vk::Sampler m_sampler;
 
-    // One pair of intermediate images shared by every frame in flight, as in SMAA.
-    std::array<vk::Image, MaxStage> m_dynamic_images;
-    std::array<vk::ImageView, MaxStage> m_dynamic_image_views;
+    // Per-frame intermediate images so in-flight frames never race on shared EASU/RCAS targets.
     struct Frame {
         vk::DescriptorSets descriptor_sets;
+        std::array<vk::Image, MaxStage> dynamic_images;
+        std::array<vk::ImageView, MaxStage> dynamic_image_views;
         std::array<vk::Framebuffer, MaxStage> framebuffers;
     };
     std::vector<Frame> m_frames;
 
-    // Previous-frame history for temporal accumulation
-    vk::Image m_prev_frame_image;
-    vk::ImageView m_prev_frame_view;
     bool m_images_ready{};
-    bool m_has_prev_frame{};
-    u32 m_frame_counter{};
 };
 
 } // namespace Vulkan
