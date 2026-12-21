@@ -2297,9 +2297,14 @@ private:
         // previous frame's fence instead and let the game prepare frame N+1 meanwhile (waiting
         // for this frame there cost 8-56 ms of every 34-105 ms frame, or never finished).
         // EDEN_NX2_FRAMES_AHEAD=1 always waits for the previous frame, =0 always for this one.
+        // =2: like =1, but never waits for this frame too when the previous one is late.
+        // =auto (or -1): the per-game choice when unset, so it can be A/B tested against =2.
         static const int frames_ahead_setting = [] {
             const char* value = std::getenv("EDEN_NX2_FRAMES_AHEAD");
-            return value == nullptr ? -1 : value[0] == '1' ? 1 : 0;
+            if (value == nullptr || value[0] == 'a' || value[0] == '-') {
+                return -1;
+            }
+            return value[0] == '2' ? 2 : value[0] == '1' ? 1 : 0;
         }();
         // Per-title defaults (Nx2FramesAhead). Title 1 runs ahead without the problems listed
         // there.
@@ -2319,7 +2324,7 @@ private:
             traced = TracePresentFence(~w[22], w[24], entered);
         }
         const bool auto_reached = frames_ahead == -1 && WaitForFrame(~w[22], w[24], true);
-        if (frames_ahead == 1 || (frames_ahead == -1 && !auto_reached)) {
+        if (frames_ahead == 1 || frames_ahead == 2 || (frames_ahead == -1 && !auto_reached)) {
             LOG_DEBUG(Service, "nx2:vi2 present #{} fence ({}, {:#x}), waiting for ({}, {:#x}); now {:#x}",
                       m_presents, ~w[22], w[24], m_previous_fence_id, m_previous_fence_value,
                       ~w[22] < 192 ? system.Host1x().GetSyncpointManager().GetGuestSyncpointValue(~w[22]) : 0U);

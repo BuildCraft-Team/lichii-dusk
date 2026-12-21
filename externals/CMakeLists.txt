@@ -157,10 +157,14 @@ if (ENABLE_LIBUSB)
     add_subdirectory(libusb)
 endif()
 
-# The prebuilt SDL3 lacks the raw Switch 2 rumble path and, on Windows, libusb too.
+# The prebuilt SDL3 lacks the raw Switch 2 rumble path and, on Windows (CI and MSYS2), libusb too.
 # Linux needs the libusb enumeration fix even without RenHDrum (#3350).
-if (ENABLE_LIBUSB AND LICHII_USE_BUNDLED_SDL3 AND (MSVC OR LINUX))
+if (ENABLE_LIBUSB AND LICHII_USE_BUNDLED_SDL3 AND (WIN32 OR LINUX))
     message(STATUS "Building SDL3 with libusb for Switch 2 controllers")
+    set(SDL3_EXTRA_OPTIONS)
+    if (WIN32 AND (LICHII_BUILD_PRESET STREQUAL "v3" OR LICHII_BUILD_PRESET STREQUAL "generic" OR LICHII_BUILD_PRESET STREQUAL "zen2"))
+        list(APPEND SDL3_EXTRA_OPTIONS "SDL_AVX512F OFF")
+    endif()
     AddJsonPackage(NAME sdl3 FORCE_BUNDLED_PACKAGE ON OPTIONS
         "SDL_SHARED OFF"
         "SDL_STATIC ON"
@@ -168,7 +172,8 @@ if (ENABLE_LIBUSB AND LICHII_USE_BUNDLED_SDL3 AND (MSVC OR LINUX))
         "SDL_TEST_LIBRARY OFF"
         "SDL_HIDAPI ON"
         "SDL_HIDAPI_LIBUSB ON"
-        "SDL_HIDAPI_LIBUSB_SHARED OFF")
+        "SDL_HIDAPI_LIBUSB_SHARED OFF"
+        ${SDL3_EXTRA_OPTIONS})
 elseif (NOT LICHII_USE_BUNDLED_SDL3)
     if (NOT WIN32)
         # Yuzu itself needs: Atomic Audio Events Joystick Haptic Sensor Threads Timers

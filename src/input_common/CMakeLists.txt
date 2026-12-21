@@ -109,12 +109,20 @@ else()
         target_link_libraries(input_common PRIVATE cfgmgr32)
     endif()
 
-    # C++/WinRT ships with the Windows SDK, not with MinGW.
-    if (WIN32 AND MSVC)
-        target_sources(input_common PRIVATE
-            drivers/switch2_ble.cpp
-            drivers/switch2_ble.h)
-        target_link_libraries(input_common PRIVATE WindowsApp)
+    # Switch 2 Pro Controller over Windows BLE GATT: MSVC uses C++/WinRT headers; MinGW/Clang uses
+    # the standard WinRT COM ABI headers shipped with mingw-w64.
+    if (WIN32)
+        if (MSVC)
+            target_sources(input_common PRIVATE
+                drivers/switch2_ble.cpp
+                drivers/switch2_ble.h)
+            target_link_libraries(input_common PRIVATE WindowsApp)
+        else()
+            target_sources(input_common PRIVATE
+                drivers/switch2_ble_mingw.cpp
+                drivers/switch2_ble.h)
+            target_link_libraries(input_common PRIVATE runtimeobject)
+        endif()
         target_compile_definitions(input_common PRIVATE HAVE_SWITCH2_BLE)
     endif()
 endif()
