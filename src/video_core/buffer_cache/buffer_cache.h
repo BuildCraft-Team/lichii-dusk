@@ -164,11 +164,12 @@ void BufferCache<P>::TickFrame() {
         UniformKeep& keep = uniform_keep;
         if (Nx2Profile::Enabled() || ubo_keep_verify) {
             LOG_INFO(HW_GPU,
-                     "Uniform keeps in 600 frames: {} kept, {} streamed, {} verified, {} verify "
-                     "mismatches",
-                     keep.kept, keep.streamed_binds, keep.verified, keep.mismatches);
+                     "Uniform keeps in 600 frames: {} kept ({} recent), {} streamed, {} verified, "
+                     "{} verify mismatches",
+                     keep.kept, keep.recent_kept, keep.streamed_binds, keep.verified,
+                     keep.mismatches);
         }
-        keep.kept = keep.streamed_binds = keep.verified = keep.mismatches = 0;
+        keep.kept = keep.recent_kept = keep.streamed_binds = keep.verified = keep.mismatches = 0;
     }
     if (frame_tick % 600 == 0 && !uploaded_buffer_ranges.empty()) {
         for (const auto& [address, size] : uploaded_buffer_ranges) {
@@ -2356,9 +2357,21 @@ void BufferCache<P>::BeginGraphicsUniforms(const Nx2FastDraw::Delta* delta) {
     keep.host_serial = host_serial;
     if (!known) {
         keep.clean = {};
+        if constexpr (!IS_OPENGL && VideoCommon::StreamUniformReusable<Runtime>) {
+            ActiveUniformReuse().ClearRecent();
+        }
     }
     if (known) {
         const bool has_writes = delta->num_device_writes != 0;
+        if constexpr (!IS_OPENGL && VideoCommon::StreamUniformReusable<Runtime>) {
+            if (has_writes) {
+                auto& reuse = ActiveUniformReuse();
+                for (u32 write = 0; write < delta->num_device_writes; ++write) {
+                    reuse.InvalidateRecentRange(delta->device_begin[write],
+                                                delta->device_end[write]);
+                }
+            }
+        }
         for (size_t stage = 0; stage < NUM_STAGES; ++stage) {
             u32 clean = keep.clean[stage] & ~delta->binds[stage];
             if (clean != 0 && has_writes) {
@@ -3535,6 +3548,17 @@ void BufferCache<P>::BindHostGraphicsUniformBuffer(size_t stage, u32 index, u32 
                 ++uniform_keep.kept;
                 return;
             }
+        } else if (!native_bank && !ubo_keep_verify && VideoCommon::UniformStreamReuseEnabled() &&
+                   !range_owes()) {
+            auto& reuse = ActiveUniformReuse();
+            if (VideoCommon::RebindRecentUniform(reuse, runtime, stage, index, device_addr, size)) {
+                uniform_keep.clean[stage] |= 1u << index;
+                uniform_keep.ranges[stage][index] = {device_addr, size};
+                channel_state->fast_bound_uniform_buffers[stage] |= 1u << binding_index;
+                channel_state->uniform_buffer_binding_sizes[stage][binding_index] = size;
+                ++uniform_keep.recent_kept;
+                return;
+            }
         }
         uniform_keep.clean[stage] &= ~(1u << index);
     }
@@ -3597,6 +3621,9 @@ void BufferCache<P>::BindHostGraphicsUniformBuffer(size_t stage, u32 index, u32 
                     ActiveUniformReuse(), runtime, device_memory, stage, index, binding_index,
                     device_addr, size, ubo_keep_verify, &kept_size, host_serial);
                 if (streamed) {
+                    auto& reuse = ActiveUniformReuse();
+                    const auto& slot = reuse.slots[stage][index];
+                    reuse.NoteRecent(device_addr, kept_size, slot.tick, slot.ref);
                     uniform_keep.clean[stage] |= 1u << index;
                     uniform_keep.ranges[stage][index] = {device_addr, kept_size};
                     ++uniform_keep.streamed_binds;

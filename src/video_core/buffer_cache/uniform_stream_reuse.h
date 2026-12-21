@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include <algorithm>
 #include <array>
 #include <concepts>
 #include <cstddef>
@@ -80,6 +81,68 @@ public:
         std::array<u8, MaxBytes> bytes{};
     };
 
+    static constexpr size_t RecentSize = 256;
+    static constexpr size_t RecentMask = RecentSize - 1;
+    struct RecentEntry {
+        Ref ref{};
+        u64 tick{};
+        u64 device_addr{};
+        u32 size{};
+        u32 gen{};
+    };
+
+    [[nodiscard]] static constexpr size_t RecentIndex(u64 device_addr, u32 size) noexcept {
+        return static_cast<size_t>(((device_addr >> 6) ^ (device_addr >> 14) ^
+                                    (u64{size} * 0x9e3779b9U)) &
+                                   RecentMask);
+    }
+
+    void ClearRecent() noexcept {
+        if (recent_populated == 0) {
+            return;
+        }
+        if (++recent_gen == 0) [[unlikely]] {
+            for (auto& entry : recent) {
+                entry.gen = 0;
+            }
+            recent_gen = 1;
+        }
+        recent_populated = 0;
+        recent_min_addr = ~u64{0};
+        recent_max_addr = 0;
+    }
+
+    void InvalidateRecentRange(u64 write_begin, u64 write_end) noexcept {
+        if (recent_populated == 0 || write_end <= recent_min_addr ||
+            write_begin >= recent_max_addr) [[likely]] {
+            return;
+        }
+        const u32 gen = recent_gen;
+        for (auto& entry : recent) {
+            if (entry.gen == gen && write_begin < entry.device_addr + entry.size &&
+                entry.device_addr < write_end) {
+                entry.gen = 0;
+            }
+        }
+    }
+
+    void NoteRecent(u64 device_addr, u32 size, u64 tick, const Ref& ref) noexcept {
+        if (size == 0 || size > MaxBytes) {
+            return;
+        }
+        auto& entry = recent[RecentIndex(device_addr, size)];
+        if (entry.gen != recent_gen) {
+            ++recent_populated;
+        }
+        entry.ref = ref;
+        entry.tick = tick;
+        entry.device_addr = device_addr;
+        entry.size = size;
+        entry.gen = recent_gen;
+        recent_min_addr = (std::min)(recent_min_addr, device_addr);
+        recent_max_addr = (std::max)(recent_max_addr, device_addr + size);
+    }
+
     void Reset() noexcept {
         for (auto& stage : slots) {
             for (Slot& slot : stage) {
@@ -93,9 +156,15 @@ public:
                 slot.direct_cap = DirectBinds;
             }
         }
+        ClearRecent();
     }
 
     std::array<std::array<Slot, NumSlots>, NumStages> slots{};
+    std::array<RecentEntry, RecentSize> recent{};
+    u32 recent_gen{1};
+    u32 recent_populated{};
+    u64 recent_min_addr{~u64{0}};
+    u64 recent_max_addr{0};
     std::array<u8, MaxBytes> scratch{};
 };
 
@@ -475,6 +544,32 @@ template <class Runtime>
                                      u32 size) {
     return RebindKeptUniform(UniformStreamReuseState<typename Runtime::StreamUniformRef>(), runtime,
                              stage, index, device_addr, size);
+}
+
+/// [LICHII-DUSK] Rebinds a small uniform streamed earlier in this command buffer (possibly on
+/// another stage or before a slot swap) when nothing since has written [device_addr, +size).
+/// Never reads back from write-combined mapped host memory.
+template <class Runtime>
+[[nodiscard]] bool RebindRecentUniform(
+    UniformStreamReuse<typename Runtime::StreamUniformRef>& reuse, Runtime& runtime, size_t stage,
+    u32 index, u64 device_addr, u32 size) {
+    using Reuse = UniformStreamReuse<typename Runtime::StreamUniformRef>;
+    if (reuse.recent_populated == 0 || size == 0 || size > Reuse::MaxBytes ||
+        stage >= Reuse::NumStages || index >= Reuse::NumSlots) {
+        return false;
+    }
+    const auto& entry = reuse.recent[Reuse::RecentIndex(device_addr, size)];
+    if (entry.gen != reuse.recent_gen || entry.device_addr != device_addr || entry.size != size ||
+        !uniform_reuse_detail::StreamUniformSlotAlive(runtime, entry.ref, entry.tick)) {
+        return false;
+    }
+    runtime.RebindStreamUniform(entry.ref, size);
+    auto& slot = reuse.slots[stage][index];
+    slot.ref = entry.ref;
+    slot.tick = entry.tick;
+    slot.device_addr = device_addr;
+    slot.size = size;
+    return true;
 }
 
 /// EDEN_NX2_UBO_KEEP_VERIFY: whether guest memory still holds the bytes the slot's last

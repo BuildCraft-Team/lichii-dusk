@@ -1561,6 +1561,11 @@ private:
         if (size == 0) {
             return;
         }
+        if constexpr (!IS_OPENGL && VideoCommon::StreamUniformReusable<Runtime>) {
+            if (active_uniform_reuse != nullptr) {
+                active_uniform_reuse->InvalidateRecentRange(device_addr, device_addr + size);
+            }
+        }
         UniformKeep& keep = uniform_keep;
         const DAddr write_end = device_addr + size;
         // Clear overlapping kept slots immediately so mid-draw GPU writes (e.g. transform
@@ -1596,6 +1601,7 @@ private:
         const Tegra::MemoryManager* gpu_memory{};
         size_t channel_id{~size_t{0}};
         u64 kept{};
+        u64 recent_kept{};
         u64 streamed_binds{};
         u64 verified{};
         u64 mismatches{};
