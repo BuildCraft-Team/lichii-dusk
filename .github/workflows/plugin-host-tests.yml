@@ -1,0 +1,83 @@
+name: plugin-host-tests
+
+on:
+  pull_request:
+  push:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: plugin-host-tests-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  linux:
+    name: Linux GCC plugin host tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Check out source
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        with:
+          persist-credentials: false
+
+      - name: Install Ninja
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ninja-build
+
+      - name: Configure and build plugin host tests
+        run: |
+          cmake -S tools/plugin_example -B build-plugin-tests -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_C_FLAGS="-Wall -Wextra -Werror" \
+            -DCMAKE_CXX_FLAGS="-Wall -Wextra -Werror"
+          cmake --build build-plugin-tests --parallel
+
+      - name: Run plugin host security and ABI tests
+        run: ./build-plugin-tests/test_plugin_host
+
+      - name: Run live plugin and concurrent unload tests
+        run: ./build-plugin-tests/test_plugin_host --live-plugin ./build-plugin-tests/libexample_plugin.so
+
+      - name: Run switch discovery tests
+        run: python3 tools/nx2/test_switches.py
+
+  windows-mingw:
+    name: Windows MinGW UCRT64 plugin host tests
+    runs-on: windows-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        shell: msys2 {0}
+    steps:
+      - name: Check out source
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        with:
+          persist-credentials: false
+
+      - name: Set up MSYS2 UCRT64
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          update: true
+          install: >-
+            mingw-w64-ucrt-x86_64-gcc
+            mingw-w64-ucrt-x86_64-cmake
+            mingw-w64-ucrt-x86_64-ninja
+
+      - name: Configure and build plugin host tests
+        run: |
+          cmake -S tools/plugin_example -B build-plugin-tests -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_C_FLAGS="-Wall -Wextra -Werror" \
+            -DCMAKE_CXX_FLAGS="-Wall -Wextra -Werror"
+          cmake --build build-plugin-tests --parallel
+
+      - name: Run plugin host security and ABI tests
+        run: ./build-plugin-tests/test_plugin_host.exe
+
+      - name: Run live plugin and concurrent unload tests
+        run: ./build-plugin-tests/test_plugin_host.exe --live-plugin ./build-plugin-tests/libexample_plugin.dll

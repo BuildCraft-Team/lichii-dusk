@@ -26,6 +26,10 @@ namespace Core::WindowTrace {
 class Session;
 }
 
+namespace Core::Plugin {
+class InstructionHooks;
+}
+
 namespace Kernel {
 enum class DebugWatchpointType : u8;
 class KPRocess;
@@ -81,6 +85,9 @@ public:
     u64 m_spin_ticks{32}; ///< Reads closer than this (~1.7 us) count as a polling loop
     Kernel::KProcess* m_process{};
     std::shared_ptr<WindowTrace::Session> m_window_trace;
+    // EDEN_NX2_PLUGIN instruction hooks of this process (null: none); looked up at the first fetch
+    std::shared_ptr<const Plugin::InstructionHooks> m_plugin_hooks;
+    bool m_plugin_hooks_looked_up{};
     const bool m_debugger_enabled{};
     const bool m_check_memory_access{};
     static constexpr u64 MinimumRunCycles = 10000U;

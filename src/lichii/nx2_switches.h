@@ -3,12 +3,14 @@
 
 #pragma once
 
+#include <cctype>
 #include <cstdint>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <map>
 #include <string>
+#include <string_view>
 
 #ifdef __APPLE__
 #include <mach-o/dyld.h>
@@ -22,6 +24,26 @@
 // in the real environment always wins, so a launcher script can still override one run; between
 // files the later one wins, so the copy shipped with the build can be
 // overridden by %APPDATA%\lichii\nx2_switches.txt without editing the one that gets replaced.
+// Native plugin loading must only come from the real process environment, never from
+// nx2_switches.txt (neither adjacent to the app nor in the user config directory).
+static bool IsBlockedSwitchName(std::string_view name) {
+    constexpr std::string_view blocked = "EDEN_NX2_PLUGIN";
+#ifdef _WIN32
+    if (name.size() != blocked.size()) {
+        return false;
+    }
+    for (std::size_t i = 0; i < blocked.size(); ++i) {
+        if (std::toupper(static_cast<unsigned char>(name[i])) !=
+            static_cast<unsigned char>(blocked[i])) {
+            return false;
+        }
+    }
+    return true;
+#else
+    return name == blocked;
+#endif
+}
+
 static void ParseSwitchFile(const std::filesystem::path& path,
                             std::map<std::string, std::string>& entries) {
     std::ifstream file{path};
@@ -47,7 +69,7 @@ static void ParseSwitchFile(const std::filesystem::path& path,
         if (value.size() >= 2 && value.front() == '"' && value.back() == '"') {
             value = value.substr(1, value.size() - 2);
         }
-        if (!name.empty()) {
+        if (!name.empty() && !IsBlockedSwitchName(name)) {
             entries.insert_or_assign(std::move(name), std::move(value));
         }
     }
@@ -105,6 +127,9 @@ static void LoadNx2Switches(const char* argv0) {
 #endif
     std::erase_if(entries, [](const auto& entry) {
         const auto& name = entry.first;
+        if (IsBlockedSwitchName(name)) {
+            return true;
+        }
         return !(name.starts_with("EDEN_NX2_") || name == "EDEN_DKB_FRAME_TRACE" ||
                  name == "EDEN_DKB_GPU_SITES" || name == "EDEN_DKB_INDIRECT_READBACK" ||
                  name == "EDEN_NATIVE_DRAW_CAPTURE" || name == "EDEN_NATIVE_DRAW_DIAGNOSTICS" ||

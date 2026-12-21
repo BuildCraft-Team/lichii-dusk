@@ -930,6 +930,7 @@ void IGeneralService::GetCurrentIpAddress(HLERequestContext& ctx) {
     if (const auto room_ip = Network::GetRoomIPv4Address()) {
         ipv4 = room_ip;
     }
+    Network::ApplyPluginOwnAddress(*ipv4); // EDEN_NX2_PLUGIN socket hook; no plugin: unchanged
 
     IPC::ResponseBuilder rb{ctx, 3};
     rb.Push(ResultSuccess);
@@ -980,6 +981,7 @@ void IGeneralService::GetCurrentIpConfigInfo(HLERequestContext& ctx) {
         info.dns.primary_dns = {1, 1, 1, 1};
         info.dns.secondary_dns = {8, 8, 8, 8};
     }
+    Network::ApplyPluginOwnAddress(info.ip.ip_address); // EDEN_NX2_PLUGIN; no plugin: unchanged
 
     IPC::ResponseBuilder rb{ctx, 2 + (sizeof(IpConfigInfo) + 3) / sizeof(u32)};
     rb.Push(ResultSuccess);

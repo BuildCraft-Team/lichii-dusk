@@ -34,6 +34,7 @@
 #include "core/hle/kernel/kernel.h"
 #include "core/loader/nso.h"
 #include "core/memory.h"
+#include "core/plugin/plugin_host.h"
 
 #ifdef HAS_NCE
 #include "core/arm/nce/patcher.h"
@@ -621,6 +622,10 @@ std::optional<VAddr> AppLoader_NSO::LoadModule(
     }
     LOG_INFO(Loader, "Module {} loaded at {:#x} (size {:#x})", nso_file.GetName(), load_base, image_size);
     process.LoadModule(system.Kernel(), std::move(codeset), load_base, module, text_segment.size);
+    if (Core::Plugin::Loaded()) {
+        Core::Plugin::OnModuleLoaded(process, process.GetProgramId(), name, nso_header.build_id,
+                                     load_base, image_size, process.Is64Bit());
+    }
     if (name == "main" && process.GetProgramId() == Settings::MarioKartWorldProgramId) {
         process.SetMkwDynamicFpsPatchApplied(mkw_dynamic_fps_patch_applied);
         process.SetMkwFrameModeAddress(

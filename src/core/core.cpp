@@ -84,6 +84,7 @@
 #include "core/memory.h"
 #include "core/memory/cheat_engine.h"
 #include "core/perf_stats.h"
+#include "core/plugin/plugin_host.h"
 #include "core/reporter.h"
 #include "core/tools/freezer.h"
 #include "core/tools/renderdoc.h"
@@ -898,7 +899,9 @@ System::System() : System{Service::Account::ProfileStorage::Shared} {}
 System::System(Service::Account::ProfileStorage profile_storage)
     : impl{std::make_unique<Impl>(*this, profile_storage)} {}
 
-System::~System() = default;
+System::~System() {
+    Plugin::Unload();
+}
 
 CpuManager& System::GetCpuManager() {
     return impl->cpu_manager;
@@ -970,6 +973,9 @@ SystemResultStatus System::InitializeForGpuReplay(Frontend::EmuWindow& emu_windo
 
 SystemResultStatus System::Load(Frontend::EmuWindow& emu_window, const std::string& filepath,
                                 Service::AM::FrontendAppletParameters& params) {
+    // EDEN_NX2_PLUGIN (core/plugin/lichii_plugin.h), once per run, before the first module is
+    // mapped and after the log has started. Unset = nothing loaded, nothing logged.
+    Plugin::LoadFromEnvironment();
     impl->game_online_play.emplace();
     Service::Sockets::Nextendo::ClearRememberedHosts();
     const auto result = impl->Load(*this, emu_window, filepath, params);
