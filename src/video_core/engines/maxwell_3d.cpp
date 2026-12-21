@@ -421,6 +421,9 @@ std::array<u8, Maxwell3D::Regs::NUM_REGS> MakeFastDrawParamTable() {
     mark(MAXWELL3D_REG_INDEX(vertex_stream_limits),
          Regs::NumVertexArrays * (sizeof(Regs::VertexStreamLimit) / sizeof(u32)), Bit::Always);
     mark(MAXWELL3D_REG_INDEX(vertex_attrib_format), Regs::NumVertexAttributes, Bit::VertexInput);
+    // [LICHII-DUSK] Unread hardware perf & ZCull registers never affect host rendering.
+    table[MAXWELL3D_REG_INDEX(sub_tiling_perf)] |= Bit::Always;
+    mark(MAXWELL3D_REG_INDEX(zcull), sizeof(Regs::ZCull) / sizeof(u32), Bit::Core);
 
     // Core Vulkan dynamic states (never in FixedPipelineState; updated in UpdateDynamicStates).
     mark(MAXWELL3D_REG_INDEX(viewports), sizeof(Regs::viewports) / sizeof(u32), Bit::Core);
@@ -434,6 +437,8 @@ std::array<u8, Maxwell3D::Regs::NUM_REGS> MakeFastDrawParamTable() {
     mark(MAXWELL3D_REG_INDEX(blend_color), sizeof(Regs::blend_color) / sizeof(u32), Bit::Core);
     for (const size_t m : {
              MAXWELL3D_REG_INDEX(viewport_scale_offset_enabled),
+             MAXWELL3D_REG_INDEX(depth_bounds[0]),
+             MAXWELL3D_REG_INDEX(depth_bounds[1]),
              MAXWELL3D_REG_INDEX(depth_bias),
              MAXWELL3D_REG_INDEX(depth_bias_clamp),
              MAXWELL3D_REG_INDEX(slope_scale_depth_bias),

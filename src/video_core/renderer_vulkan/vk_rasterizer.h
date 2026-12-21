@@ -750,6 +750,8 @@ private:
 
     ReusableDraw reusable_draw;
     ReusableDraw taken_draw; ///< The draw TakeReusableDraw last returned the pipeline of
+    std::array<u32, Maxwell::MaxShaderStage> delta_rebound_handle_binds{};
+    bool delta_has_rebound_handles{};
     /// Device memory of the constant buffers TakeReusableDraw checks for texture handle writes.
     std::array<std::array<VideoCommon::Nx2FastDraw::DeviceSpans, Maxwell::MaxConstBuffers>,
                Maxwell::MaxShaderStage>
