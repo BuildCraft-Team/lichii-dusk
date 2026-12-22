@@ -32,7 +32,7 @@ enum class SwkbdAppletVersion : u32_le {
     Version327689 = 0x50009, // 5.0.0 - 5.1.0
     Version393227 = 0x6000B, // 6.0.0 - 7.0.1
     Version524301 = 0x8000D, // 8.0.0+
-    Version1310736 = 0x140010, // Switch 2 (Pokemon Pokopia): 0x530-byte config, UTF-8 text
+    Version1310736 = 0x140010, // Switch 2 (Pokemon Pokopia, The Duskbloods): native 0x530-byte config
     Version1441810 = 0x160012, // Switch 2 (Fire Emblem: Fortune's Weave): native 0x530-byte config
 };
 
@@ -188,7 +188,7 @@ struct SwkbdConfigNew {
 static_assert(sizeof(SwkbdConfigNew) == 0x4C8 - sizeof(SwkbdConfigCommon),
               "SwkbdConfigNew has incorrect size.");
 
-// SwkbdAppletVersion 0x160012: the text prefix of the common part keeps its layout, the flags,
+// SwkbdAppletVersion 0x140010, 0x160012: the text prefix of the common part keeps its layout, the flags,
 // lengths, string offsets and dictionary fields move (checked against
 // nn::swkbd::keyboardConfig2kbdConfig in Fire Emblem: Fortune's Weave's sdk).
 struct SwkbdConfigNative {
