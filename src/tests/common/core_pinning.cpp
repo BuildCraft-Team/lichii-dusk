@@ -135,6 +135,45 @@ TEST_CASE("Core pinning: 6 cores without SMT", "[common][core_pinning]") {
     CheckCoresAreDedicated(processors, plan);
 }
 
+TEST_CASE("Core pinning: the last cores leave the first ones to the guest",
+          "[common][core_pinning]") {
+    const auto last = Common::GpuCorePlacement::Last;
+    const auto six = Uniform(6, 2);
+    const auto plan = Common::PlanGpuThreadPinning(six, last);
+    CHECK(plan.front == Ids(8, 2));
+    CHECK(plan.back == Ids(10, 2));
+    CHECK(plan.guest == Ids(0, 8));
+    CheckCoresAreDedicated(six, plan);
+
+    // E-cores after the P-cores stay out of every role.
+    std::vector<LogicalProcessor> hybrid;
+    AddCores(hybrid, 8, 2, 1);
+    AddCores(hybrid, 16, 1, 0);
+    const auto hybrid_plan = Common::PlanGpuThreadPinning(hybrid, last);
+    CHECK(hybrid_plan.front == Ids(12, 2));
+    CHECK(hybrid_plan.back == Ids(14, 2));
+    CHECK(hybrid_plan.guest == Ids(0, 12));
+
+    // Two 8-core dies: the last cores of the first one.
+    auto dies = Uniform(16, 2);
+    for (LogicalProcessor& processor : dies) {
+        processor.cache_domain = processor.core / 16;
+    }
+    const auto dies_plan = Common::PlanGpuThreadPinning(dies, last);
+    CHECK(dies_plan.front == Ids(12, 2));
+    CHECK(dies_plan.back == Ids(14, 2));
+    CHECK(dies_plan.guest == Concat(Ids(0, 12), Ids(16, 16)));
+
+    // Two 3-core complexes are too small to hold the plan: the last two cores of all.
+    auto complexes = Uniform(6, 2);
+    for (LogicalProcessor& processor : complexes) {
+        processor.cache_domain = processor.core / 6;
+    }
+    const auto complexes_plan = Common::PlanGpuThreadPinning(complexes, last);
+    CHECK(complexes_plan.front == Ids(8, 2));
+    CHECK(complexes_plan.back == Ids(10, 2));
+}
+
 TEST_CASE("Core pinning: hybrid 8 P-cores with SMT and 16 E-cores", "[common][core_pinning]") {
     std::vector<LogicalProcessor> processors;
     AddCores(processors, 8, 2, 1);

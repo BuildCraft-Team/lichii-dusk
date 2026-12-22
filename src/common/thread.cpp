@@ -473,42 +473,50 @@ struct WindowsCpuSets {
     bool hybrid = false;
 };
 
-// Every logical processor the process may use, with its core and efficiency class.
+// Calls visit(info) for every logical processor the process may use.
+template <typename Visit>
+void ForEachCpuSet(const Visit& visit) {
+    using PFN_GetSystemCpuSetInformation = BOOL(WINAPI*)(PSYSTEM_CPU_SET_INFORMATION, ULONG, PULONG,
+                                                         HANDLE, ULONG);
+    static const auto get = reinterpret_cast<PFN_GetSystemCpuSetInformation>(
+        reinterpret_cast<void*>(GetProcAddress(GetModuleHandleW(L"kernel32.dll"),
+                                               "GetSystemCpuSetInformation")));
+    if (get == nullptr) {
+        return;
+    }
+    ULONG length = 0;
+    get(nullptr, 0, &length, GetCurrentProcess(), 0);
+    if (length == 0) {
+        return;
+    }
+    std::vector<u8> buffer(length);
+    if (!get(reinterpret_cast<PSYSTEM_CPU_SET_INFORMATION>(buffer.data()), length, &length,
+             GetCurrentProcess(), 0)) {
+        return;
+    }
+    for (ULONG offset = 0; offset + sizeof(SYSTEM_CPU_SET_INFORMATION) <= length;) {
+        const auto* info =
+            reinterpret_cast<const SYSTEM_CPU_SET_INFORMATION*>(buffer.data() + offset);
+        if (info->Size == 0) {
+            break;
+        }
+        if (info->Type == CpuSetInformation) {
+            visit(*info);
+        }
+        offset += info->Size;
+    }
+}
+
+// Every logical processor the process may use, with its core, efficiency class and cache.
 const std::vector<Common::LogicalProcessor>& WindowsProcessors() {
     static const std::vector<Common::LogicalProcessor> processors = [] {
         std::vector<Common::LogicalProcessor> result;
-        using PFN_GetSystemCpuSetInformation = BOOL(WINAPI*)(PSYSTEM_CPU_SET_INFORMATION, ULONG,
-                                                             PULONG, HANDLE, ULONG);
-        const HMODULE kernel32 = GetModuleHandleW(L"kernel32.dll");
-        const auto get = reinterpret_cast<PFN_GetSystemCpuSetInformation>(
-            reinterpret_cast<void*>(GetProcAddress(kernel32, "GetSystemCpuSetInformation")));
-        if (get == nullptr) {
-            return result;
-        }
-        ULONG length = 0;
-        get(nullptr, 0, &length, GetCurrentProcess(), 0);
-        if (length == 0) {
-            return result;
-        }
-        std::vector<u8> buffer(length);
-        if (!get(reinterpret_cast<PSYSTEM_CPU_SET_INFORMATION>(buffer.data()), length, &length,
-                 GetCurrentProcess(), 0)) {
-            return result;
-        }
-        for (ULONG offset = 0; offset + sizeof(SYSTEM_CPU_SET_INFORMATION) <= length;) {
-            const auto* info =
-                reinterpret_cast<const SYSTEM_CPU_SET_INFORMATION*>(buffer.data() + offset);
-            if (info->Size == 0) {
-                break;
-            }
-            if (info->Type == CpuSetInformation) {
-                const u32 core =
-                    (static_cast<u32>(info->CpuSet.Group) << 8) | info->CpuSet.CoreIndex;
-                result.push_back({static_cast<u32>(info->CpuSet.Id), core,
-                                  static_cast<u8>(info->CpuSet.EfficiencyClass)});
-            }
-            offset += info->Size;
-        }
+        ForEachCpuSet([&result](const SYSTEM_CPU_SET_INFORMATION& info) {
+            const u32 group = static_cast<u32>(info.CpuSet.Group) << 8;
+            result.push_back({static_cast<u32>(info.CpuSet.Id), group | info.CpuSet.CoreIndex,
+                              static_cast<u8>(info.CpuSet.EfficiencyClass),
+                              group | info.CpuSet.LastLevelCacheIndex});
+        });
         return result;
     }();
     return processors;
@@ -951,7 +959,8 @@ void PinCurrentThread(PinnedRole role) {
         std::vector<ULONG> guest;
     };
     static const PinnedCpuSets pinned = [] {
-        const GpuThreadPinning plan = PlanGpuThreadPinning(CpuSets().processors);
+        const GpuThreadPinning plan =
+            PlanGpuThreadPinning(CpuSets().processors, GpuCorePlacement::Last);
         if (plan.back_core_reserved) {
             // Its gain comes from keeping every other thread off the back's core, which
             // ReserveGpuBackCore does only on Linux.
@@ -966,9 +975,10 @@ void PinCurrentThread(PinnedRole role) {
             return PinnedCpuSets{};
         }
         LOG_INFO(Common,
-                 "GPU thread pinning: front and back on a physical core each, guest cores on the "
-                 "other {} performance cores ({} logical processors)",
-                 plan.performance_cores - 2, plan.guest.size());
+                 "GPU thread pinning: front and back on a physical core each (CPU sets {} and {}), "
+                 "guest cores on the other {} performance cores ({} logical processors)",
+                 plan.front.front(), plan.back.front(), plan.performance_cores - 2,
+                 plan.guest.size());
         return PinnedCpuSets{{plan.front.begin(), plan.front.end()},
                              {plan.back.begin(), plan.back.end()},
                              {plan.guest.begin(), plan.guest.end()}};
@@ -999,6 +1009,18 @@ void PinCurrentThread(PinnedRole role) {
         return true;
     }();
 #endif
+}
+
+u64 ParkedProcessors() {
+    u64 mask = 0;
+#ifdef _WIN32
+    ForEachCpuSet([&mask](const SYSTEM_CPU_SET_INFORMATION& info) {
+        if (info.CpuSet.Parked && info.CpuSet.Group == 0) {
+            mask |= u64{1} << info.CpuSet.LogicalProcessorIndex;
+        }
+    });
+#endif
+    return mask;
 }
 
 std::size_t PhysicalPerformanceCores() {
