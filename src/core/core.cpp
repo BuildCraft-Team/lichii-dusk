@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+#include <algorithm>
 #include <optional>
 #include <array>
 #include <cstdlib>
@@ -167,6 +168,24 @@ std::optional<u64> Switch2ProgramId(FileSys::ProgramMetadata& metadata,
 }
 
 // One line with what decides a session's image and frame rate, so a report's log says it up front.
+/// "NAME=value" when the value is a plain number, otherwise "NAME=<set>". Launchers and plugins pass
+/// addresses, tickets and file paths in switches too, and players post their logs.
+std::string LoggableSwitch(std::string_view variable) {
+    const size_t equals = variable.find('=');
+    if (equals == std::string_view::npos) {
+        return std::string{variable};
+    }
+    std::string_view value = variable.substr(equals + 1);
+    if (value.starts_with('-')) {
+        value.remove_prefix(1);
+    }
+    // Short only: a long run of digits may be an id or a code.
+    const bool number = !value.empty() && value.size() <= 10 && value.front() != '.' &&
+                        value.back() != '.' && std::ranges::count(value, '.') <= 1 &&
+                        value.find_first_not_of("0123456789.") == std::string_view::npos;
+    return number ? std::string{variable} : std::string{variable.substr(0, equals)} + "=<set>";
+}
+
 void LogBootSummary(u64 program_id) {
     const auto& v = Settings::values;
     const auto preset = v.nvidia_dlss_preset.GetValue();
@@ -181,7 +200,7 @@ void LogBootSummary(u64 program_id) {
         const std::string_view variable{*entry};
         if (variable.starts_with("EDEN_NX2_") || variable.starts_with("EDEN_DKB_")) {
             switches += switches.empty() ? "" : " ";
-            switches += variable;
+            switches += LoggableSwitch(variable);
         }
     }
     const bool dusk_scaled = program_id == 0x0400D1D02399A000ULL &&
