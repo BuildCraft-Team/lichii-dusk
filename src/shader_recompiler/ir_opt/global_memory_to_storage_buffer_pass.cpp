@@ -19,6 +19,7 @@
 #include "common/alignment.h"
 #include "common/container/unordered_map.h"
 #include "common/container/unordered_set.h"
+#include "common/settings.h"
 #include "shader_recompiler/environment.h"
 #include "shader_recompiler/exception.h"
 #include "shader_recompiler/frontend/ir/basic_block.h"
@@ -2564,6 +2565,12 @@ void GlobalMemoryToStorageBufferPass(Environment& env, IR::Program& program,
             analysis->second.AddStore(*storage_inst.inst, extents[storage_inst.storage_buffer]);
         }
     }
+    // PR #3526 marks routed pointer-array buffers and all bound SSBOs written whenever any native
+    // global store is routed/untracked (needed for Pokémon Legends: Z-A). On Duskbloods
+    // (0x0400D1D02399A000) compute shaders bind read-only CPU-readable streaming buffers in the
+    // same cbuf bank alongside routed/untracked writes; marking them written triggers ~270
+    // OnCPURead full-pipeline stalls/sec. Direct write candidates remain tracked above.
+    const bool is_duskbloods{Settings::GetCurrentProgramID() == 0x0400D1D02399A000ULL};
     for (RoutedAccess& routed : info.routed) {
         // A dynamic index can reach slots past those searched, bound for other accesses
         const bool is_write{IsGlobalMemoryWrite(*routed.inst)};
@@ -2573,14 +2580,15 @@ void GlobalMemoryToStorageBufferPass(Environment& env, IR::Program& program,
                     buffer.offset >= array.first.offset &&
                     (buffer.offset - array.first.offset) % array.stride == 0) {
                     routed.buffers.insert(buffer);
-                    if (is_write) {
+                    if (is_write && !is_duskbloods) {
                         info.writes.insert(buffer);
                     }
                 }
             }
         }
     }
-    const bool mark_all_native_written{info.untracked_writes && program.info.native_global_bounds};
+    const bool mark_all_native_written{
+        !is_duskbloods && info.untracked_writes && program.info.native_global_bounds};
     for (const StorageBufferAddr& storage_buffer : info.set) {
         const bool is_written{mark_all_native_written || info.writes.contains(storage_buffer)};
         const auto extent{extents.find(storage_buffer)};

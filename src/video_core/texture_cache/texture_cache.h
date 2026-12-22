@@ -2898,6 +2898,12 @@ bool TextureCache<P>::RescaleRenderTargets() {
     const auto& clip = maxwell3d->regs.surface_clip;
     const bool clip_moved = UsePaddedTargetWidths() &&
                             render_target_clip.Update(clip.x.Value() + clip.width.Value());
+    // [LICHII-DUSK] A colour-only clear on a small unrescalable tile with the main 2x depth
+    // still bound must not drag the main depth down to 1x and back up to 2x every frame.
+    const bool colour_only_clear =
+        clearing_render_targets && !maxwell3d->regs.clear_surface.Z &&
+        !maxwell3d->regs.clear_surface.S &&
+        Settings::GetCurrentProgramID() == 0x0400D1D02399A000ULL;
     do {
         flags[Dirty::RenderTargets] = false;
 
@@ -2949,17 +2955,37 @@ bool TextureCache<P>::RescaleRenderTargets() {
             }
         }
         // The surface clip, which a padded depth target's size depends on, has no flag of its own.
+        const auto check_depth_rescale = [&] {
+            const ImageViewId depth_view = render_targets.depth_buffer_id;
+            const bool depth_left_out =
+                colour_only_clear && depth_view != NULL_IMAGE_VIEW_ID &&
+                depth_view != ImageViewId{} &&
+                True(slot_images[slot_image_views[depth_view].image_id].flags &
+                     ImageFlagBits::Rescaled);
+            if (depth_left_out) {
+                tmp_depth_image = CORRUPT_ID;
+            } else {
+                check_rescale(depth_view, tmp_depth_image);
+            }
+        };
         if (flags[Dirty::ZetaBuffer] || force || clip_moved || depth_target_padded) {
             flags[Dirty::ZetaBuffer] = false;
             const ImageViewId cached_view = FindDepthBufferPending(pending_depth);
             if (pending_depth.image_id) {
-                check_image_rescale(pending_depth.image_id, tmp_depth_image);
+                const bool depth_left_out =
+                    colour_only_clear &&
+                    True(slot_images[pending_depth.image_id].flags & ImageFlagBits::Rescaled);
+                if (depth_left_out) {
+                    tmp_depth_image = CORRUPT_ID;
+                } else {
+                    check_image_rescale(pending_depth.image_id, tmp_depth_image);
+                }
             } else {
                 BindRenderTarget(&render_targets.depth_buffer_id, cached_view);
-                check_rescale(render_targets.depth_buffer_id, tmp_depth_image);
+                check_depth_rescale();
             }
         } else {
-            check_rescale(render_targets.depth_buffer_id, tmp_depth_image);
+            check_depth_rescale();
         }
 
         if (can_rescale) {
@@ -4493,7 +4519,7 @@ bool TextureCache<P>::IsRescaling() const noexcept {
 
 template <class P>
 bool TextureCache<P>::IsRescaling(const ImageViewBase& image_view) const noexcept {
-    if (!is_rescaling || image_view.type == ImageViewType::Buffer) {
+    if (!Settings::values.resolution_info.active || image_view.type == ImageViewType::Buffer) {
         return false;
     }
     const ImageBase& image = slot_images[image_view.image_id];
@@ -5800,7 +5826,8 @@ ImageId TextureCache<P>::FindImage(const ImageInfo& info, GPUVAddr gpu_addr,
 
 template <class P>
 bool TextureCache<P>::ImageCanRescale(ImageBase& image) {
-    if (!image.info.rescaleable || True(image.flags & ImageFlagBits::CompactLayers)) {
+    if (!image.info.rescaleable || True(image.flags & ImageFlagBits::CompactLayers) ||
+        DuskShadowMap(image)) {
         return false;
     }
     if constexpr (requires { runtime.GetMaxScaledExtent(); }) {
@@ -6153,6 +6180,9 @@ void TextureCache<P>::TickAsyncUnswizzle() {
 
 template <class P>
 bool TextureCache<P>::ScaleUp(Image& image) {
+    if (DuskShadowMap(image)) {
+        return false;
+    }
     const bool has_copy = image.HasScaled();
     const bool rescaled = image.ScaleUp();
     if (!has_copy && image.HasScaled()) {

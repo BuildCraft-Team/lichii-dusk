@@ -905,6 +905,15 @@ private:
                                                       bool mark_as_modified);
 
     bool ImageCanRescale(ImageBase& image);
+    /// [LICHII-DUSK] Keep Duskbloods' square depth shadow maps (1024+) at 1x instead of
+    /// scaling them to 8192x8192 at 2x (saves up to 4.6 ms/frame and 4x VRAM).
+    [[nodiscard]] static bool DuskShadowMap(const ImageBase& image) {
+        const auto& info = image.info;
+        return VideoCore::Surface::GetFormatType(info.format) !=
+                   VideoCore::Surface::SurfaceType::ColorTexture &&
+               info.size.width == info.size.height && info.size.width >= 1024 &&
+               Settings::GetCurrentProgramID() == 0x0400D1D02399A000ULL;
+    }
     void InvalidateScale(Image& image);
     bool ScaleUp(Image& image);
     bool ScaleDown(Image& image);

@@ -587,7 +587,7 @@ inline void PushImageDescriptors(TextureCache& texture_cache,
     const u32 num_image_buffers = Shader::NumDescriptors(info.image_buffer_descriptors);
     views += num_texture_buffers;
     views += num_image_buffers;
-    const bool rescaling_active = texture_cache.IsRescaling();
+    const bool rescaling_active = Settings::values.resolution_info.active;
     using SampledEntry = SampledDescriptorMemo::Entry;
     for (const auto& desc : info.texture_descriptors) {
         bool is_rescaled{};

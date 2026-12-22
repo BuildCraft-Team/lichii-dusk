@@ -2072,7 +2072,6 @@ bool BufferCache<P>::DMACopy(
     }
     if (has_new_downloads) {
         memory_tracker.MarkRegionAsGpuModified(*cpu_dest_address, amount);
-        ArmReadTraps(*cpu_dest_address, amount);
         const DAddr gpu_page_begin = Common::AlignDown(*cpu_dest_address, DEVICE_PAGESIZE);
         const DAddr gpu_page_end = Common::AlignUp(*cpu_dest_address + amount, DEVICE_PAGESIZE);
         NoteUniformWrite(gpu_page_begin, gpu_page_end - gpu_page_begin);
@@ -6305,9 +6304,16 @@ Binding BufferCache<P>::StorageBufferBinding(GPUVAddr ssbo_addr, u32 cbuf_index,
             // bound Fortune's Weave's DLSS input features to 266 bytes and dropped the rest.
             if (native_pointer) {
                 const u32 bare = (std::min)(memory_layout_size, static_cast<u32>(8_MiB));
+                static const bool dusk_written_expand = [] {
+                    const char* value = std::getenv("EDEN_NX2_DUSK_SSBO_SIZE");
+                    return value != nullptr && std::string_view{value} == "written";
+                }();
+                const bool allow_written_expand =
+                    !is_written || dusk_written_expand ||
+                    Settings::GetCurrentProgramID() != 0x0400D1D02399A000ULL;
                 // A declared size only extends the binding: a smaller one keeps the bare range, as
                 // the word after a bare pointer is not always a size.
-                if (sized && next_qword_is_size && packed_size > bare) {
+                if (sized && allow_written_expand && next_qword_is_size && packed_size > bare) {
                     return (std::min)(packed_size, limit);
                 }
                 // Mario Kart World's lighting passes read past 8 MiB from theirs, inside the size
@@ -6316,18 +6322,7 @@ Binding BufferCache<P>::StorageBufferBinding(GPUVAddr ssbo_addr, u32 cbuf_index,
                 // 64 MiB page pool through one (#1693). A compute binding takes a larger size word.
                 // Binding to the end of the mapping instead spanned Ocarina of Time's ~1 GiB heap
                 // and backed it with a 1 GiB buffer.
-                // [LICHII-DUSK] On Duskbloods, a written native compute SSBO declares a ~984 MiB
-                // size word (0x3d83f500) that spans the CPU's [0x179...] streaming block and marks
-                // it GPU-modified, triggering ~250 synchronous OnCPURead stalls/sec. Keep written
-                // compute SSBOs capped at 8 MiB on Duskbloods (override: EDEN_NX2_DUSK_SSBO_SIZE=written).
-                static const bool dusk_written_expand = [] {
-                    const char* value = std::getenv("EDEN_NX2_DUSK_SSBO_SIZE");
-                    return value != nullptr && std::string_view{value} == "written";
-                }();
-                const bool allow_compute_expand =
-                    !is_written || dusk_written_expand ||
-                    Settings::GetCurrentProgramID() != 0x0400D1D02399A000ULL;
-                if (compute && allow_compute_expand && next_qword_is_size && packed_size > bare) {
+                if (compute && allow_written_expand && next_qword_is_size && packed_size > bare) {
                     return (std::min)(packed_size, limit);
                 }
                 return bare;

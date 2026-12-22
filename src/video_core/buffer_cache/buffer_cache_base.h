@@ -1714,16 +1714,21 @@ private:
         }
         const DAddr end = device_addr + size;
         u64 queued = 0;
+        DAddr trap_cursor = device_addr;
         memory_tracker.ForEachPreflushableRange(device_addr, size, [&](DAddr begin, u64 length) {
             const DAddr lower = (std::max)(begin, device_addr);
             const DAddr upper = (std::min)(begin + length, end);
             if (lower < upper) {
+                if (lower > trap_cursor) {
+                    ArmReadTraps(trap_cursor, lower - trap_cursor);
+                }
+                trap_cursor = (std::max)(trap_cursor, upper);
                 uncommitted_gpu_modified_ranges.Add(lower, upper - lower);
                 queued += upper - lower;
             }
         });
-        if (queued < size) {
-            ArmReadTraps(device_addr, size);
+        if (trap_cursor < end) {
+            ArmReadTraps(trap_cursor, end - trap_cursor);
         }
         if (Nx2DownloadTrace::g_enabled && queued != 0) [[unlikely]] {
             Nx2DownloadTrace::Queued(device_addr, size, queued);
