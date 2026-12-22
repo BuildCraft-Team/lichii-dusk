@@ -34,6 +34,11 @@ Keyboard::Keyboard(std::string input_engine_) : InputEngine(std::move(input_engi
 }
 
 void Keyboard::PressKey(int key_code) {
+    // Code 0 is the default of buttons without a key (HOME, capture). Qt also reports it for keys it
+    // does not know, so without this check such a key presses all of them.
+    if (key_code == 0) {
+        return;
+    }
     SetButton(key_identifier, key_code, true);
 }
 
