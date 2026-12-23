@@ -5777,11 +5777,7 @@ void RasterizerVulkan::WaitForIdle() {
         return value == nullptr || value[0] != '0';
     }();
     if (molten_defer || clean_rp_defer) {
-        if (molten_defer) {
-            scheduler.DeferFragmentBarrier();
-        } else {
-            scheduler.DeferWfi(flags);
-        }
+        scheduler.DeferFragmentBarrier();
         fence_manager.SignalOrdering();
         return;
     }

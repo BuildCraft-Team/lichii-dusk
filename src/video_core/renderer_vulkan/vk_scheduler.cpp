@@ -294,15 +294,6 @@ void Scheduler::FlushDeferred() {
 }
 
 bool Scheduler::IdleGpuAwaitsWork() {
-    // [LICHII-DUSK] Honor EDEN_NX2_READBACK_EAGER_SUBMIT=0 so batching (FLUSH_DRAWS=384,
-    // FENCE_FLUSH_US=2000) is not shattered every 100 us by premature idle-GPU flushes.
-    static const bool eager_submit = [] {
-        const char* value = std::getenv("EDEN_NX2_READBACK_EAGER_SUBMIT");
-        return value == nullptr || value[0] != '0';
-    }();
-    if (!eager_submit) {
-        return false;
-    }
     static constexpr auto age = std::chrono::microseconds{100};
     // Don't wait for a follower packet just to probe. A deferred clear belongs to the next pass.
     if ((render_recorders && VideoCommon::GpuSplit::BackHasPendingRender()) || state.renderpass ||
