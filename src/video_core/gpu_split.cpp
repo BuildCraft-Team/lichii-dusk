@@ -588,13 +588,23 @@ void GpuSplit::WaitForSpace(size_t words) {
     const CountedWait counted{DrainSite::RingFull};
     const u64 start = Nx2Profile::Enabled() ? Nx2Profile::Ticks() : 0;
     const u64 target = write_position + words - RingWords;
+    static const u32 front_spin_limit = [] {
+        if (const char* value = std::getenv("EDEN_NX2_DUSK_FRONT_SPINS")) {
+            char* end{};
+            const unsigned long limit = std::strtoul(value, &end, 10);
+            if (end != value && *end == '\0' && limit <= 16384UL) {
+                return static_cast<u32>(limit);
+            }
+        }
+        return 4096U;
+    }();
     for (u32 spins = 0;; ++spins) {
         consumed_cache = FrontPosition(std::memory_order_acquire);
         if (consumed_cache >= target) {
             Nx2Profile::AddDrain(DrainSite::RingFull, start);
             return;
         }
-        if (spins < 4096) {
+        if (spins < front_spin_limit) {
             Pause();
         } else {
             SleepForBack(target);
@@ -650,7 +660,17 @@ void GpuSplit::Drain(DrainSite site) {
                 RequestBackQuiet();
                 hook_asked = true;
             }
-            if (spins < 16384) {
+            static const u32 drain_spin_limit = [] {
+                if (const char* value = std::getenv("EDEN_NX2_DUSK_FRONT_SPINS")) {
+                    char* end{};
+                    const unsigned long limit = std::strtoul(value, &end, 10);
+                    if (end != value && *end == '\0' && limit <= 16384UL) {
+                        return static_cast<u32>(limit);
+                    }
+                }
+                return 16384U;
+            }();
+            if (spins < drain_spin_limit) {
                 Pause();
             } else {
                 SleepForBack(write_position, true, on_engine);
@@ -1448,7 +1468,17 @@ bool GpuSplit::ReachedOnEngine(u64 target, std::memory_order order) const {
 }
 
 void GpuSplit::Backoff(u32 spins, u64 target, bool on_engine) {
-    if (spins < 16384) {
+    static const u32 backoff_spin_limit = [] {
+        if (const char* value = std::getenv("EDEN_NX2_DUSK_FRONT_SPINS")) {
+            char* end{};
+            const unsigned long limit = std::strtoul(value, &end, 10);
+            if (end != value && *end == '\0' && limit <= 16384UL) {
+                return static_cast<u32>(limit);
+            }
+        }
+        return 16384U;
+    }();
+    if (spins < backoff_spin_limit) {
         Pause();
         return;
     }

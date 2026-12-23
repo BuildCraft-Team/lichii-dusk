@@ -5772,8 +5772,20 @@ void RasterizerVulkan::WaitForIdle() {
                                 scheduler.IsRenderPassActive() &&
                                 !scheduler.RenderPassHasStores() && !scheduler.RenderPassUsedXfb();
 
+    static const bool opt_wfi_dedup = [] {
+        const char* value = std::getenv("EDEN_NX2_OPT_WFI_DEDUP");
+        return value == nullptr || value[0] != '0';
+    }();
     if (molten_defer || clean_rp_defer) {
-        scheduler.DeferFragmentBarrier();
+        if (molten_defer) {
+            scheduler.DeferFragmentBarrier();
+        } else {
+            scheduler.DeferWfi(flags);
+        }
+        fence_manager.SignalOrdering();
+        return;
+    }
+    if (opt_wfi_dedup && !synced_queries && !scheduler.GpuWorkSinceWfi()) {
         fence_manager.SignalOrdering();
         return;
     }
@@ -5791,6 +5803,7 @@ void RasterizerVulkan::WaitForIdle() {
         };
         cmdbuf.PipelineBarrier(flags, dst_stage, 0, WFI_BARRIER);
     });
+    scheduler.NoteWfiRecorded();
     fence_manager.SignalOrdering();
 }
 

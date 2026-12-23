@@ -188,6 +188,20 @@ public:
         return fragment_barrier.Pending();
     }
 
+    [[nodiscard]] bool GpuWorkSinceWfi() const noexcept {
+        return record_serial != wfi_serial || uploads_pending;
+    }
+
+    void NoteWfiRecorded() noexcept {
+        wfi_serial = record_serial;
+    }
+
+    void DeferWfi(VkPipelineStageFlags flags) noexcept {
+        deferred_wfi = true;
+        deferred_wfi_flags |= flags;
+        DeferFragmentBarrier();
+    }
+
     void NoteRenderPassStores() {
         JoinRecorders();
         if (state.renderpass != VK_NULL_HANDLE) {
@@ -830,6 +844,11 @@ private:
     bool compute_writes_pending{};
     bool graphics_pipeline_missing{};
     u64 render_pass_serial{};
+    u64 wfi_serial{};
+    u64 last_clock_check_serial{};
+    bool rp_ended_since_clock_check{};
+    bool deferred_wfi{};
+    VkPipelineStageFlags deferred_wfi_flags{};
     std::unique_ptr<CommandPool> command_pool;
 
     std::unique_ptr<UploadBatch> upload_batch;
@@ -948,6 +967,8 @@ private:
     u8 renderpass_aspect_mask = 0;
 
     std::queue<std::unique_ptr<CommandChunk>> work_queue;
+    std::array<std::unique_ptr<CommandChunk>, 4> back_reserve{};
+    size_t back_reserve_count{};
     std::vector<std::unique_ptr<CommandChunk>> chunk_reserve;
     std::mutex execution_mutex;
     std::mutex reserve_mutex;

@@ -267,8 +267,19 @@ bool Scheduler::DeferFlush() {
         return s64{500};
     }();
     if (interval_us <= 0 || !VideoCommon::GpuSplit::Get().Active() ||
-        !VideoCommon::GpuSplit::OwnsScheduler() ||
-        std::chrono::steady_clock::now() - last_flush >= std::chrono::microseconds{interval_us}) {
+        !VideoCommon::GpuSplit::OwnsScheduler()) {
+        return false;
+    }
+    // [LICHII-DUSK] Throttle steady_clock::now() syscalls to once every 16 recorded commands
+    // or after a render pass ends; flush_pending still submits whenever the back idles.
+    if (submitted_serial != 0 && !rp_ended_since_clock_check &&
+        record_serial - last_clock_check_serial < 16) {
+        flush_pending = true;
+        return true;
+    }
+    last_clock_check_serial = record_serial;
+    rp_ended_since_clock_check = false;
+    if (std::chrono::steady_clock::now() - last_flush >= std::chrono::microseconds{interval_us}) {
         return false;
     }
     flush_pending = true;
@@ -283,10 +294,15 @@ void Scheduler::FlushDeferred() {
 }
 
 bool Scheduler::IdleGpuAwaitsWork() {
-    // Mario Kart World: the back records ~1 ms of draws per 128-draw submission while the GPU
-    // sits idle, then what waits on that work (a command list copy, a fence-delayed semaphore
-    // release) waits for the GPU to run all of it. 100 us left the least of that wait among 50,
-    // 100 and 200 us.
+    // [LICHII-DUSK] Honor EDEN_NX2_READBACK_EAGER_SUBMIT=0 so batching (FLUSH_DRAWS=384,
+    // FENCE_FLUSH_US=2000) is not shattered every 100 us by premature idle-GPU flushes.
+    static const bool eager_submit = [] {
+        const char* value = std::getenv("EDEN_NX2_READBACK_EAGER_SUBMIT");
+        return value == nullptr || value[0] != '0';
+    }();
+    if (!eager_submit) {
+        return false;
+    }
     static constexpr auto age = std::chrono::microseconds{100};
     // Don't wait for a follower packet just to probe. A deferred clear belongs to the next pass.
     if ((render_recorders && VideoCommon::GpuSplit::BackHasPendingRender()) || state.renderpass ||
@@ -1565,17 +1581,40 @@ void Scheduler::EndRenderPass()
             query_cache->NotifySegment(false);
         }
 
+        VkPipelineStageFlags wfi_flags = 0;
+        if (std::exchange(deferred_wfi, false)) {
+            const VkPipelineStageFlags flags = std::exchange(deferred_wfi_flags, 0);
+            static const bool opt_wfi_dedup = [] {
+                const char* value = std::getenv("EDEN_NX2_OPT_WFI_DEDUP");
+                return value == nullptr || value[0] != '0';
+            }();
+            if (!opt_wfi_dedup || GpuWorkSinceWfi()) {
+                wfi_flags = flags;
+            }
+        }
         const u8 aspect_mask = renderpass_aspect_mask;
-        Record([this, render_area = state.render_area, aspect_mask, has_stores = has_rp_stores,
+        Record([this, render_area = state.render_area, wfi_flags, aspect_mask,
+                has_stores = has_rp_stores,
                 has_transform_feedback =
                     render_pass_used_xfb && device.IsExtTransformFeedbackSupported()](
                    vk::CommandBuffer cmdbuf) {
             TracePassEnd(cmdbuf, render_area);
             cmdbuf.EndRenderPass();
-            // [LICHII-DUSK] 4b8707e4b: All render-pass attachments stay in VK_IMAGE_LAYOUT_GENERAL
-            // across passes, so a single global VkMemoryBarrier replaces 1..9 per-image barriers
-            // AND folds render-pass storage writes into the same barrier (huge win on AMD RDNA 4).
-            if (aspect_mask != 0 || has_stores) {
+            // [LICHII-DUSK] 4b8707e4b: Fold deferred WFI or all attachment/store barriers into
+            // a single global VkMemoryBarrier (zero redundant barriers on AMD RDNA 4).
+            if (wfi_flags != 0) {
+                static constexpr VkMemoryBarrier WFI_BARRIER{
+                    .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+                    .pNext = nullptr,
+                    .srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT,
+                    .dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT,
+                };
+                cmdbuf.PipelineBarrier(VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT |
+                                           VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT |
+                                           VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT |
+                                           wfi_flags,
+                                       VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, WFI_BARRIER);
+            } else if (aspect_mask != 0 || has_stores) {
                 VkPipelineStageFlags src_stages = 0;
                 VkAccessFlags src_access = 0;
                 if ((aspect_mask & 1u) != 0) {
@@ -1625,21 +1664,32 @@ void Scheduler::EndRenderPass()
         state.renderpass = VkRenderPass{};
         renderpass_aspect_mask = 0;
         render_pass_used_xfb = false;
+        rp_ended_since_clock_check = true;
+        if (wfi_flags != 0) {
+            NoteWfiRecorded();
+        }
     }
 
 
 void Scheduler::AcquireNewChunk() {
-    std::scoped_lock rl{reserve_mutex};
     ++recording_chunk;
-
-    if (chunk_reserve.empty()) {
-        // If we don't have anything reserved, we need to make a new chunk.
-        chunk = std::make_unique<CommandChunk>();
-    } else {
-        // Otherwise, we can just take from the reserve.
-        chunk = std::move(chunk_reserve.back());
-        chunk_reserve.pop_back();
+    if (back_reserve_count > 0) [[likely]] {
+        chunk = std::move(back_reserve[--back_reserve_count]);
+        return;
     }
+    {
+        std::scoped_lock rl{reserve_mutex};
+        if (!chunk_reserve.empty()) {
+            chunk = std::move(chunk_reserve.back());
+            chunk_reserve.pop_back();
+            while (!chunk_reserve.empty() && back_reserve_count < back_reserve.size()) {
+                back_reserve[back_reserve_count++] = std::move(chunk_reserve.back());
+                chunk_reserve.pop_back();
+            }
+            return;
+        }
+    }
+    chunk = std::make_unique<CommandChunk>();
 }
 
 } // namespace Vulkan
