@@ -46,7 +46,9 @@ using Core::DEVICE_PAGESIZE;
 
 template <class P>
 BufferCache<P>::BufferCache(Tegra::MaxwellDeviceMemoryManager& device_memory_, Runtime& runtime_)
-    : runtime{runtime_}, device_memory{device_memory_}, memory_tracker{device_memory} {
+    : runtime{runtime_}, device_memory{device_memory_}, memory_tracker{device_memory},
+      pending_ocw{std::make_unique<PendingOcwBitmap>()} {
+    memory_tracker.EnableTrackedPagesBitmap();
     // A new runtime has a new scheduler (its ticks restart) and a new stream buffer: whatever the
     // stream uniform reuse remembers refers to the old ones. Before the early return below.
     VideoCommon::ResetUniformStreamReuse<Runtime>();
@@ -126,6 +128,7 @@ void BufferCache<P>::RunGarbageCollector(bool aggressive_gc, u64 idle_frames) {
 
 template <class P>
 void BufferCache<P>::TickFrame() {
+    DrainPendingCpuWrites();
     // Homebrew console apps don't create or bind any channels, so this will be nullptr.
     if (!channel_state) {
         return;
@@ -298,6 +301,7 @@ void BufferCache<P>::UnmapGPUMemory(size_t as_id, GPUVAddr gpu_addr, size_t size
 template <class P>
 void BufferCache<P>::WriteMemory(DAddr device_addr, u64 size, bool keep_page_gpu_data,
                                  bool engine_write, bool already_claimed) {
+    DrainPendingCpuWrites();
     Nx2NoteListHostWrite(device_addr, size);
     NoteUniformWrite(device_addr, size);
     // EDEN_NX2_READ_CHECK: a newer value where an early download landed, as ClearDownload
@@ -393,6 +397,7 @@ bool BufferCache<P>::InlinesPageWrite(DAddr device_addr, u64 size) {
 
 template <class P>
 void BufferCache<P>::CachedWriteMemory(DAddr device_addr, u64 size) {
+    DrainPendingCpuWrites();
     const bool is_dirty = IsRegionRegistered(device_addr, size);
     if (!is_dirty) {
         return;
@@ -414,6 +419,7 @@ void BufferCache<P>::CachedWriteMemory(DAddr device_addr, u64 size) {
 
 template <class P>
 bool BufferCache<P>::OnCPUWrite(DAddr device_addr, u64 size) {
+    DrainPendingCpuWrites();
     const bool is_dirty = IsRegionRegistered(device_addr, size);
     if (!is_dirty) {
         return false;
@@ -423,6 +429,149 @@ bool BufferCache<P>::OnCPUWrite(DAddr device_addr, u64 size) {
     }
     WriteMemory(device_addr, size);
     return false;
+}
+
+template <class P>
+bool BufferCache<P>::TryAsyncOnCPUWrite(DAddr device_addr, u64 size) {
+    if (size == 0) {
+        return true;
+    }
+    const DAddr first_page = Common::AlignDown(device_addr, Core::DEVICE_PAGESIZE);
+    const DAddr end_page = Common::AlignUp(device_addr + size, Core::DEVICE_PAGESIZE);
+    if (first_page + Core::DEVICE_PAGESIZE == end_page) [[likely]] {
+        const u64 page_num = first_page >> Core::DEVICE_PAGEBITS;
+        const size_t stripe = static_cast<size_t>(page_num & 15U);
+        const size_t leaf_idx = static_cast<size_t>(page_num >> 6);
+        const u64 bit = u64{1} << (page_num & 63);
+        ocw_in_flight[stripe].count.fetch_add(1, std::memory_order_seq_cst);
+        device_memory.BeginDeferredCachedUpdates();
+        if (memory_tracker.TryClaimTrackedPage(first_page)) [[likely]] {
+            const std::array<std::pair<DAddr, size_t>, 1> run{{{first_page, Core::DEVICE_PAGESIZE}}};
+            ocw_writers.count.fetch_add(1, std::memory_order_seq_cst);
+            device_memory.UpdatePagesCachedBatch(run, -1);
+            pending_ocw->MarkLeafWord(leaf_idx, bit);
+            ocw_writers.count.fetch_sub(1, std::memory_order_release);
+            device_memory.EndDeferredCachedUpdates();
+            ocw_in_flight[stripe].count.fetch_sub(1, std::memory_order_release);
+            return true;
+        }
+        device_memory.EndDeferredCachedUpdates();
+        ocw_in_flight[stripe].count.fetch_sub(1, std::memory_order_relaxed);
+        for (int spins = 0; spins < 64; ++spins) {
+            if (ocw_in_flight[stripe].count.load(std::memory_order_acquire) == 0) [[likely]] {
+                pending_ocw->MarkLeafWord(leaf_idx, bit);
+                return true;
+            }
+#if defined(_M_X64) || defined(__x86_64__)
+            _mm_pause();
+#endif
+        }
+        return false;
+    }
+    boost::container::small_vector<std::pair<DAddr, size_t>, 4> runs;
+    boost::container::small_vector<std::pair<size_t, u64>, 4> claimed_words;
+    device_memory.BeginDeferredCachedUpdates();
+    for (DAddr page = first_page; page < end_page; page += Core::DEVICE_PAGESIZE) {
+        if (memory_tracker.TryClaimTrackedPage(page)) {
+            const u64 page_num = page >> Core::DEVICE_PAGEBITS;
+            const size_t leaf_idx = static_cast<size_t>(page_num >> 6);
+            const u64 bit = u64{1} << (page_num & 63);
+            if (!claimed_words.empty() && claimed_words.back().first == leaf_idx) {
+                claimed_words.back().second |= bit;
+            } else {
+                claimed_words.emplace_back(leaf_idx, bit);
+            }
+            if (!runs.empty() && runs.back().first + runs.back().second == page) {
+                runs.back().second += Core::DEVICE_PAGESIZE;
+            } else {
+                runs.emplace_back(page, Core::DEVICE_PAGESIZE);
+            }
+        }
+    }
+    if (claimed_words.empty()) {
+        device_memory.EndDeferredCachedUpdates();
+        return false;
+    }
+    ocw_writers.count.fetch_add(1, std::memory_order_seq_cst);
+    device_memory.UpdatePagesCachedBatch(runs, -1);
+    for (const auto& [leaf_idx, mask] : claimed_words) {
+        pending_ocw->MarkLeafWord(leaf_idx, mask);
+    }
+    ocw_writers.count.fetch_sub(1, std::memory_order_release);
+    device_memory.EndDeferredCachedUpdates();
+    return true;
+}
+
+template <class P>
+void BufferCache<P>::DrainPendingCpuWrites() {
+    if (ocw_writers.count.load(std::memory_order_acquire) != 0) [[unlikely]] {
+        for (u32 spins = 0; ocw_writers.count.load(std::memory_order_acquire) != 0; ++spins) {
+            if (spins < 64) {
+#if defined(_M_X64) || defined(__x86_64__)
+                _mm_pause();
+#endif
+            } else {
+                std::this_thread::yield();
+            }
+        }
+    }
+    if (pending_ocw->Empty()) [[likely]] {
+        return;
+    }
+    drain_untrack_scratch.clear();
+    DAddr run_begin = 0;
+    u64 run_size = 0;
+    const auto flush_run = [&](DAddr begin, u64 size) {
+        memory_tracker.NoteTrackedWrite(begin, size);
+        Nx2NoteListHostWrite(begin, size);
+        NoteUniformWrite(begin, size);
+        if (!early_landed.empty()) {
+            ForgetEarlyLanded(begin, size);
+        }
+        MarkVertexBuffersStale(begin, size);
+    };
+    pending_ocw->Drain([&](size_t leaf_idx, u64 dirty_mask) {
+        memory_tracker.MarkWordCpuModifiedAsync(leaf_idx, dirty_mask, drain_untrack_scratch);
+        const u64 word_base_page = static_cast<u64>(leaf_idx) << 6;
+        size_t offset = 0;
+        u64 mask = dirty_mask;
+        while (mask != 0) {
+            const size_t empty_bits = static_cast<size_t>(std::countr_zero(mask));
+            offset += empty_bits;
+            mask >>= empty_bits;
+            const size_t ones = static_cast<size_t>(std::countr_one(mask));
+            const DAddr seg_begin = (word_base_page + offset) << Core::DEVICE_PAGEBITS;
+            const u64 seg_size = static_cast<u64>(ones) * Core::DEVICE_PAGESIZE;
+            if (run_size == 0) {
+                run_begin = seg_begin;
+                run_size = seg_size;
+            } else if (run_begin + run_size == seg_begin) {
+                run_size += seg_size;
+            } else {
+                flush_run(run_begin, run_size);
+                run_begin = seg_begin;
+                run_size = seg_size;
+            }
+            mask = ones < 64 ? (mask >> ones) : 0;
+            offset += ones;
+        }
+    });
+    if (run_size != 0) {
+        flush_run(run_begin, run_size);
+    }
+    if (!drain_untrack_scratch.empty()) [[unlikely]] {
+        size_t last = 0;
+        for (size_t i = 1; i < drain_untrack_scratch.size(); ++i) {
+            if (drain_untrack_scratch[last].first + drain_untrack_scratch[last].second ==
+                drain_untrack_scratch[i].first) {
+                drain_untrack_scratch[last].second += drain_untrack_scratch[i].second;
+            } else {
+                drain_untrack_scratch[++last] = drain_untrack_scratch[i];
+            }
+        }
+        drain_untrack_scratch.resize(last + 1);
+        device_memory.UpdatePagesCachedBatch(drain_untrack_scratch, -1);
+    }
 }
 
 template <class P>
@@ -522,6 +671,7 @@ std::optional<VideoCore::RasterizerDownloadArea> BufferCache<P>::GetFlushArea(DA
 
 template <class P>
 void BufferCache<P>::DownloadMemory(DAddr device_addr, u64 size) {
+    DrainPendingCpuWrites();
     if constexpr (USE_MEMORY_MAPS) {
         if (download_cpu_read_ranges.load(std::memory_order_relaxed)) {
             download_cpu_read_ranges.store(false, std::memory_order_release);
@@ -662,6 +812,7 @@ void BufferCache<P>::DownloadRangesMemory(std::span<const std::pair<DAddr, u64>>
 
 template <class P>
 void BufferCache<P>::DownloadMemoryForRead(DAddr device_addr, u64 size) {
+    DrainPendingCpuWrites();
     if constexpr (IS_OPENGL || !USE_MEMORY_MAPS) {
         DownloadMemory(device_addr, size);
     } else {
@@ -2000,6 +2151,7 @@ template <class P>
 bool BufferCache<P>::DMACopy(
     GPUVAddr src_address, GPUVAddr dest_address, u64 amount,
     boost::container::small_vector<std::pair<DAddr, size_t>, 4>* gpu_written_dest) {
+    DrainPendingCpuWrites();
     const std::optional<DAddr> cpu_src_address = gpu_memory->GpuToCpuAddress(src_address);
     const std::optional<DAddr> cpu_dest_address = gpu_memory->GpuToCpuAddress(dest_address);
     if (!cpu_src_address || !cpu_dest_address) {
@@ -2092,6 +2244,7 @@ bool BufferCache<P>::DMACopy(
 
 template <class P>
 bool BufferCache<P>::DMAClear(GPUVAddr dst_address, u64 amount, u32 value) {
+    DrainPendingCpuWrites();
     const std::optional<DAddr> cpu_dst_address = gpu_memory->GpuToCpuAddress(dst_address);
     if (!cpu_dst_address) {
         return false;
@@ -2136,6 +2289,7 @@ std::pair<typename P::Buffer*, u32> BufferCache<P>::ObtainBuffer(GPUVAddr gpu_ad
 template <class P>
 std::pair<typename P::Buffer*, u32> BufferCache<P>::ObtainCPUBuffer(
     DAddr device_addr, u32 size, ObtainBufferSynchronize sync_info, ObtainBufferOperation post_op) {
+    DrainPendingCpuWrites();
     const BufferId buffer_id = FindBuffer(device_addr, size, false);
     Buffer& buffer = slot_buffers[buffer_id];
 
@@ -2227,6 +2381,7 @@ void BufferCache<P>::DisableGraphicsUniformBuffer(size_t stage, u32 index) {
 template <class P>
 void BufferCache<P>::UpdateGraphicsBuffers(bool is_indexed, bool skip_storage_update) {
     VideoCommon::GpuSplit::BackOwned("BufferCache::UpdateGraphicsBuffers");
+    DrainPendingCpuWrites();
     do {
         channel_state->has_deleted_buffers = false;
         DoUpdateGraphicsBuffers(is_indexed, skip_storage_update);
@@ -2237,6 +2392,7 @@ void BufferCache<P>::UpdateGraphicsBuffers(bool is_indexed, bool skip_storage_up
 template <class P>
 void BufferCache<P>::UpdateComputeBuffers() {
     VideoCommon::GpuSplit::BackOwned("BufferCache::UpdateComputeBuffers");
+    DrainPendingCpuWrites();
     ++draw_generation;
     do {
         channel_state->has_deleted_buffers = false;
@@ -2309,6 +2465,7 @@ void BufferCache<P>::BindHostStageBuffers(size_t stage) {
 
 template <class P>
 void BufferCache<P>::BindHostComputeBuffers() {
+    DrainPendingCpuWrites();
     BindHostComputeUniformBuffers();
     if (channel_state->enabled_compute_storage_buffers != 0) {
         BindHostComputeStorageBuffers();
@@ -2342,6 +2499,7 @@ void BufferCache<P>::SetUniformBuffersState(const std::array<u32, NUM_STAGES>& m
 
 template <class P>
 void BufferCache<P>::BeginGraphicsUniforms(const Nx2FastDraw::Delta* delta) {
+    DrainPendingCpuWrites();
     ++draw_generation;
     UniformKeep& keep = uniform_keep;
     const u64 sync_serial = Nx2FastDraw::SyncSerial();
@@ -2722,6 +2880,7 @@ void BufferCache<P>::BindComputeTextureBuffer(size_t tbo_index, GPUVAddr gpu_add
 
 template <class P>
 void BufferCache<P>::FlushCachedWrites() {
+    DrainPendingCpuWrites();
     memory_tracker.FlushCachedWrites();
 }
 
@@ -2745,6 +2904,7 @@ bool BufferCache<P>::ShouldWaitAsyncFlushes() const noexcept {
 
 template <class P>
 void BufferCache<P>::CommitAsyncFlushesHigh() {
+    DrainPendingCpuWrites();
     AccumulateFlushes();
 
     if (committed_gpu_modified_ranges.empty()) {
@@ -3010,6 +3170,7 @@ bool BufferCache<P>::IsRegionRegistered(DAddr addr, size_t size) {
 
 template <class P>
 bool BufferCache<P>::IsRegionCpuModified(DAddr addr, size_t size) {
+    DrainPendingCpuWrites();
     return memory_tracker.IsRegionCpuModified(addr, size);
 }
 
@@ -4038,7 +4199,7 @@ void BufferCache<P>::BindHostGraphicsStorageBuffers(size_t stage) {
                                         : nullptr;
         const bool bind_memo_hit =
             bind_memo != nullptr && !Nx2Owes(binding.device_addr, size) &&
-            BindMemoSyncHit(*bind_memo, binding.buffer_id, binding.device_addr, size);
+            BindMemoSyncHit(*bind_memo, binding.buffer_id, binding.device_addr, size, false);
         if (bind_memo_hit) {
             if constexpr (!IS_OPENGL) {
                 const u64 cur_tick = runtime.CurrentTick();
@@ -4293,7 +4454,7 @@ void BufferCache<P>::BindHostComputeStorageBuffers() {
                                         : nullptr;
         const bool bind_memo_hit =
             bind_memo != nullptr && !Nx2Owes(binding.device_addr, size) &&
-            BindMemoSyncHit(*bind_memo, binding.buffer_id, binding.device_addr, size);
+            BindMemoSyncHit(*bind_memo, binding.buffer_id, binding.device_addr, size, false);
         if (bind_memo_hit) {
             if constexpr (!IS_OPENGL) {
                 const u64 cur_tick = runtime.CurrentTick();
@@ -5822,6 +5983,7 @@ void BufferCache<P>::MappedUploadMemory([[maybe_unused]] Buffer& buffer,
 template <class P>
 bool BufferCache<P>::InlineMemory(DAddr dest_address, size_t copy_size,
                                   std::span<const u8> inlined_buffer) {
+    DrainPendingCpuWrites();
     const bool is_dirty = IsRegionRegistered(dest_address, copy_size);
     if (!is_dirty) {
         return false;
@@ -6056,6 +6218,7 @@ void BufferCache<P>::DownloadBufferMemory(Buffer& buffer, DAddr device_addr, u64
 
 template <class P>
 void BufferCache<P>::DeleteBuffer(BufferId buffer_id, bool do_not_mark) {
+    DrainPendingCpuWrites();
     const StutterTrace::SiteScope site{StutterTrace::Site::BufferDelete};
     ++buffer_deletions;
     last_graphics_ssbo_pipeline = nullptr;

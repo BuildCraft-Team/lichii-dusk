@@ -255,6 +255,21 @@ void CoreTiming::WaitForEvent(s64 next_time, std::optional<s64> one_shot_time) {
     if (next_time <= start) {
         return;
     }
+    thread_local bool priority_checked = false;
+    if (!priority_checked) {
+        if (const u64 program_id = Settings::GetCurrentProgramID(); program_id != 0) {
+            priority_checked = true;
+            static const bool enabled = [] {
+                const char* value = std::getenv("EDEN_NX2_HOSTTIMING_PRIO");
+                return value == nullptr || std::strtol(value, nullptr, 10) != 0;
+            }();
+            if (enabled && (program_id >> 56) == 0x04) {
+                Common::SetCurrentThreadPriority(Common::ThreadPriority::Critical);
+                LOG_INFO(Core_Timing, "HostTiming priority: time critical (Switch 2 program {:016X})",
+                         program_id);
+            }
+        }
+    }
     static const int host_spin_env = [] {
         const char* value = std::getenv("EDEN_NX2_HOSTTIMING_SPIN");
         return value == nullptr ? -1 : (value[0] == '0' ? 0 : 1);

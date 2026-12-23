@@ -2360,6 +2360,8 @@ void GpuSplit::BackLoop(std::stop_token stop_token) {
     system->RegisterHostThread();
     u64 read_position = 0;
     const bool idle_trace = BackIdleTrace::Enabled();
+    const char* spin_switch = std::getenv("EDEN_NX2_SHORT_BACK_SPIN");
+    const bool short_back_spin = spin_switch && spin_switch[0] == '1';
     const bool has_render_follower = render_follower.has_value();
     bool is_quiet = back_quiet.load(std::memory_order_relaxed);
     u64 idle_since = 0;
@@ -2376,7 +2378,8 @@ void GpuSplit::BackLoop(std::stop_token stop_token) {
             const auto spin_start = g_acquire_counting ? std::chrono::steady_clock::now()
                                                        : std::chrono::steady_clock::time_point{};
             // The front usually sends more within microseconds: spin briefly before sleeping.
-            for (u32 spins = 0; spins < 16384 && available == read_position; ++spins) {
+            const u32 spin_limit = short_back_spin ? 256u : 16384u;
+            for (u32 spins = 0; spins < spin_limit && available == read_position; ++spins) {
                 if ((spins & 31) == 0 && hook_requested.load(std::memory_order_relaxed)) {
                     break;
                 }
@@ -2411,7 +2414,8 @@ void GpuSplit::BackLoop(std::stop_token stop_token) {
                 if (notified_front && available == read_position) {
                     // Front was just woken from a Drain; spin briefly so it can publish the next
                     // batch without GPUBack paying a kernel sleep/wake round-trip.
-                    for (u32 post_spins = 0; post_spins < 32768 && available == read_position;
+                    const u32 post_spin_limit = short_back_spin ? 256u : 32768u;
+                    for (u32 post_spins = 0; post_spins < post_spin_limit && available == read_position;
                          ++post_spins) {
                         Pause();
                         available = published.load(std::memory_order_acquire);

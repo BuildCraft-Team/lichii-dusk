@@ -5352,14 +5352,18 @@ void RasterizerVulkan::InvalidateCachedWrites(
 bool RasterizerVulkan::OnCPUWrite(DAddr addr, u64 size) {
     RENDER_LEND_RESULT(OnCPUWrite(addr, size))
     DEBUG_ASSERT(addr != 0 || size != 0);
-    {
-        // The pages the write untracks change their host protection after the lock is dropped:
-        // drawing waited for those system calls (~1 µs each, thousands a second at Ocarina of
-        // Time's water). A write trapping on a page still protected until then finds the page
-        // already untracked and changes nothing. Off the scheduler's owner the write only
-        // untracks pages (BufferCache::WriteMemory uploads only on the owner), which is all that
-        // may wait. Device unmaps wait for these changes, as one applied to an unmapped page is
-        // lost (BeginDeferredCachedUpdates).
+    static const bool opt_async_ocw = [] {
+        const char* value = std::getenv("EDEN_NX2_OPT_ASYNC_OCW");
+        return value == nullptr || value[0] != '0';
+    }();
+    bool buffer_handled = false;
+    if (opt_async_ocw && !VideoCommon::GpuSplit::OwnsScheduler() &&
+        VideoCommon::t_deferred_page_caching == nullptr &&
+        Tegra::g_nx2_ampere.load(std::memory_order_relaxed) &&
+        !Tegra::Nx2MayBeGpuWritten(addr, size)) {
+        buffer_handled = buffer_cache.TryAsyncOnCPUWrite(addr, size);
+    }
+    if (!buffer_handled) {
         static thread_local VideoCommon::DeferredPageCaching deferred;
         const bool defer = VideoCommon::t_deferred_page_caching == nullptr &&
                            !VideoCommon::GpuSplit::OwnsScheduler();

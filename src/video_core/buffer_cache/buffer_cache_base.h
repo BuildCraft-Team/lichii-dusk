@@ -376,6 +376,12 @@ public:
 
     bool OnCPUWrite(DAddr device_addr, u64 size);
 
+    /// Lock-free async OnCPUWrite for non-GPU-modified guest CPU writes (Round 2.6 + P5).
+    bool TryAsyncOnCPUWrite(DAddr device_addr, u64 size);
+
+    /// Applies queued TryAsyncOnCPUWrite pages into memory_tracker / uniform_keep / vertex state.
+    void DrainPendingCpuWrites();
+
     void DownloadMemory(DAddr device_addr, u64 size);
 
     /// DownloadMemory for a guest CPU read: submits the copies without waiting for the host GPU,
@@ -1399,7 +1405,7 @@ private:
     std::array<BindMemo, NUM_COMPUTE_UNIFORM_BUFFERS> compute_uniform_bind_memo{};
     std::array<BindMemo, NUM_STORAGE_BUFFERS> compute_storage_bind_memo{};
     [[nodiscard]] bool BindMemoSyncHit(BindMemo& memo, BufferId buffer_id, DAddr device_addr,
-                                       u32 size) const noexcept {
+                                       u32 size, bool check_gpu_serial = true) const noexcept {
         if constexpr (IS_OPENGL) {
             return false;
         } else {
@@ -1408,13 +1414,15 @@ private:
                 memo.deletions != buffer_deletions || memo.frame != frame_tick) {
                 return false;
             }
-            const u64 cur_gpu = memory_tracker.GpuDirtySerial();
-            if (memo.gpu_serial != cur_gpu) {
-                if (memo.may_be_gpu_written ||
-                    memo.gpu_written_gen != Tegra::Nx2GpuWrittenGeneration()) {
-                    return false;
+            if (check_gpu_serial) {
+                const u64 cur_gpu = memory_tracker.GpuDirtySerial();
+                if (memo.gpu_serial != cur_gpu) {
+                    if (memo.may_be_gpu_written ||
+                        memo.gpu_written_gen != Tegra::Nx2GpuWrittenGeneration()) {
+                        return false;
+                    }
+                    memo.gpu_serial = cur_gpu;
                 }
-                memo.gpu_serial = cur_gpu;
             }
             if (!memory_tracker.CleanSince(memo.ext_cpu_serial, memo.tracked_write_serial,
                                            device_addr, size)) {
@@ -1643,6 +1651,13 @@ private:
     boost::container::small_vector<BufferCopy, 4> upload_copies;
 
     MemoryTracker memory_tracker;
+    std::unique_ptr<PendingOcwBitmap> pending_ocw;
+    struct alignas(64) OcwStripe {
+        std::atomic<u32> count{0};
+    };
+    std::array<OcwStripe, 16> ocw_in_flight{};
+    OcwStripe ocw_writers{};
+    std::vector<std::pair<VAddr, size_t>> drain_untrack_scratch;
     Common::RangeSet<DAddr> uncommitted_gpu_modified_ranges;
 
     /// Whether GPU-written buffer ranges are copied back to guest memory at the next fence;

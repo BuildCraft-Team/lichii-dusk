@@ -38,6 +38,47 @@ public:
     }
     ~MemoryTrackerBase() = default;
 
+    void EnableTrackedPagesBitmap() {
+        if (!tracked_pages) {
+            tracked_pages = std::make_unique<TrackedPagesBitmap>();
+        }
+    }
+
+    [[nodiscard]] bool TryClaimTrackedPage(VAddr page_addr) noexcept {
+        return tracked_pages != nullptr && tracked_pages->TestAndClearPage(page_addr);
+    }
+
+    void MarkWordCpuModifiedAsync(size_t leaf_idx, u64 dirty_mask,
+                                  std::vector<std::pair<VAddr, size_t>>& to_untrack) noexcept {
+        static_assert(HIGHER_PAGE_SIZE == 16 * BYTES_PER_WORD,
+                      "leaf_idx >> 4 must map 1:1 to top_tier index");
+        const size_t page_index = leaf_idx >> 4;
+        if (page_index >= NUM_HIGH_PAGES || dirty_mask == 0) [[unlikely]] {
+            return;
+        }
+        if (auto* const manager = top_tier[page_index]; manager != nullptr) {
+            dirty_managers[page_index >> 6] |= u64{1} << (page_index & 63);
+            manager->MarkWordCpuModifiedAlreadyUntracked(leaf_idx & 15, dirty_mask);
+        }
+        if (tracked_pages != nullptr) {
+            u64 retracked = tracked_pages->TestAndClearWord(leaf_idx, dirty_mask);
+            if (retracked != 0) [[unlikely]] {
+                const u64 word_base_page = static_cast<u64>(leaf_idx) << 6;
+                size_t offset = 0;
+                while (retracked != 0) {
+                    const size_t empty_bits = static_cast<size_t>(std::countr_zero(retracked));
+                    offset += empty_bits;
+                    retracked >>= empty_bits;
+                    const size_t ones = static_cast<size_t>(std::countr_one(retracked));
+                    to_untrack.emplace_back((word_base_page + offset) << Core::DEVICE_PAGEBITS,
+                                            ones * BYTES_PER_PAGE);
+                    retracked = ones < 64 ? (retracked >> ones) : 0;
+                    offset += ones;
+                }
+            }
+        }
+    }
+
     /// Returns the inclusive CPU modified range in a begin end pair
     [[nodiscard]] std::pair<u64, u64> ModifiedCpuRegion(VAddr query_cpu_addr, u64 query_size) noexcept {
         return IteratePairs<true>(query_cpu_addr, query_size, [](Manager* manager, u64 offset, size_t size) {
@@ -370,13 +411,7 @@ public:
     void ApplyBatchTrackRanges(typename Manager::CollectedRanges& ranges) const {
         ASSERT_MSG(t_deferred_page_caching == nullptr,
                    "ApplyBatchTrackRanges called while DeferredPageCaching scope is active");
-        if (ranges.size() > 1) {
-            std::sort(ranges.begin(), ranges.end(),
-                      [](const auto& a, const auto& b) { return a.first < b.first; });
-            Manager::CoalesceInPlace(ranges);
-        }
-        device_tracker->UpdatePagesCachedBatch(
-            std::span<const std::pair<VAddr, size_t>>(ranges.data(), ranges.size()), 1);
+        Manager::ApplyRanges(device_tracker, tracked_pages.get(), ranges, 1);
     }
     /// Whether a page of the range ever left the CPU-modified state (an upload or an unmark) or
     /// was marked GPU-modified or preflushable. Pages without any are CPU-modified as their
@@ -453,6 +488,19 @@ public:
         return gpu_dirty_serial;
     }
 
+    /// The tracker marks whole pages: a write next to a range on one of its pages reaches it.
+    void ForgetSynchronized(VAddr cpu_addr, u64 size) noexcept {
+        const VAddr write_begin = Common::AlignDown(cpu_addr, BYTES_PER_PAGE);
+        const VAddr write_end = Common::AlignUp(cpu_addr + size, BYTES_PER_PAGE);
+        for (u64 mask = synchronized_mask; mask != 0; mask &= mask - 1) {
+            const u32 slot = static_cast<u32>(std::countr_zero(mask));
+            const auto [begin, end] = synchronized_ranges[slot];
+            if (write_begin < end && begin < write_end) {
+                synchronized_mask &= ~(u64{1} << slot);
+            }
+        }
+    }
+
 private:
     [[nodiscard]] bool IsManagerDirty(size_t page_index) const noexcept {
         return ((dirty_managers[page_index >> 6] >> (page_index & 63)) & 1) != 0;
@@ -498,18 +546,6 @@ private:
         const size_t last = (std::min<size_t>)((addr + size - 1) >> HIGHER_PAGE_BITS, NUM_HIGH_PAGES - 1);
         for (size_t page = first; page <= last; ++page) {
             dirty_managers[page >> 6] |= u64{1} << (page & 63);
-        }
-    }
-    /// The tracker marks whole pages: a write next to a range on one of its pages reaches it.
-    void ForgetSynchronized(VAddr cpu_addr, u64 size) noexcept {
-        const VAddr write_begin = Common::AlignDown(cpu_addr, BYTES_PER_PAGE);
-        const VAddr write_end = Common::AlignUp(cpu_addr + size, BYTES_PER_PAGE);
-        for (u64 mask = synchronized_mask; mask != 0; mask &= mask - 1) {
-            const u32 slot = static_cast<u32>(std::countr_zero(mask));
-            const auto [begin, end] = synchronized_ranges[slot];
-            if (write_begin < end && begin < write_end) {
-                synchronized_mask &= ~(u64{1} << slot);
-            }
         }
     }
 
@@ -597,7 +633,7 @@ private:
             manager_pool.emplace_back();
             auto& last_pool = manager_pool.back();
             for (size_t i = 0; i < MANAGER_POOL_SIZE; i++) {
-                new (&last_pool[i]) Manager(0, *device_tracker);
+                new (&last_pool[i]) Manager(0, *device_tracker, tracked_pages.get());
                 free_managers.push_back(&last_pool[i]);
             }
         }
@@ -626,6 +662,7 @@ private:
     std::array<std::pair<VAddr, VAddr>, 64> synchronized_ranges{};
     u64 synchronized_mask{};
     PageFilter ever_synchronized_pages;
+    std::unique_ptr<TrackedPagesBitmap> tracked_pages;
     DeviceTracker* device_tracker = nullptr;
 };
 
