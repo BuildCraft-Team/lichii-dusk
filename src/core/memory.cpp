@@ -1076,13 +1076,14 @@ struct Memory::Impl {
         }
     }
 
-    /// A slow-path read of a cached page: its trap, if any, has done its job.
-    void DisarmReadTraps(u64 vaddr, size_t size) {
+    /// A slow-path read of a cached page: its trap, if any, has done its job. Returns whether a
+    /// page was armed (t_read_trap_disarmed).
+    bool DisarmReadTraps(u64 vaddr, size_t size) {
         if (SoftwareReadTrapsEnabled()) {
             DisarmSoftwareReadTraps(vaddr, size);
         }
         if (size == 0 || armed_read_trap_count.load(std::memory_order_acquire) == 0) {
-            return;
+            return false;
         }
         const u64 page_begin = vaddr >> LICHII_PAGEBITS;
         const u64 page_end = ((vaddr + size - 1) >> LICHII_PAGEBITS) + 1;
@@ -1125,7 +1126,9 @@ struct Memory::Impl {
         }
         if (removed_pages > 0) {
             armed_read_trap_count.fetch_sub(removed_pages, std::memory_order_release);
+            return true;
         }
+        return false;
     }
 
     /**
@@ -1410,8 +1413,9 @@ struct Memory::Impl {
             }
             Common::ScratchBuffer<u32> scratch;
             gpu_device_memory->ApplyOpOnPointer(p, scratch, [&](DAddr address) {
-                DisarmReadTraps(v_address, size);
+                t_read_trap_disarmed = DisarmReadTraps(v_address, size);
                 (void)system.GPU().OnCPURead(address, size);
+                t_read_trap_disarmed = false;
             });
             return;
         }
@@ -1428,8 +1432,9 @@ struct Memory::Impl {
                 [[likely]] {
                 return;
             }
-            DisarmReadTraps(v_address, size);
+            t_read_trap_disarmed = DisarmReadTraps(v_address, size);
             current_area = system.GPU().OnCPURead(address, size);
+            t_read_trap_disarmed = false;
         });
     }
 

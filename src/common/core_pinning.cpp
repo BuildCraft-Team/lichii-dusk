@@ -8,7 +8,8 @@
 
 namespace Common {
 
-GpuThreadPinning PlanGpuThreadPinning(std::span<const LogicalProcessor> processors) {
+GpuThreadPinning PlanGpuThreadPinning(std::span<const LogicalProcessor> processors,
+                                      bool reserve_render_core) {
     GpuThreadPinning plan;
     if (processors.empty()) {
         return plan;
@@ -96,7 +97,10 @@ GpuThreadPinning PlanGpuThreadPinning(std::span<const LogicalProcessor> processo
         }
     }
 
-    const bool dedicate_render = cores.size() >= MinCoresForDedicatedRenderThread;
+    // Reserve a dedicated 3rd GPU core for GPURender only when at least 9 performance cores are
+    // available (so Switch 2's 6 guest cores + GPU front + GPU back still each get a physical core
+    // on 8-core CPUs like 7800X3D/9800X3D, especially when GPURender is unsupported on the driver).
+    const bool dedicate_render = reserve_render_core && cores.size() >= 9;
     // Keep GPU front, back, and render inside the same L3 cache domain when possible.
     const std::vector<u32>& gpu_cores =
         (!restrict_domain && best_domain_cores.size() >= (dedicate_render ? 4u : 3u))

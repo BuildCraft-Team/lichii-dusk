@@ -32,7 +32,9 @@ class InstructionHooks;
 
 namespace Kernel {
 enum class DebugWatchpointType : u8;
-class KPRocess;
+class KProcess;
+class KScheduler;
+class KThread;
 }
 
 namespace Core {
@@ -61,6 +63,11 @@ public:
     void InstructionCacheOperationRaised(Dynarmic::A64::InstructionCacheOperation op, u64 value) override;
     void ExceptionRaised(u64 pc, Dynarmic::A64::Exception exception) override;
     void CallSVC(u32 svc) override;
+    template <u32 PauseMode>
+    static void FastSvc0B(void* cb);
+    static void FastSvc1A(void* cb);
+    static void FastSvc1B(void* cb);
+    static void FastSvc1D(void* cb);
     void AddTicks(u64 ticks) override;
     u64 GetTicksRemaining() override;
     u64 GetCNTPCT() override;
@@ -84,6 +91,9 @@ public:
     u64 m_last_cntpct{}; ///< The previous counter read (GetCNTPCT spin detection)
     u64 m_spin_ticks{32}; ///< Reads closer than this (~1.7 us) count as a polling loop
     Kernel::KProcess* m_process{};
+    Kernel::KThread* m_current_thread{};
+    Kernel::KScheduler* m_current_scheduler{};
+    u32 m_noop_yield_streak{};
     std::shared_ptr<WindowTrace::Session> m_window_trace;
     // EDEN_NX2_PLUGIN instruction hooks of this process (null: none); looked up at the first fetch
     std::shared_ptr<const Plugin::InstructionHooks> m_plugin_hooks;

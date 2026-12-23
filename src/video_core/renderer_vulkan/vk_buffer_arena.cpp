@@ -124,7 +124,8 @@ void RecordFeedback(Scheduler& scheduler, u32 first, HandleArray&& buffers, Vert
 } // Anonymous namespace
 
 BufferArena::BufferArena(const Device& device_, Scheduler& scheduler_)
-    : device{device_}, scheduler{scheduler_}, enabled{scheduler_.BufferArenaEnabled()},
+    : device{device_}, scheduler{scheduler_}, current_tick_ptr{scheduler_.CurrentTickPtr()},
+      enabled{scheduler_.BufferArenaEnabled()},
       // As the pipeline cache's has_dynamic_vertex_input, which pipelines' keys must match.
       pass_strides{!(device_.IsExtVertexInputDynamicStateSupported() &&
                      Settings::values.vertex_input_dynamic_state.GetValue())} {
@@ -317,7 +318,9 @@ bool BufferArena::IsFree(u64 stamp) const noexcept {
 
 bool BufferArena::IsFreeFastSlow(u64 stamp, u64 now) const noexcept {
     if (!enabled) {
-        return scheduler.IsFree(stamp);
+        back_clock_stamp = now;
+        back_gpu_tick_cache = scheduler.KnownGpuTick();
+        return stamp <= back_gpu_tick_cache;
     }
     back_clock_stamp = now >> 6;
     back_mapped_cache = clock.Mapped();

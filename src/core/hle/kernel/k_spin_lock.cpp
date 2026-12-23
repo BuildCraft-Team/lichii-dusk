@@ -23,14 +23,7 @@ void Pause() {
 
 } // Anonymous namespace
 
-void KSpinLock::Lock() {
-    if (m_state.load(std::memory_order_relaxed) == 0) [[likely]] {
-        u32 expected = 0;
-        if (m_state.compare_exchange_strong(expected, 1, std::memory_order_acquire,
-                                            std::memory_order_relaxed)) [[likely]] {
-            return;
-        }
-    }
+void KSpinLock::LockSlow() {
     u32 expected = 0;
     for (int spin = 0; spin < SpinCount; ++spin) {
         Pause();
@@ -49,19 +42,8 @@ void KSpinLock::Lock() {
     }
 }
 
-void KSpinLock::Unlock() {
-    if (m_state.exchange(0, std::memory_order_release) == 2) {
-        m_state.notify_one();
-    }
-}
-
-bool KSpinLock::TryLock() {
-    if (m_state.load(std::memory_order_relaxed) != 0) {
-        return false;
-    }
-    u32 expected = 0;
-    return m_state.compare_exchange_strong(expected, 1, std::memory_order_acquire,
-                                           std::memory_order_relaxed);
+void KSpinLock::UnlockSlow() {
+    m_state.notify_one();
 }
 
 } // namespace Kernel

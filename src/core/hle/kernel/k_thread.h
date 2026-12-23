@@ -308,6 +308,11 @@ public:
         m_entered_kernel.store(true, std::memory_order_release);
     }
 
+    u8* EnteredKernelBytePtr() noexcept {
+        static_assert(sizeof(m_entered_kernel) == 1);
+        return reinterpret_cast<u8*>(&m_entered_kernel);
+    }
+
     void AddCpuTime(s32 core_id, s64 amount) {
         m_cpu_time += amount;
         // TODO(bunnei): Debug kernels track per-core tick counts. Should we?
@@ -616,6 +621,10 @@ public:
 
     KThread* RemoveUserWaiterByKey(KernelCore& kernel, bool* out_has_waiters, KProcessAddress key) {
         return this->RemoveWaiterByKey(kernel, out_has_waiters, key, false);
+    }
+
+    [[nodiscard]] bool HasAnyWaiter() const noexcept {
+        return !m_held_lock_info_list.empty();
     }
 
     KThread* RemoveKernelWaiterByKey(KernelCore& kernel, bool* out_has_waiters, KProcessAddress key) {

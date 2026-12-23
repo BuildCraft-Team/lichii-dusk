@@ -69,15 +69,21 @@ public:
 
     /// The stamp of what is recorded now (buffer usage, the buffer staging pool).
     [[nodiscard]] u64 Now() const noexcept {
-        if (enabled) [[likely]] {
+        if (enabled) [[unlikely]] {
             return clock.Now();
         }
-        return NowSlow();
+        return current_tick_ptr->load(std::memory_order_relaxed);
     }
     [[nodiscard]] bool IsFree(u64 stamp) const noexcept;
     /// Returns cached mapped cursor when fresh, or ~0ULL to force a slow check/refresh.
     [[nodiscard]] u64 MappedFast(u64 now) const noexcept {
-        if (enabled && (now >> 6) == back_clock_stamp) [[likely]] {
+        if (!enabled) [[likely]] {
+            if (now == back_clock_stamp) [[likely]] {
+                return back_gpu_tick_cache;
+            }
+            return ~u64{0};
+        }
+        if ((now >> 6) == back_clock_stamp) [[likely]] {
             return back_mapped_cache;
         }
         return ~u64{0};
@@ -89,7 +95,13 @@ public:
     /// Conservative fast check for buffer usage tracking on the buffer cache's owner:
     /// caches the cross-core mapped cursor and known GPU tick every few stamps.
     [[nodiscard]] bool IsFreeFast(u64 stamp, u64 now) const noexcept {
-        if (enabled && (now >> 6) == back_clock_stamp) [[likely]] {
+        if (!enabled) [[likely]] {
+            if (now == back_clock_stamp) [[likely]] {
+                return stamp <= back_gpu_tick_cache;
+            }
+            return IsFreeFastSlow(stamp, now);
+        }
+        if ((now >> 6) == back_clock_stamp) [[likely]] {
             if (stamp > back_mapped_cache) [[likely]] {
                 return false;
             }
@@ -287,6 +299,7 @@ private:
 
     const Device& device;
     Scheduler& scheduler;
+    const std::atomic<u64>* const current_tick_ptr;
     const bool enabled;
     /// vkCmdBindVertexBuffers2 is given strides only when graphics pipelines take them from it
     /// (VK_DYNAMIC_STATE_VERTEX_INPUT_BINDING_STRIDE). With dynamic vertex input they have

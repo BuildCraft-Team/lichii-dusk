@@ -115,7 +115,7 @@ private:
     size_t m_main_thread_stack_size{};
     size_t m_max_process_memory{};
     size_t m_memory_release_hint{};
-    s64 m_schedule_count{};
+    std::atomic<s64> m_schedule_count{};
     u64 m_program_id{};
     u64 m_process_id{};
 
@@ -428,10 +428,10 @@ public:
     }
 
     s64 GetScheduledCount() const {
-        return m_schedule_count;
+        return m_schedule_count.load(std::memory_order_relaxed);
     }
     void IncrementScheduledCount() {
-        ++m_schedule_count;
+        m_schedule_count.fetch_add(1, std::memory_order_relaxed);
     }
 
     void IncrementRunningThreadCount(KernelCore& kernel);
@@ -533,6 +533,13 @@ public:
 
     void SignalConditionVariable(uintptr_t cv_key, int32_t count) {
         return m_cond_var.Signal(cv_key, count);
+    }
+
+    bool SignalConditionVariableInJit(KernelCore& kernel, KThread* cur_thread,
+                                      KScheduler* cur_scheduler, uintptr_t cv_key, int32_t count,
+                                      bool& out_needs_resched) {
+        return m_cond_var.SignalInJit(kernel, cur_thread, cur_scheduler, cv_key, count,
+                                      out_needs_resched);
     }
 
     Result WaitConditionVariable(KProcessAddress address, uintptr_t cv_key, u32 tag, s64 ns) {

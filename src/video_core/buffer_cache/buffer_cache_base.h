@@ -210,6 +210,13 @@ public:
     };
     static constexpr size_t GpuPageTlbSize = 512;
     std::array<GpuBindMemo, GpuPageTlbSize> gpu_page_tlb{};
+    struct LastVbSlot {
+        const Tegra::MemoryManager* memory{};
+        u64 map_serial{};
+        GPUVAddr gpu_addr{};
+        u32 size{};
+    };
+    std::array<LastVbSlot, NUM_VERTEX_BUFFERS> last_vb_slots{};
     Binding index_buffer;
     std::array<Binding, NUM_VERTEX_BUFFERS> vertex_buffers;
     std::array<std::array<Binding, NUM_GRAPHICS_UNIFORM_BUFFERS>, NUM_STAGES> uniform_buffers;
@@ -232,6 +239,8 @@ public:
 
     std::array<u64, NUM_STAGES> enabled_storage_buffers{};
     std::array<u64, NUM_STAGES> written_storage_buffers{};
+    std::array<u64, NUM_STAGES> pending_storage_updates{};
+    u8 pending_storage_stages_mask = 0;
     u64 enabled_compute_storage_buffers = 0;
     u64 written_compute_storage_buffers = 0;
     // Bound by a native (Switch 2) compute program, whose pointers carry no size.

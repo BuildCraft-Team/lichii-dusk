@@ -913,6 +913,110 @@ bool KScheduler::YieldToAnyThread(KernelCore& kernel) {
     return false;
 }
 
+bool KScheduler::TryFastYieldInJit(KernelCore& kernel, s64 ns) {
+    if (ns > 0) {
+        return false;
+    }
+    const auto yield_type = static_cast<Svc::YieldType>(ns);
+    if (yield_type != Svc::YieldType::WithoutCoreMigration &&
+        yield_type != Svc::YieldType::WithCoreMigration &&
+        yield_type != Svc::YieldType::ToAnyThread) {
+        // HOS ignores any other negative value (no-op).
+        return true;
+    }
+    if (!kernel.IsMulticore()) {
+        return false;
+    }
+    return TryFastYieldInJit(kernel, GetCurrentThreadPointer(kernel), kernel.CurrentScheduler(),
+                             ns);
+}
+
+bool KScheduler::TryFastYieldInJit(KernelCore& kernel, KThread* cur_thread_ptr,
+                                   KScheduler* cur_scheduler, s64 ns) {
+    if (ns > 0) {
+        return false;
+    }
+    const auto yield_type = static_cast<Svc::YieldType>(ns);
+    if (yield_type != Svc::YieldType::WithoutCoreMigration &&
+        yield_type != Svc::YieldType::WithCoreMigration &&
+        yield_type != Svc::YieldType::ToAnyThread) {
+        // HOS ignores any other negative value (no-op).
+        return true;
+    }
+    if (cur_thread_ptr == nullptr || cur_scheduler == nullptr) {
+        return false;
+    }
+    KThread& cur_thread = *cur_thread_ptr;
+    KProcess* const cur_process = cur_thread.GetOwnerProcess();
+    if (cur_process == nullptr) {
+        return false;
+    }
+    if (cur_thread.GetYieldScheduleCount() == cur_process->GetScheduledCount()) {
+        return true;
+    }
+    if (cur_thread.GetDisableDispatchCount() != 0) {
+        return false;
+    }
+    if (cur_scheduler->m_state.needs_scheduling.load(std::memory_order_acquire)) {
+        return false;
+    }
+    if (yield_type == Svc::YieldType::ToAnyThread) {
+        return false;
+    }
+
+    auto& lock = kernel.GlobalSchedulerContext().m_scheduler_lock;
+    cur_thread.DisableDispatch(kernel);
+    lock.LockRaw();
+    bool handled = false;
+    if (!cur_scheduler->m_state.needs_scheduling.load(std::memory_order_relaxed) &&
+        !IsSchedulerUpdateNeeded(kernel) &&
+        cur_thread.GetRawState() == ThreadState::Runnable) {
+        auto& priority_queue = GetPriorityQueue(kernel);
+        const s32 core_id = cur_thread.GetActiveCore();
+        if (core_id == cur_scheduler->m_core_id &&
+            priority_queue.GetScheduledFront(core_id) == std::addressof(cur_thread) &&
+            priority_queue.GetSamePriorityNext(core_id, std::addressof(cur_thread)) == nullptr) {
+            if (yield_type == Svc::YieldType::WithoutCoreMigration) {
+                cur_thread.SetYieldScheduleCount(cur_process->GetScheduledCount());
+                handled = true;
+            } else {
+                bool can_migrate = false;
+                bool recheck = false;
+                KThread* suggested = priority_queue.GetSuggestedFront(core_id);
+                while (suggested != nullptr) {
+                    const s32 suggested_core = suggested->GetActiveCore();
+                    KThread* const running_on_suggested_core =
+                        (suggested_core >= 0)
+                            ? kernel.Scheduler(suggested_core).m_state.highest_priority_thread
+                            : nullptr;
+                    if (running_on_suggested_core != suggested) {
+                        if (suggested->GetPriority() > cur_thread.GetPriority()) {
+                            break;
+                        }
+                        if (running_on_suggested_core == nullptr ||
+                            running_on_suggested_core->GetPriority() >=
+                                HighestCoreMigrationAllowedPriority) {
+                            can_migrate = true;
+                            break;
+                        }
+                        recheck = true;
+                    }
+                    suggested = priority_queue.GetSuggestedNext(core_id, suggested);
+                }
+                if (!can_migrate) {
+                    if (!recheck) {
+                        cur_thread.SetYieldScheduleCount(cur_process->GetScheduledCount());
+                    }
+                    handled = true;
+                }
+            }
+        }
+    }
+    lock.UnlockRaw();
+    cur_thread.EnableDispatch(kernel);
+    return handled;
+}
+
 void KScheduler::RescheduleOtherCores(KernelCore& kernel, u64 cores_needing_scheduling) {
     if (const u64 core_mask = cores_needing_scheduling & ~(1ULL << m_core_id); core_mask != 0) {
         RescheduleCores(kernel, core_mask);

@@ -3,6 +3,9 @@
 
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <atomic>
+#include "common/alignment.h"
+#include "common/page_table.h"
 #include "core/arm/exclusive_monitor.h"
 #include "core/core.h"
 #include "core/hle/kernel/k_condition_variable.h"
@@ -28,6 +31,27 @@ bool ReadFromUser(KernelCore& kernel, u32* out, KProcessAddress address) {
 bool WriteToUser(KernelCore& kernel, KProcessAddress address, u32 val) {
     GetCurrentMemory(kernel).Write32(GetInteger(address), val);
     return true;
+}
+
+[[nodiscard]] u32* TryGetPlainMemoryU32(KProcess& process, KProcessAddress addr) noexcept {
+    const u64 vaddr = GetInteger(addr) & 0xffffffffffffULL;
+    if ((vaddr & 3) != 0) [[unlikely]] {
+        return nullptr;
+    }
+    const auto& pt = process.GetPageTable().GetImpl();
+    const size_t page = static_cast<size_t>(vaddr >> Core::Memory::LICHII_PAGEBITS);
+    if (page >= pt.entries.size()) [[unlikely]] {
+        return nullptr;
+    }
+    const auto raw = pt.entries[page].Raw();
+    if (static_cast<Common::PageType>(raw.type) != Common::PageType::Memory) [[unlikely]] {
+        return nullptr;
+    }
+    const uintptr_t pointer = Common::PageTable::PageEntryData::ExtractPointer(raw);
+    if (pointer == 0) [[unlikely]] {
+        return nullptr;
+    }
+    return reinterpret_cast<u32*>(pointer + vaddr);
 }
 
 bool UpdateLockAtomic(KernelCore& kernel, u32* out, KProcessAddress address, u32 if_zero,
@@ -152,6 +176,77 @@ Result KConditionVariable::SignalToAddress(KernelCore& kernel, KProcessAddress a
     }
 }
 
+bool KConditionVariable::SignalToAddressInJit(KernelCore& kernel, KProcessAddress addr,
+                                              Result& out_result, bool& out_needs_resched) {
+    if (!kernel.IsMulticore()) [[unlikely]] {
+        return false;
+    }
+    return SignalToAddressInJit(kernel, GetCurrentThreadPointer(kernel), kernel.CurrentScheduler(),
+                                addr, out_result, out_needs_resched);
+}
+
+bool KConditionVariable::SignalToAddressInJit(KernelCore& kernel, KThread* owner_thread,
+                                              KScheduler* cur_scheduler, KProcessAddress addr,
+                                              Result& out_result, bool& out_needs_resched) {
+    if (owner_thread == nullptr || cur_scheduler == nullptr ||
+        owner_thread->GetDisableDispatchCount() != 0 || owner_thread->IsTerminationRequested())
+        [[unlikely]] {
+        return false;
+    }
+    if (IsKernelAddress(addr) || (GetInteger(addr) & 3) != 0) [[unlikely]] {
+        return false;
+    }
+
+    KProcess& cur_process = *owner_thread->GetOwnerProcess();
+    u32* const cell_ptr = TryGetPlainMemoryU32(cur_process, addr);
+    auto& lock = kernel.GlobalSchedulerContext().SchedulerLock();
+
+    if (cell_ptr != nullptr) [[likely]] {
+        lock.LockRaw();
+        if (!owner_thread->HasAnyWaiter()) [[likely]] {
+            std::atomic_ref<u32>{*cell_ptr}.store(0, std::memory_order_release);
+            lock.UnlockRaw();
+            out_result = ResultSuccess;
+            out_needs_resched = cur_scheduler->NeedsScheduling();
+            return true;
+        }
+        lock.PromoteRaw(owner_thread);
+    } else {
+        lock.Lock(owner_thread);
+    }
+
+    bool has_waiters{};
+    KThread* const next_owner_thread =
+        owner_thread->RemoveUserWaiterByKey(kernel, std::addressof(has_waiters), addr);
+
+    u32 next_value{};
+    if (next_owner_thread != nullptr) {
+        next_value = next_owner_thread->GetAddressKeyValue();
+        if (has_waiters) {
+            next_value |= Svc::HandleWaitMask;
+        }
+    }
+
+#if !defined(__x86_64__) && !defined(_M_X64)
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+#endif
+
+    Result result{ResultSuccess};
+    if (cell_ptr != nullptr) [[likely]] {
+        std::atomic_ref<u32>{*cell_ptr}.store(next_value, std::memory_order_release);
+    } else if (!WriteToUser(kernel, addr, next_value)) {
+        result = ResultInvalidCurrentMemory;
+    }
+
+    if (next_owner_thread != nullptr) {
+        next_owner_thread->EndWait(kernel, result);
+    }
+
+    out_result = result;
+    out_needs_resched = lock.UnlockInJit(owner_thread, cur_scheduler);
+    return true;
+}
+
 Result KConditionVariable::WaitForAddress(KernelCore& kernel, Handle handle, KProcessAddress addr, u32 value) {
     KThread* cur_thread = GetCurrentThreadPointer(kernel);
     ThreadQueueImplForKConditionVariableWaitForAddress wait_queue(kernel);
@@ -265,6 +360,86 @@ void KConditionVariable::Signal(u64 cv_key, s32 count) {
             WriteToUser(m_system.Kernel(), cv_key, HasNoWaiterFlag);
         }
     }
+}
+
+bool KConditionVariable::SignalInJit(KernelCore& kernel, u64 cv_key, s32 count,
+                                     bool& out_needs_resched) {
+    if (!kernel.IsMulticore()) [[unlikely]] {
+        return false;
+    }
+    return SignalInJit(kernel, GetCurrentThreadPointer(kernel), kernel.CurrentScheduler(), cv_key,
+                       count, out_needs_resched);
+}
+
+bool KConditionVariable::SignalInJit(KernelCore& kernel, KThread* cur_thread,
+                                     KScheduler* cur_scheduler, u64 cv_key, s32 count,
+                                     bool& out_needs_resched) {
+    if (cur_thread == nullptr || cur_scheduler == nullptr ||
+        cur_thread->GetDisableDispatchCount() != 0 || cur_thread->IsTerminationRequested())
+        [[unlikely]] {
+        return false;
+    }
+
+    cv_key = Common::AlignDown(cv_key, sizeof(u32));
+
+    KProcess& cur_process = *cur_thread->GetOwnerProcess();
+    u32* const cv_cell = TryGetPlainMemoryU32(cur_process, cv_key);
+    auto& lock = kernel.GlobalSchedulerContext().SchedulerLock();
+    if (cv_cell != nullptr) [[likely]] {
+        lock.LockRaw();
+        auto it = m_tree.empty() ? m_tree.end() : m_tree.nfind_key({cv_key, -1});
+        if (it == m_tree.end() || it->GetConditionVariableKey() != cv_key) [[likely]] {
+            std::atomic_ref<u32> cell{*cv_cell};
+            if (cell.load(std::memory_order_relaxed) != 0) {
+                cell.store(0, std::memory_order_release);
+            }
+            lock.UnlockRaw();
+            out_needs_resched = cur_scheduler->NeedsScheduling();
+            return true;
+        }
+        lock.PromoteRaw(cur_thread);
+        s32 num_waiters{};
+        while ((it != m_tree.end()) && (count <= 0 || num_waiters < count) &&
+               (it->GetConditionVariableKey() == cv_key)) {
+            KThread* target_thread = std::addressof(*it);
+
+            it = m_tree.erase(it);
+            target_thread->ClearConditionVariable();
+
+            this->SignalImpl(kernel, target_thread);
+
+            ++num_waiters;
+        }
+        if (it == m_tree.end() || it->GetConditionVariableKey() != cv_key) {
+            std::atomic_ref<u32> cell{*cv_cell};
+            if (cell.load(std::memory_order_relaxed) != 0) {
+                cell.store(0, std::memory_order_release);
+            }
+        }
+        out_needs_resched = lock.UnlockInJit(cur_thread, cur_scheduler);
+        return true;
+    }
+
+    lock.Lock(cur_thread);
+    s32 num_waiters{};
+    auto it = m_tree.empty() ? m_tree.end() : m_tree.nfind_key({cv_key, -1});
+    while ((it != m_tree.end()) && (count <= 0 || num_waiters < count) &&
+           (it->GetConditionVariableKey() == cv_key)) {
+        KThread* target_thread = std::addressof(*it);
+
+        it = m_tree.erase(it);
+        target_thread->ClearConditionVariable();
+
+        this->SignalImpl(kernel, target_thread);
+
+        ++num_waiters;
+    }
+    if (it == m_tree.end() || it->GetConditionVariableKey() != cv_key) {
+        constexpr u32 HasNoWaiterFlag = 0;
+        WriteToUser(kernel, cv_key, HasNoWaiterFlag);
+    }
+    out_needs_resched = lock.UnlockInJit(cur_thread, cur_scheduler);
+    return true;
 }
 
 Result KConditionVariable::Wait(KProcessAddress addr, u64 key, u32 value, s64 timeout) {

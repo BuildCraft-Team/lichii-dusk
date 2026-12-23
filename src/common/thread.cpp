@@ -20,6 +20,7 @@
 #include "common/event_wait.h"
 #include "common/logging.h"
 #include "common/scope_exit.h"
+#include "common/settings.h"
 #include "common/thread.h"
 #include "common/thread_reservation.h"
 #ifdef __APPLE__
@@ -915,7 +916,13 @@ void PinCurrentThread(PinnedRole role) {
         std::vector<ULONG> guest;
     };
     static const PinnedCpuSets pinned = [] {
-        const GpuThreadPinning plan = PlanGpuThreadPinning(CpuSets().processors);
+        const bool render_enabled = [] {
+            if (const char* follower = std::getenv("EDEN_NX2_RENDER_FOLLOWER"); follower != nullptr) {
+                return follower[0] != '0';
+            }
+            return Settings::values.render_thread.GetValue();
+        }();
+        const GpuThreadPinning plan = PlanGpuThreadPinning(CpuSets().processors, render_enabled);
         if (plan.back_core_reserved) {
             LOG_INFO(Common,
                      "GPU thread pinning ({}-core SMT plan): back on a physical core, front, "

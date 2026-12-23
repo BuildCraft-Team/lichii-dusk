@@ -109,7 +109,8 @@ void CpuManager::MultiCoreRunGuestThread(Kernel::KernelCore& kernel) {
 
     while (true) {
         auto* physical_core = &kernel.CurrentPhysicalCore();
-        while (!physical_core->IsInterrupted()) {
+        while (!physical_core->IsInterrupted() &&
+               !kernel.CurrentScheduler()->NeedsScheduling()) {
             physical_core->RunThread(kernel, thread);
             physical_core = &kernel.CurrentPhysicalCore();
         }

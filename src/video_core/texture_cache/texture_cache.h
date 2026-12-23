@@ -78,6 +78,14 @@ inline constexpr u64 SuperMarioOdysseyNs2ProgramId = 0x0400000000010000ULL;
     return forced >= 0 ? forced == 1 : Tegra::g_nx2_ampere.load(std::memory_order_relaxed);
 }
 
+/// A small image the CPU reads back, GPU-written since: its download is queued at the next fence
+/// (PrepareImage), so it turns clean on its own once that lands.
+[[nodiscard]] inline bool AwaitsReadbackLanding(const ImageBase& image) {
+    return True(image.flags & ImageFlagBits::GpuModified) &&
+           False(image.flags & ImageFlagBits::Sparse) && image.info.forced_flushed &&
+           image.guest_size_bytes <= 0x1000 && SmallReadbacks();
+}
+
 // Sparse and disjoint images land in pieces, not just [cpu_addr, cpu_addr_end).
 [[nodiscard]] inline std::pair<DAddr, DAddr> LandingFor(const ImageBase& image) {
     if (True(image.flags & (ImageFlagBits::Sparse | ImageFlagBits::NonContiguous))) {
@@ -3668,8 +3676,8 @@ void TextureCache<P>::DownloadImages(std::span<ImageId> images,
 }
 
 template <class P>
-std::optional<VideoCore::RasterizerDownloadArea> TextureCache<P>::GetFlushArea(DAddr cpu_addr,
-                                                                               u64 size) {
+std::optional<VideoCore::RasterizerDownloadArea> TextureCache<P>::GetFlushArea(
+    DAddr cpu_addr, u64 size, bool* pending_left) {
     VideoCommon::GpuSplit::RenderOwned("TextureCache::GetFlushArea");
     std::optional<VideoCore::RasterizerDownloadArea> area{};
     ForEachImageInRegion(cpu_addr, size, [&](ImageId, ImageBase& image) {
@@ -3713,6 +3721,26 @@ std::optional<VideoCore::RasterizerDownloadArea> TextureCache<P>::GetFlushArea(D
     }
     if (area) {
         ForgetReadTraps(area->start_address, area->end_address - area->start_address);
+    }
+    if (pending_left != nullptr) {
+        // [LICHII-DUSK] 95fc18aa9: The core disarmed every page the read touched, but only images
+        // over the read's bytes were flushed. Forget those pages even when nothing was (an async
+        // read-back landed), or the next MarkModification is deduplicated away. Keep traps for
+        // small read-back images still waiting elsewhere on those pages (e.g. Duskbloods' 4
+        // exposure-ring 8x1 RG32F slots sharing one 4 KiB page -> fixes exposure/lighting flicker).
+        const DAddr page_begin = Common::AlignDown(cpu_addr, Core::DEVICE_PAGESIZE);
+        const DAddr page_end = Common::AlignUp(cpu_addr + size, Core::DEVICE_PAGESIZE);
+        ForgetReadTraps(page_begin, page_end - page_begin);
+        const DAddr flushed_begin = area ? area->start_address : cpu_addr;
+        const DAddr flushed_end = area ? area->end_address : cpu_addr + size;
+        ForEachImageInRegion(page_begin, page_end - page_begin, [&](ImageId, ImageBase& image) {
+            if ((image.cpu_addr < flushed_end && flushed_begin < image.cpu_addr_end) ||
+                !AwaitsReadbackLanding(image) || !IsDownloadable(image)) {
+                return false;
+            }
+            *pending_left = true;
+            return true;
+        });
     }
     return area;
 }

@@ -2610,6 +2610,8 @@ void BufferCache<P>::UnbindGraphicsStorageBuffers(size_t stage) {
     }
     channel_state->enabled_storage_buffers[stage] = 0;
     channel_state->written_storage_buffers[stage] = 0;
+    channel_state->pending_storage_updates[stage] = 0;
+    channel_state->pending_storage_stages_mask &= ~static_cast<u8>(1u << stage);
 }
 
 template <class P>
@@ -2714,8 +2716,15 @@ bool BufferCache<P>::BindGraphicsStorageBuffer(size_t stage, size_t ssbo_index, 
         prev.device_addr == next.device_addr && prev.size == next.size &&
         prev.gpu_addr == next.gpu_addr) {
         next.buffer_id = prev.buffer_id;
+        next.known_single_range = prev.known_single_range;
+        next.segment_first = prev.segment_first;
+        next.segment_count = prev.segment_count;
     }
     channel_state->storage_buffers[stage][ssbo_index] = next;
+    if (!next.buffer_id || !next.known_single_range) {
+        channel_state->pending_storage_updates[stage] |= u64{1} << ssbo_index;
+        channel_state->pending_storage_stages_mask |= static_cast<u8>(1u << stage);
+    }
     if (indirect_offset != ~0U) {
         TraceTablePointer(false, stage, ssbo_index, cbuf_index, cbuf_offset, indirect_offset, holder,
                           channel_state->storage_buffers[stage][ssbo_index]);
@@ -3368,6 +3377,54 @@ void BufferCache<P>::BindHostVertexBuffers() {
                 vertex_bind_fast_check.tracked_write_serial = tracked_write_serial;
                 return;
             }
+        }
+        const u32 dirty_enabled_mask = dirty_vb_mask & enabled_mask;
+        const bool only_dirty_needed =
+            dirty_enabled_mask != 0 && !Nx2HasOwed() && vertex_bind_fast_check.valid &&
+            vertex_bind_fast_check.engine == maxwell3d &&
+            vertex_bind_fast_check.channel_id == current_channel_id &&
+            vertex_bind_fast_check.deletions == buffer_deletions &&
+            vertex_bind_fast_check.ext_cpu_serial == ext_cpu_serial &&
+            vertex_bind_fast_check.tracked_write_serial == tracked_write_serial &&
+            vertex_bind_fast_check.frame_tick == frame_tick &&
+            vertex_bind_fast_check.tick == cur_tick &&
+            (enabled_mask & ~dirty_enabled_mask) ==
+                (vertex_bind_fast_check.enabled_mask & ~dirty_enabled_mask);
+        if (only_dirty_needed) [[likely]] {
+            if ((dirty_enabled_mask & (dirty_enabled_mask - 1)) == 0) [[likely]] {
+                const u32 index = static_cast<u32>(std::countr_zero(dirty_enabled_mask));
+                flags[Dirty::VertexBuffer0 + index] = false;
+                const Binding& binding = VertexBufferSlot(index);
+                Buffer& buffer = slot_buffers[binding.buffer_id];
+                TouchBufferOnce(vertex_touches[index], buffer, binding.buffer_id);
+                SynchronizeGeometryBuffer(index, binding.buffer_id, binding.device_addr,
+                                          binding.size);
+                const u32 stride = maxwell3d->regs.vertex_streams[index].stride;
+                const u32 offset = buffer.Offset(binding.device_addr);
+                buffer.MarkUsage(offset, binding.size);
+                if constexpr (requires {
+                                  runtime.BindVertexBuffer(index, buffer.Handle(), offset,
+                                                           binding.size, stride);
+                              }) {
+                    runtime.BindVertexBuffer(index, buffer.Handle(), offset, binding.size, stride);
+                } else {
+                    HostBindings<Buffer> bindings{};
+                    bindings.min_index = index;
+                    bindings.max_index = index + 1;
+                    bindings.buffers.push_back(&buffer);
+                    bindings.offsets.push_back(offset);
+                    bindings.sizes.push_back(binding.size);
+                    bindings.strides.push_back(stride);
+                    runtime.BindVertexBuffers(bindings);
+                }
+                vertex_bind_fast_check.enabled_mask = enabled_vertex_buffers_mask;
+                vertex_bind_fast_check.vertex_serial = vertex_buffers_serial;
+                vertex_bind_fast_check.ext_cpu_serial = memory_tracker.ExternalCpuDirtySerial();
+                vertex_bind_fast_check.tracked_write_serial = memory_tracker.TrackedWriteSerial();
+                vertex_bind_fast_check.gpu_serial = memory_tracker.GpuDirtySerial();
+                return;
+            }
+            enabled_mask = dirty_enabled_mask;
         }
         HostBindings<Buffer> bindings{};
         u32 last_index = (std::numeric_limits<u32>::max)();
@@ -4079,11 +4136,13 @@ void BufferCache<P>::ResolveMultiRangeStorage(Binding& binding, bool is_written,
             return;
         }
         if (binding.gpu_addr == 0 || binding.size == 0) {
+            binding.known_single_range = true;
             return;
         }
         // A range contained within a single 4 KiB GPU page can never span multiple segments.
         if (binding.size <= Core::DEVICE_PAGESIZE - (binding.gpu_addr & Core::DEVICE_PAGEMASK))
             [[likely]] {
+            binding.known_single_range = true;
             return;
         }
         if (is_written && !runtime.PrefersSparseSources()) {
@@ -4098,6 +4157,7 @@ void BufferCache<P>::ResolveMultiRangeStorage(Binding& binding, bool is_written,
         const bool memo_hit = memo.memory == gpu_memory && memo.map_serial == map_serial &&
                               memo.gpu_addr == binding.gpu_addr && binding.size <= memo.size;
         if (memo_hit && !Nx2Perf::Verify()) {
+            binding.known_single_range = true;
             return;
         }
         const VirtualSegments* found =
@@ -4106,6 +4166,7 @@ void BufferCache<P>::ResolveMultiRangeStorage(Binding& binding, bool is_written,
             // No segments also means a gap: a shorter range at the address may still be split.
             if (found && found->size() == 1) {
                 memo = {gpu_memory, map_serial, binding.gpu_addr, binding.size};
+                binding.known_single_range = true;
             }
             return;
         }
@@ -4532,7 +4593,13 @@ void BufferCache<P>::BindHostComputeTextureBuffers() {
 
 template <class P>
 void BufferCache<P>::DoUpdateGraphicsBuffers(bool is_indexed, bool skip_storage_update) {
-    if (!skip_storage_update) {
+    const bool had_segments = !graphics_segments.empty();
+    const bool accurate_fence =
+        !skip_storage_update &&
+        Settings::values.gpu_fence_behavior.GetValue() == Settings::GpuFenceBehavior::Accurate;
+    const bool rebuild_all_storage = accurate_fence || had_segments;
+    if (!skip_storage_update &&
+        (rebuild_all_storage || channel_state->pending_storage_stages_mask != 0)) {
         graphics_segments.clear();
     }
     BufferOperations([&]() {
@@ -4554,10 +4621,20 @@ void BufferCache<P>::DoUpdateGraphicsBuffers(bool is_indexed, bool skip_storage_
             }
         }
         if (!skip_storage_update) {
-            for (size_t stage = 0; stage < NUM_STAGES; ++stage) {
-                if (channel_state->enabled_storage_buffers[stage] != 0) {
-                    UpdateStorageBuffers(stage);
+            if (rebuild_all_storage) [[unlikely]] {
+                for (size_t stage = 0; stage < NUM_STAGES; ++stage) {
+                    if (channel_state->enabled_storage_buffers[stage] != 0) {
+                        channel_state->pending_storage_updates[stage] =
+                            channel_state->enabled_storage_buffers[stage];
+                        UpdateStorageBuffers(stage);
+                    }
                 }
+            } else if (u8 stages = channel_state->pending_storage_stages_mask; stages != 0) {
+                do {
+                    const size_t stage = static_cast<size_t>(std::countr_zero(stages));
+                    stages &= static_cast<u8>(stages - 1);
+                    UpdateStorageBuffers(stage);
+                } while (stages != 0);
             }
         }
         if (HasAnyGraphicsTextureBuffers()) [[unlikely]] {
@@ -4568,7 +4645,7 @@ void BufferCache<P>::DoUpdateGraphicsBuffers(bool is_indexed, bool skip_storage_
         if (current_draw_indirect) {
             UpdateDrawIndirect();
         }
-        if (!skip_storage_update) {
+        if (!skip_storage_update && !graphics_segments.empty()) {
             RefreshMultiRangeSegments(graphics_segments);
         }
     });
@@ -4697,6 +4774,7 @@ void BufferCache<P>::UpdateVertexBuffer(u32 index) {
         // flag stayed set and every later change of another stream resolved it again: Donkey
         // Kong Bananza enables 10 of 32 and resolved ~13 streams a draw.
         maxwell3d->dirty.flags[Dirty::VertexBuffer0 + index] = false;
+        channel_state->last_vb_slots[index] = {};
         channel_state->vertex_buffers[index] = NULL_BINDING;
         UpdateVertexBufferSlot(index, NULL_BINDING);
         return;
@@ -4712,11 +4790,20 @@ void BufferCache<P>::UpdateVertexBuffer(u32 index) {
     const u32 address_size = static_cast<u32>(gpu_addr_end - gpu_addr_begin);
     u32 size = address_size; // TODO: Analyze stride and number of vertices
     if (array.enable == 0 || size == 0) {
+        channel_state->last_vb_slots[index] = {};
         channel_state->vertex_buffers[index] = NULL_BINDING;
         UpdateVertexBufferSlot(index, NULL_BINDING);
         return;
     }
     const u64 map_serial = gpu_memory->MapSerial();
+    auto& current_vb = channel_state->vertex_buffers[index];
+    auto& last_vb = channel_state->last_vb_slots[index];
+    if (current_vb.buffer_id && current_vb.buffer_id != NULL_BUFFER_ID &&
+        last_vb.memory == gpu_memory && last_vb.map_serial == map_serial &&
+        last_vb.gpu_addr == gpu_addr_begin && last_vb.size == size) [[likely]] {
+        UpdateVertexBufferSlot(index, current_vb);
+        return;
+    }
     const GPUVAddr gpu_page = gpu_addr_begin & ~GPUVAddr{0xfff};
     auto& memo = channel_state->gpu_page_tlb[static_cast<size_t>(
         ((gpu_page >> 12) * 0x9E3779B97F4A7C15ULL) >> 55)];
@@ -4727,6 +4814,7 @@ void BufferCache<P>::UpdateVertexBuffer(u32 index) {
     } else {
         const std::optional<DAddr> device_addr = gpu_memory->GpuToCpuAddress(gpu_addr_begin);
         if (!device_addr) {
+            last_vb = {};
             channel_state->vertex_buffers[index] = NULL_BINDING;
             UpdateVertexBufferSlot(index, NULL_BINDING);
             return;
@@ -4734,12 +4822,13 @@ void BufferCache<P>::UpdateVertexBuffer(u32 index) {
         device_addr_val = *device_addr;
         memo = {gpu_memory, map_serial, gpu_page, device_addr_val & ~DAddr{0xfff}};
     }
+    const u32 raw_size = size;
     if (!gpu_memory->IsWithinGPUAddressRange(gpu_addr_end) || size >= 64_MiB) {
         size = static_cast<u32>(gpu_memory->MaxContinuousRange(gpu_addr_begin, size));
     }
-    auto& current_vb = channel_state->vertex_buffers[index];
     if (current_vb.buffer_id && current_vb.buffer_id != NULL_BUFFER_ID) {
         if (current_vb.device_addr == device_addr_val && current_vb.size == size) [[likely]] {
+            last_vb = {gpu_memory, map_serial, gpu_addr_begin, raw_size};
             UpdateVertexBufferSlot(index, current_vb);
             return;
         }
@@ -4747,6 +4836,7 @@ void BufferCache<P>::UpdateVertexBuffer(u32 index) {
             slot_buffers[current_vb.buffer_id].IsInBounds(device_addr_val, size)) [[likely]] {
             current_vb.device_addr = device_addr_val;
             current_vb.size = size;
+            last_vb = {gpu_memory, map_serial, gpu_addr_begin, raw_size};
             UpdateVertexBufferSlot(index, current_vb);
             return;
         }
@@ -4758,6 +4848,7 @@ void BufferCache<P>::UpdateVertexBuffer(u32 index) {
         .buffer_id = buffer_id,
     };
     current_vb = binding;
+    last_vb = {gpu_memory, map_serial, gpu_addr_begin, raw_size};
     UpdateVertexBufferSlot(index, binding);
 }
 
@@ -4809,18 +4900,27 @@ void BufferCache<P>::UpdateUniformBuffers(size_t stage) {
 
 template <class P>
 void BufferCache<P>::UpdateStorageBuffers(size_t stage) {
-    if (channel_state->enabled_storage_buffers[stage] == 0) {
+    channel_state->pending_storage_stages_mask &= ~static_cast<u8>(1u << stage);
+    const u64 todo = std::exchange(channel_state->pending_storage_updates[stage], 0) &
+                     channel_state->enabled_storage_buffers[stage];
+    if (todo == 0) [[likely]] {
         return;
     }
     const bool should_sync = (Settings::values.gpu_fence_behavior.GetValue() == Settings::GpuFenceBehavior::Accurate);
-    ForEachEnabledBit(channel_state->enabled_storage_buffers[stage], [&](u32 index) {
+    ForEachEnabledBit(todo, [&](u32 index) {
         // Resolve buffer
         Binding& binding = channel_state->storage_buffers[stage][index];
         if (!binding.buffer_id || should_sync) {
             binding.buffer_id = FindBuffer(binding.device_addr, binding.size, false);
         }
-        const bool is_written = ((channel_state->written_storage_buffers[stage] >> index) & 1) != 0;
-        ResolveMultiRangeStorage(binding, is_written, graphics_segments);
+        if (!binding.known_single_range) {
+            const bool is_written =
+                ((channel_state->written_storage_buffers[stage] >> index) & 1) != 0;
+            ResolveMultiRangeStorage(binding, is_written, graphics_segments);
+        } else {
+            binding.segment_first = 0;
+            binding.segment_count = 0;
+        }
     });
 }
 
@@ -6268,6 +6368,7 @@ void BufferCache<P>::DeleteBuffer(BufferId buffer_id, bool do_not_mark) {
                 continue;
             }
             binding.buffer_id = BufferId{};
+            channel.last_vb_slots[index] = {};
             if (&channel == channel_state) {
                 UpdateVertexBufferSlot(index, binding);
             }
@@ -6277,6 +6378,12 @@ void BufferCache<P>::DeleteBuffer(BufferId buffer_id, bool do_not_mark) {
         std::ranges::for_each(channel.uniform_buffers, replace);
         channel.unresolved_uniform_buffers.fill(~u32{0});
         std::ranges::for_each(channel.storage_buffers, replace);
+        for (size_t stage = 0; stage < NUM_STAGES; ++stage) {
+            if (channel.enabled_storage_buffers[stage] != 0) {
+                channel.pending_storage_updates[stage] |= channel.enabled_storage_buffers[stage];
+                channel.pending_storage_stages_mask |= static_cast<u8>(1u << stage);
+            }
+        }
         std::ranges::for_each(channel.texture_buffers, replace);
         replace(channel.transform_feedback_buffers);
         scalar_replace(channel.count_buffer_binding);

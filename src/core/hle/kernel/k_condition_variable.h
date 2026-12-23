@@ -28,10 +28,18 @@ public:
 
     // Arbitration.
     static Result SignalToAddress(KernelCore& kernel, KProcessAddress addr);
+    static bool SignalToAddressInJit(KernelCore& kernel, KProcessAddress addr, Result& out_result,
+                                     bool& out_needs_resched);
+    static bool SignalToAddressInJit(KernelCore& kernel, KThread* owner_thread,
+                                     KScheduler* cur_scheduler, KProcessAddress addr,
+                                     Result& out_result, bool& out_needs_resched);
     static Result WaitForAddress(KernelCore& kernel, Handle handle, KProcessAddress addr, u32 value);
 
     // Condition variable.
     void Signal(u64 cv_key, s32 count);
+    bool SignalInJit(KernelCore& kernel, u64 cv_key, s32 count, bool& out_needs_resched);
+    bool SignalInJit(KernelCore& kernel, KThread* cur_thread, KScheduler* cur_scheduler,
+                     u64 cv_key, s32 count, bool& out_needs_resched);
     Result Wait(KProcessAddress addr, u64 key, u32 value, s64 timeout);
 
 private:

@@ -37,6 +37,7 @@
 #include "common/logging.h"
 #include "common/scope_exit.h"
 #include "common/settings.h"
+#include "core/memory.h"
 #include "video_core/buffer_cache/buffer_cache.h"
 #include "video_core/gpu_logging/gpu_logging.h"
 #include "video_core/inline_write_pieces.h"
@@ -5000,20 +5001,42 @@ VideoCore::RasterizerDownloadArea RasterizerVulkan::GetFlushArea(DAddr addr, u64
         buffer_cache.ForgetReadTraps(owed_area.start_address, owed_size);
         return owed_area;
     }
+    // [LICHII-DUSK] 95fc18aa9: Re-arm read traps if GPU data remains on the disarmed page(s)
+    // (fixes Duskbloods 4-slot exposure-ring & lighting/shadow flicker under selective read traps).
+    const bool disarmed = Core::Memory::t_read_trap_disarmed;
+    bool data_left = false;
+    const auto rearm_if_left = [&] {
+        if (!data_left) {
+            return;
+        }
+        device_memory.ArmReadTraps(owed_area.start_address,
+                                   owed_area.end_address - owed_area.start_address);
+    };
     std::optional<VideoCore::RasterizerDownloadArea> texture_area;
     if (texture_cache.page_filter.Any(addr, size)) {
         std::scoped_lock lock{texture_cache.mutex};
-        texture_area = texture_cache.GetFlushArea(addr, size);
+        texture_area = texture_cache.GetFlushArea(addr, size, disarmed ? &data_left : nullptr);
     }
     if (texture_area) {
         // The core disarmed the read's pages before asking, and skips later reads in this area,
         // even through another device alias of those pages. The buffer cache arms only pages it
         // doesn't count as armed, so it must forget the whole area.
-        std::scoped_lock lock{buffer_cache.mutex};
-        buffer_cache.ForgetReadTraps(texture_area->start_address,
-                                     texture_area->end_address - texture_area->start_address);
+        {
+            std::scoped_lock lock{buffer_cache.mutex};
+            buffer_cache.ForgetReadTraps(texture_area->start_address,
+                                         texture_area->end_address - texture_area->start_address);
+            if (disarmed && !data_left &&
+                (!Tegra::g_nx2_ampere.load(std::memory_order_relaxed) ||
+                 Tegra::Nx2MayBeGpuWritten(owed_area.start_address,
+                                           owed_area.end_address - owed_area.start_address))) {
+                data_left = buffer_cache.IsRegionGpuModified(
+                    owed_area.start_address, owed_area.end_address - owed_area.start_address);
+            }
+        }
+        rearm_if_left();
         return *texture_area;
     }
+    rearm_if_left();
     if (buffer_cache.FlushesOnCpuRead() &&
         (!Tegra::g_nx2_ampere.load(std::memory_order_relaxed) ||
          Tegra::Nx2MayBeGpuWritten(addr, size))) {

@@ -77,6 +77,14 @@ public:
         return m_last_context_switch_time;
     }
 
+    s32 GetCoreId() const {
+        return m_core_id;
+    }
+
+    bool NeedsScheduling() const {
+        return m_state.needs_scheduling.load(std::memory_order_relaxed);
+    }
+
     // Static public API.
     static bool CanSchedule(KernelCore& kernel) {
         return GetCurrentThread(kernel).GetDisableDispatchCount() == 0;
@@ -115,6 +123,9 @@ public:
     static bool YieldWithoutCoreMigration(KernelCore& kernel);
     static bool YieldWithCoreMigration(KernelCore& kernel);
     static bool YieldToAnyThread(KernelCore& kernel);
+    static bool TryFastYieldInJit(KernelCore& kernel, s64 ns);
+    static bool TryFastYieldInJit(KernelCore& kernel, KThread* cur_thread_ptr,
+                                  KScheduler* cur_scheduler, s64 ns);
 
 private:
     // Static private API.

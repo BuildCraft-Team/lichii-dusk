@@ -61,7 +61,7 @@ private:
 
     std::atomic_bool m_scheduler_update_needed{};
     KSchedulerPriorityQueue m_priority_queue;
-    LockType m_scheduler_lock;
+    alignas(64) LockType m_scheduler_lock;
     alignas(64) std::mutex m_global_list_guard;
     /// Lists dummy threads pending wakeup on lock release
     ThreadList m_woken_dummy_threads;

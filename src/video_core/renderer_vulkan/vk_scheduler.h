@@ -467,6 +467,10 @@ public:
         return master_semaphore->CurrentTick();
     }
 
+    [[nodiscard]] const std::atomic<u64>* CurrentTickPtr() const noexcept {
+        return master_semaphore->CurrentTickPtr();
+    }
+
     /// Returns the last tick the GPU is known to have reached.
     [[nodiscard]] u64 KnownGpuTick() const noexcept {
         return master_semaphore->KnownGpuTick();

@@ -60,7 +60,8 @@ struct GpuThreadPinning {
 /// sibling shares it, and the guest cores get the remaining performance cores. Core 0 takes most
 /// interrupts, so the GPU threads get the next two. On a CPU of CoresForGpuBackCorePinning cores
 /// with SMT, only the back gets a core (the second one), and front and guest get the rest.
-[[nodiscard]] GpuThreadPinning PlanGpuThreadPinning(std::span<const LogicalProcessor> processors);
+[[nodiscard]] GpuThreadPinning PlanGpuThreadPinning(std::span<const LogicalProcessor> processors,
+                                                    bool reserve_render_core = true);
 
 /// The CPUs of a Linux sysfs CPU list such as "0-3,8,10-11", in order. Empty for an empty or
 /// malformed list.
