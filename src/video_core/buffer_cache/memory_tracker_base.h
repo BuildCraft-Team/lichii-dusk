@@ -477,7 +477,10 @@ private:
             return;
         }
         ++cpu_dirty_serial;
-        ++external_cpu_dirty_serial;
+        const VAddr aligned_begin = Common::AlignDown(addr, BYTES_PER_PAGE);
+        const VAddr aligned_end = Common::AlignUp(addr + size, BYTES_PER_PAGE);
+        tracked_writes[++tracked_write_serial & (TrackedWriteRingSize - 1)] = {aligned_begin,
+                                                                               aligned_end};
         const size_t first = addr >> HIGHER_PAGE_BITS;
         const size_t last = (std::min<size_t>)((addr + size - 1) >> HIGHER_PAGE_BITS, NUM_HIGH_PAGES - 1);
         for (size_t page = first; page <= last; ++page) {
@@ -611,7 +614,7 @@ private:
     u64 external_cpu_dirty_serial{1};
     u64 tracked_write_serial{0};
     u64 gpu_dirty_serial{1};
-    static constexpr size_t TrackedWriteRingSize = 64;
+    static constexpr size_t TrackedWriteRingSize = 128;
     struct TrackedWrite {
         VAddr begin{};
         VAddr end{};

@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <concepts>
 #include <cstddef>
 #include <cstdlib>
@@ -97,6 +98,10 @@ public:
                                    RecentMask);
     }
 
+    [[nodiscard]] static constexpr u64 PageBloomBit(u64 page) noexcept {
+        return u64{1} << ((page * 0x9e3779b97f4a7c15ULL) >> 58);
+    }
+
     void ClearRecent() noexcept {
         if (recent_populated == 0) {
             return;
@@ -110,6 +115,8 @@ public:
         recent_populated = 0;
         recent_min_addr = ~u64{0};
         recent_max_addr = 0;
+        recent_page_bloom = 0;
+        recent_active_mask.fill(0);
     }
 
     void InvalidateRecentRange(u64 write_begin, u64 write_end) noexcept {
@@ -117,11 +124,29 @@ public:
             write_begin >= recent_max_addr) [[likely]] {
             return;
         }
+        const u64 first_page = write_begin >> 12;
+        const u64 last_page = (write_end - 1) >> 12;
+        if (last_page - first_page < 16) [[likely]] {
+            u64 bloom = 0;
+            for (u64 p = first_page; p <= last_page; ++p) {
+                bloom |= PageBloomBit(p);
+            }
+            if ((recent_page_bloom & bloom) == 0) [[likely]] {
+                return;
+            }
+        }
         const u32 gen = recent_gen;
-        for (auto& entry : recent) {
-            if (entry.gen == gen && write_begin < entry.device_addr + entry.size &&
-                entry.device_addr < write_end) {
-                entry.gen = 0;
+        for (size_t w = 0; w < recent_active_mask.size(); ++w) {
+            u64 bits = recent_active_mask[w];
+            while (bits != 0) {
+                const u32 b = static_cast<u32>(std::countr_zero(bits));
+                bits &= bits - 1;
+                auto& entry = recent[(w << 6) | b];
+                if (entry.gen == gen && write_begin < entry.device_addr + entry.size &&
+                    entry.device_addr < write_end) {
+                    entry.gen = 0;
+                    recent_active_mask[w] &= ~(u64{1} << b);
+                }
             }
         }
     }
@@ -130,7 +155,8 @@ public:
         if (size == 0 || size > MaxBytes) {
             return;
         }
-        auto& entry = recent[RecentIndex(device_addr, size)];
+        const size_t idx = RecentIndex(device_addr, size);
+        auto& entry = recent[idx];
         if (entry.gen != recent_gen) {
             ++recent_populated;
         }
@@ -139,6 +165,10 @@ public:
         entry.device_addr = device_addr;
         entry.size = size;
         entry.gen = recent_gen;
+        recent_active_mask[idx >> 6] |= u64{1} << (idx & 63);
+        const u64 p0 = device_addr >> 12;
+        const u64 p1 = (device_addr + size - 1) >> 12;
+        recent_page_bloom |= PageBloomBit(p0) | PageBloomBit(p1);
         recent_min_addr = (std::min)(recent_min_addr, device_addr);
         recent_max_addr = (std::max)(recent_max_addr, device_addr + size);
     }
@@ -165,6 +195,8 @@ public:
     u32 recent_populated{};
     u64 recent_min_addr{~u64{0}};
     u64 recent_max_addr{0};
+    u64 recent_page_bloom{0};
+    std::array<u64, RecentSize / 64> recent_active_mask{};
     std::array<u8, MaxBytes> scratch{};
 };
 

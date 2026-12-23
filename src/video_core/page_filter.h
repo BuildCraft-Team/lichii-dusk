@@ -4,8 +4,10 @@
 #pragma once
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <memory>
+#include <utility>
 
 #include "common/common_types.h"
 
@@ -138,13 +140,23 @@ public:
         if (last >= NumPages) [[unlikely]] {
             return;
         }
+        const size_t cache_slot =
+            static_cast<size_t>(((first ^ (last * 0x9e3779b97f4a7c15ULL)) >> 0) & (RangeCacheSize - 1));
+        auto& cached = marked_ranges[cache_slot];
+        if (first >= cached.first && last <= cached.second) [[likely]] {
+            return;
+        }
         for (u64 page = first; page <= last;) {
             const u64 bit = page & 63;
             const u64 count = (std::min<u64>)(64 - bit, last - page + 1);
             const u64 mask = (count == 64 ? ~u64{0} : (u64{1} << count) - 1) << bit;
-            words[page >> 6] |= mask;
+            u64& w = words[page >> 6];
+            if ((w & mask) != mask) {
+                w |= mask;
+            }
             page += count;
         }
+        cached = {first, last};
     }
 
     [[nodiscard]] bool MarkAdded(u64 address, u64 size) noexcept {
@@ -191,8 +203,14 @@ private:
     static constexpr u64 PageBits = 12;
     static constexpr u64 NumWords = (u64{1} << (36 - PageBits)) / 64; // 2 MiB of bits
     static constexpr u64 NumPages = NumWords * 64;
+    static constexpr size_t RangeCacheSize = 16;
     std::unique_ptr<u64[]> words;
     u64 last_marked_page{~u64{0}};
+    std::array<std::pair<u64, u64>, RangeCacheSize> marked_ranges = [] {
+        std::array<std::pair<u64, u64>, RangeCacheSize> init{};
+        init.fill({~u64{0}, 0});
+        return init;
+    }();
 };
 
 } // namespace VideoCommon

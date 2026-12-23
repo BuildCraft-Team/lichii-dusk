@@ -3409,8 +3409,13 @@ void RasterizerVulkan::ZeroBuffersUnderClear() {
     // buffer made or synced there later reads the zeros too.
     if (const auto zero = std::exchange(pending_zero_clear, std::nullopt)) {
         accelerate_dma.BufferClear(zero->first, zero->second / sizeof(u32), 0);
-        zero_clear_bytes.resize(zero->second);
-        gpu_memory->WriteBlockUnsafe(zero->first, zero_clear_bytes.data(), zero->second);
+        // [LICHII-DUSK] Duskbloods only needs buffer clears over zeroed colour targets (as v4.6.1);
+        // mirroring multi-MiB zeros into guest RAM on every RT clear costs ~1 ms/frame on GPUBack.
+        constexpr u64 DuskbloodsProgramId = 0x0400D1D02399A000ULL;
+        if (Settings::GetCurrentProgramID() != DuskbloodsProgramId) {
+            zero_clear_bytes.resize(zero->second);
+            gpu_memory->WriteBlockUnsafe(zero->first, zero_clear_bytes.data(), zero->second);
+        }
     }
 }
 

@@ -5530,9 +5530,6 @@ bool BufferCache<P>::UploadModifiedMemory(Buffer& buffer, DAddr device_addr, u32
                                           bool track_shader_read) {
     // An upload over a clean word of the tracker (word_manager.h) finds and changes nothing:
     // walk only the dirty ones. Verify walks every word and checks the clean words.
-    if (track_shader_read) {
-        shader_read_pages.Mark(device_addr, size);
-    }
     const bool skip_clean = !Nx2Perf::Verify();
     const u64 ext_cpu_serial = memory_tracker.ExternalCpuDirtySerial();
     const u64 tracked_serial = memory_tracker.TrackedWriteSerial();
@@ -5543,10 +5540,14 @@ bool BufferCache<P>::UploadModifiedMemory(Buffer& buffer, DAddr device_addr, u32
     if (skip_clean && cu_memo.size != 0 && cu_memo.creation_id == creation_id &&
         device_addr >= cu_memo.device_addr &&
         device_addr + size <= cu_memo.device_addr + cu_memo.size &&
+        (!track_shader_read || cu_memo.shader_read) &&
         memory_tracker.CleanSince(cu_memo.ext_cpu_serial, cu_memo.tracked_write_serial,
                                   device_addr, size)) [[likely]] {
         cu_memo.tracked_write_serial = tracked_serial;
         return true;
+    }
+    if (track_shader_read) {
+        shader_read_pages.Mark(device_addr, size);
     }
     if (Nx2Perf::Verify()) {
         static std::atomic<u32> logged{};
@@ -5620,18 +5621,17 @@ bool BufferCache<P>::UploadModifiedMemory(Buffer& buffer, DAddr device_addr, u32
         if (total_size_bytes == 0) {
             if (skip_clean && memory_tracker.ExternalCpuDirtySerial() == ext_cpu_serial &&
                 memory_tracker.TrackedWriteSerial() == tracked_serial) {
-                cu_memo = {ext_cpu_serial, tracked_serial, creation_id, device_addr, size};
+                cu_memo = {ext_cpu_serial, tracked_serial, creation_id, device_addr, size,
+                           track_shader_read};
             }
             return true;
-        }
-        if (track_shader_read) {
-            shader_read_pages.Mark(device_addr, size);
         }
         const std::span<BufferCopy> copies_span(upload_copies.data(), upload_copies.size());
         UploadMemory(buffer, total_size_bytes, largest_copy, copies_span);
         if (skip_clean && memory_tracker.ExternalCpuDirtySerial() == ext_cpu_serial &&
             memory_tracker.TrackedWriteSerial() == tracked_serial) {
-            cu_memo = {ext_cpu_serial, tracked_serial, creation_id, device_addr, size};
+            cu_memo = {ext_cpu_serial, tracked_serial, creation_id, device_addr, size,
+                       track_shader_read};
         }
         // Mapped uploads carry their own barriers (or run in the upload command buffer, which
         // ends with one); another barrier here only ended the render pass (~50 times a frame in

@@ -1484,6 +1484,7 @@ private:
         u64 creation_id{};
         DAddr device_addr{};
         u32 size{};
+        bool shader_read{};
     };
     std::array<CleanUploadMemo, 1024> clean_upload_memos{};
     /// Small 8-slot GPU page -> (device page, host ptr) cache for SSBO descriptor reads.
