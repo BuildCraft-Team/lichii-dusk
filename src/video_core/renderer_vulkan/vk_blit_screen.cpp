@@ -56,6 +56,13 @@ void BlitScreen::SetWindowAdaptPass(const Device& device) {
         return;
     }
 
+    if (area_downscale) {
+        // [LICHII-DUSK] 7c36178f0: Scaled frame larger than window (2x in 1080p/1440p) is
+        // area-sampled to prevent shimmer on RX 9070 XT.
+        window_adapt = MakeArea(device, swapchain_view_format);
+        return;
+    }
+
     switch (scaling_filter) {
     case Settings::ScalingFilter::NearestNeighbor:
         window_adapt = MakeNearestNeighbor(device, swapchain_view_format);
@@ -127,7 +134,15 @@ void BlitScreen::DrawToFrame(const Device& device, RasterizerVulkan& rasterizer,
     bool resource_update_required = false;
     bool presentation_recreate_required = false;
 
-    if (!window_adapt || scaling_filter != filters.get_scaling_filter()) {
+    const auto& resolution = Settings::values.resolution_info;
+    const bool downscale =
+        std::ranges::any_of(framebuffers, [&](const Tegra::FramebufferConfig& fb) {
+            return resolution.ScaleUp(fb.width) > layout.screen.GetWidth() ||
+                   resolution.ScaleUp(fb.height) > layout.screen.GetHeight();
+        });
+    if (!window_adapt || scaling_filter != filters.get_scaling_filter() ||
+        area_downscale != downscale) {
+        area_downscale = downscale;
         resource_update_required = true;
     }
 

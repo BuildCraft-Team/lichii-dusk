@@ -486,10 +486,13 @@ void SetupDenormControl(const Profile& profile, const IR::Program& program, Emit
 
 void SetupSignedNanCapabilities(const Profile& profile, const IR::Program& program,
                                 EmitContext& ctx, Id main_func) {
-    if (profile.has_broken_fp16_float_controls && program.info.uses_fp16) {
+    // [LICHII-DUSK] eb4fb40e1: native Switch 2 programs keep fp32/fp64 SignedZeroInfNanPreserve
+    // even on drivers with broken fp16 float controls so min/max clamps against 1/0 don't produce NaN.
+    const bool skip_fp16 = profile.has_broken_fp16_float_controls && program.info.uses_fp16;
+    if (skip_fp16 && !program.is_native) {
         return;
     }
-    if (program.info.uses_fp16 && profile.support_fp16_signed_zero_nan_preserve) {
+    if (!skip_fp16 && program.info.uses_fp16 && profile.support_fp16_signed_zero_nan_preserve) {
         ctx.AddCapability(spv::Capability::SignedZeroInfNanPreserve);
         ctx.AddExecutionMode(main_func, spv::ExecutionMode::SignedZeroInfNanPreserve, 16U);
     }

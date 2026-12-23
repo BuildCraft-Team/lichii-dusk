@@ -150,6 +150,14 @@ Scheduler::Scheduler(const Device& device_, StateTracker& state_tracker_)
                 .pipelineStatistics = 0,
             });
             trace_submissions.resize(TraceMaxSubmissions);
+            split_query_pool = device.GetLogical().CreateQueryPool({
+                .sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO,
+                .pNext = nullptr,
+                .flags = 0,
+                .queryType = VK_QUERY_TYPE_TIMESTAMP,
+                .queryCount = SplitFrames * 3,
+                .pipelineStatistics = 0,
+            });
             if (Common::DkbFrameTrace::Enabled()) {
                 trace_work_pool = device.GetLogical().CreateQueryPool({
                     .sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO,
@@ -573,10 +581,95 @@ void Scheduler::BeginRenderPassImpl(const Framebuffer* framebuffer, VkRenderPass
         }
         cmdbuf.BeginRenderPass(renderpass_bi, VK_SUBPASS_CONTENTS_INLINE);
     });
-    num_renderpass_images = framebuffer->NumImages();
-    renderpass_images = framebuffer->Images();
-    renderpass_image_ranges = framebuffer->ImageRanges();
+    u8 aspect_mask = 0;
+    const u32 num_imgs = framebuffer->NumImages();
+    const auto& img_ranges = framebuffer->ImageRanges();
+    for (u32 i = 0; i < num_imgs; ++i) {
+        if ((img_ranges[i].aspectMask & VK_IMAGE_ASPECT_COLOR_BIT) != 0) {
+            aspect_mask |= 1u;
+        }
+        if ((img_ranges[i].aspectMask & (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT)) !=
+            0) {
+            aspect_mask |= 2u;
+        }
+    }
+    renderpass_aspect_mask = aspect_mask;
     framebuffer->MarkResolveShadowsUpToDate();
+}
+
+void Scheduler::MarkGpu(GpuMark mark) {
+    if (!split_query_pool) {
+        return;
+    }
+    RecordWithUploadBuffer([this, mark](vk::CommandBuffer cmdbuf, vk::CommandBuffer upload_cmdbuf) {
+        const u32 slot = static_cast<u32>(split_frame % SplitFrames);
+        if (split_slot_frame[slot] != split_frame) {
+            split_slot_frame[slot] = split_frame;
+            split_slot_marks[slot] = 0;
+        }
+        const u32 index = static_cast<u32>(mark);
+        const u32 query = slot * 3 + index;
+        upload_cmdbuf.ResetQueryPool(*split_query_pool, query, 1);
+        cmdbuf.WriteTimestamp(VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, *split_query_pool, query);
+        split_slot_marks[slot] |= static_cast<u8>(1u << index);
+        if (mark == GpuMark::Present) {
+            if (split_frame >= 4) {
+                ReadGpuSplit(split_frame - 4);
+            }
+            ++split_frame;
+        }
+    });
+}
+
+void Scheduler::ReadGpuSplit(u64 frame) {
+    const u32 slot = static_cast<u32>(frame % SplitFrames);
+    const u32 previous = static_cast<u32>((frame + SplitFrames - 1) % SplitFrames);
+    if (frame == 0 || split_slot_frame[slot] != frame || split_slot_marks[slot] != 7 ||
+        split_slot_frame[previous] != frame - 1 || (split_slot_marks[previous] & 4) == 0) {
+        return;
+    }
+    struct Result {
+        u64 timestamp;
+        u64 available;
+    };
+    std::array<Result, 3> results{};
+    Result previous_present{};
+    const auto flags = VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WITH_AVAILABILITY_BIT;
+    if (device.GetLogical().GetQueryResults(*split_query_pool, slot * 3, 3, sizeof(results),
+                                            results.data(), sizeof(Result), flags) != VK_SUCCESS ||
+        device.GetLogical().GetQueryResults(*split_query_pool, previous * 3 + 2, 1,
+                                            sizeof(previous_present), &previous_present,
+                                            sizeof(Result), flags) != VK_SUCCESS) {
+        return;
+    }
+    if (!results[0].available || !results[1].available || !results[2].available ||
+        !previous_present.available) {
+        return;
+    }
+    const auto ms = [this](u64 begin, u64 end) {
+        return static_cast<double>(
+                   Common::DkbFrameTrace::TimestampDelta(begin, end, trace_timestamp_bits)) *
+               trace_timestamp_period / 1e6;
+    };
+    const double upscale = ms(results[0].timestamp, results[1].timestamp);
+    std::scoped_lock lock{split_mutex};
+    ++split_totals.frames;
+    split_totals.pre_ms += ms(previous_present.timestamp, results[0].timestamp);
+    split_totals.upscale_ms += upscale;
+    split_totals.post_ms += ms(results[1].timestamp, results[2].timestamp);
+    split_totals.upscale_max_ms = (std::max)(split_totals.upscale_max_ms, upscale);
+}
+
+Scheduler::GpuSplit Scheduler::TakeGpuSplit() {
+    std::scoped_lock lock{split_mutex};
+    GpuSplit result = std::exchange(split_totals, GpuSplit{});
+    if (result.frames != 0) {
+        const double frames = static_cast<double>(result.frames);
+        result.pre_ms /= frames;
+        result.upscale_ms /= frames;
+        result.post_ms /= frames;
+    }
+    return result;
 }
 
 void Scheduler::RealizeDeferredClear() {
@@ -1472,66 +1565,49 @@ void Scheduler::EndRenderPass()
             query_cache->NotifySegment(false);
         }
 
-        Record([this, render_area = state.render_area, num_images = num_renderpass_images,
-                       images = renderpass_images,
-                       ranges = renderpass_image_ranges,
-                       has_stores = has_rp_stores,
-                       has_transform_feedback =
-                           render_pass_used_xfb && device.IsExtTransformFeedbackSupported()](
-                          vk::CommandBuffer cmdbuf) {
-            std::array<VkImageMemoryBarrier, 9> barriers;
-            for (size_t i = 0; i < num_images; ++i) {
-                const VkImageSubresourceRange& range = ranges[i];
-                const bool is_color = (range.aspectMask & VK_IMAGE_ASPECT_COLOR_BIT) != 0;
-                const bool is_depth_stencil = (range.aspectMask
-                                              & (VK_IMAGE_ASPECT_DEPTH_BIT
-                                                 | VK_IMAGE_ASPECT_STENCIL_BIT)) !=0;
-
-                VkAccessFlags src_access = 0;
-
-                if (is_color)
-                    src_access |= VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
-                else if (is_depth_stencil)
-                    src_access |= VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
-                else
-                    src_access |= VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT
-                                  | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
-
-                barriers[i] = VkImageMemoryBarrier{
-                        .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
-                        .pNext = nullptr,
-                        .srcAccessMask = src_access,
-                        .dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT
-                                         | VK_ACCESS_COLOR_ATTACHMENT_READ_BIT
-                                         | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT
-                                         | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT
-                                         | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
-                        .oldLayout = VK_IMAGE_LAYOUT_GENERAL,
-                        .newLayout = VK_IMAGE_LAYOUT_GENERAL,
-                        .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-                        .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-                        .image = images[i],
-                        .subresourceRange = range,
-                };
-            }
+        const u8 aspect_mask = renderpass_aspect_mask;
+        Record([this, render_area = state.render_area, aspect_mask, has_stores = has_rp_stores,
+                has_transform_feedback =
+                    render_pass_used_xfb && device.IsExtTransformFeedbackSupported()](
+                   vk::CommandBuffer cmdbuf) {
             TracePassEnd(cmdbuf, render_area);
             cmdbuf.EndRenderPass();
-            cmdbuf.PipelineBarrier(VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT |
-                                   VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, vk::PIPELINE_STAGE_GRAPHICS_COMPUTE,
-                                   0, nullptr, nullptr, vk::Span(barriers.data(), num_images));
-            if (has_stores) {
-                static constexpr VkMemoryBarrier RP_STORE_BARRIER{
+            // [LICHII-DUSK] 4b8707e4b: All render-pass attachments stay in VK_IMAGE_LAYOUT_GENERAL
+            // across passes, so a single global VkMemoryBarrier replaces 1..9 per-image barriers
+            // AND folds render-pass storage writes into the same barrier (huge win on AMD RDNA 4).
+            if (aspect_mask != 0 || has_stores) {
+                VkPipelineStageFlags src_stages = 0;
+                VkAccessFlags src_access = 0;
+                if ((aspect_mask & 1u) != 0) {
+                    src_stages |= VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+                    src_access |= VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+                }
+                if ((aspect_mask & 2u) != 0) {
+                    src_stages |= VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT |
+                                  VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
+                    src_access |= VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+                }
+                VkPipelineStageFlags dst_stages = vk::PIPELINE_STAGE_GRAPHICS_COMPUTE;
+                VkAccessFlags dst_access = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT |
+                                           VK_ACCESS_COLOR_ATTACHMENT_READ_BIT |
+                                           VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT |
+                                           VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT |
+                                           VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+                if (has_stores) {
+                    src_stages |= VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT;
+                    src_access |= VK_ACCESS_SHADER_WRITE_BIT;
+                    dst_stages = vk::PIPELINE_STAGE_GRAPHICS_COMPUTE_TRANSFER;
+                    dst_access |= VK_ACCESS_UNIFORM_READ_BIT | VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT |
+                                  VK_ACCESS_INDEX_READ_BIT | VK_ACCESS_INDIRECT_COMMAND_READ_BIT |
+                                  VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+                }
+                const VkMemoryBarrier barrier{
                     .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
                     .pNext = nullptr,
-                    .srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT,
-                    .dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT |
-                                     VK_ACCESS_UNIFORM_READ_BIT | VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT |
-                                     VK_ACCESS_INDEX_READ_BIT | VK_ACCESS_INDIRECT_COMMAND_READ_BIT |
-                                     VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT,
+                    .srcAccessMask = src_access,
+                    .dstAccessMask = dst_access,
                 };
-                cmdbuf.PipelineBarrier(VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT,
-                                       vk::PIPELINE_STAGE_GRAPHICS_COMPUTE_TRANSFER, 0,
-                                       RP_STORE_BARRIER);
+                cmdbuf.PipelineBarrier(src_stages, dst_stages, 0, barrier);
             }
             if (has_transform_feedback) {
                 static constexpr VkMemoryBarrier XFB_OUTPUT_BARRIER{
@@ -1547,7 +1623,7 @@ void Scheduler::EndRenderPass()
         });
 
         state.renderpass = VkRenderPass{};
-        num_renderpass_images = 0;
+        renderpass_aspect_mask = 0;
         render_pass_used_xfb = false;
     }
 

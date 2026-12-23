@@ -1707,44 +1707,158 @@ bool KeplerCompute::ScaleDlssRenderRegion(GPUVAddr constants,
         result.addr_lower = static_cast<u32>(tic.Address());
         return result;
     };
-    // Without this evaluation's jitter or usable motion vectors (a rejected pass clears them), the
-    // region is still scaled, without history, rather than leaving the network's output.
-    const bool use_history = jitter && motion && width <= motion->Width() &&
-                             height <= motion->Height();
-    // A depth too small for the region is left out; history still runs (on the stand-in).
-    const bool depth_fits = depth && width <= depth->Width() && height <= depth->Height();
-    Fermi2D::Surface motion_surface{};
-    if (use_history) {
-        motion_surface = surface(*motion);
-        motion_surface.format = Tegra::RenderTargetFormat::R16G16_FLOAT;
+    // [LICHII-DUSK] 6a9935e3a: The Duskbloods uses output pass jitter (+0x38c/+0x388), tracked
+    // drawn velocity & depth render targets (EDEN_NX2_DUSK_INPUTS=draw), siko motion scale
+    // (-h/w, -1), and fills the +0x350/+0x330 RGBA16F history images when the output pass is skipped.
+    static const bool output_jitter = [] {
+        const char* const value = std::getenv("EDEN_NX2_DUSK_JITTER");
+        return !(value && std::string_view{value} == "prepass");
+    }();
+    static const bool siko_motion = [] {
+        const char* const value = std::getenv("EDEN_NX2_DUSK_MV");
+        return !(value && std::string_view{value} == "upstream");
+    }();
+    const std::array<f32, 2> pass_jitter{
+        std::bit_cast<f32>(memory_manager.Read<u32>(constants + 0x38c)),
+        std::bit_cast<f32>(memory_manager.Read<u32>(constants + 0x388))};
+    const bool pass_jitter_valid = std::isfinite(pass_jitter[0]) && std::isfinite(pass_jitter[1]) &&
+                                   std::abs(pass_jitter[0]) <= 1.0f &&
+                                   std::abs(pass_jitter[1]) <= 1.0f;
+    std::optional<std::array<f32, 2>> used_jitter;
+    if (output_jitter && pass_jitter_valid) {
+        used_jitter = pass_jitter;
+    } else if (jitter) {
+        used_jitter = jitter->offset;
     }
-    // Measured: the vectors at cb0+0x290 are in output pixels and point to the previous position
-    // (prev = cur + mv); the raw cb0+0x284 buffer has the opposite sign (the prepass scales it by -1080).
-    const std::array<f32, 2> motion_scale =
-        use_history ? std::array{1.0f / static_cast<f32>(output->Width()),
-                                 1.0f / static_cast<f32>(output->Height())}
-                    : std::array{0.0f, 0.0f};
-    const auto upscale = [&](bool history, const Texture::TICEntry* upscale_depth) {
+    static u32 jitter_logged{};
+    if (jitter_logged < 4) {
+        ++jitter_logged;
+        LOG_INFO(HW_GPU, "Duskbloods jitter: prepass {} output {:.4f},{:.4f}{} using {}",
+                 jitter ? fmt::format("{:.4f},{:.4f}", jitter->offset[0], jitter->offset[1])
+                        : std::string{"none"},
+                 pass_jitter[0], pass_jitter[1], pass_jitter_valid ? "" : " (invalid)",
+                 !used_jitter                        ? "none"
+                 : output_jitter && pass_jitter_valid ? "output"
+                                                      : "prepass");
+    }
+    static const bool draw_inputs = [] {
+        const char* const value = std::getenv("EDEN_NX2_DUSK_INPUTS");
+        return !(value && std::string_view{value} == "prepass");
+    }();
+    const auto tracked = draw_inputs ? rasterizer->TakeDuskDrawTargets() : std::nullopt;
+    const bool tracked_valid = tracked && tracked->depth != 0 &&
+                               tracked->velocity.width == input->Width() &&
+                               tracked->velocity.height == input->Height();
+    const bool prepass_history =
+        used_jitter && motion && width <= motion->Width() && height <= motion->Height();
+    const bool depth_fits = depth && width <= depth->Width() && height <= depth->Height();
+    const f32 motion_x =
+        siko_motion ? -static_cast<f32>(height) / static_cast<f32>(width) : -1.0f;
+    const auto upscale = [&](bool from_draws, bool allow_history, bool allow_depth) {
+        const bool use_history =
+            allow_history && (from_draws ? used_jitter.has_value() : prepass_history);
+        Fermi2D::Surface motion_surface{};
+        if (use_history && from_draws) {
+            motion_surface = tracked->velocity;
+        } else if (use_history) {
+            motion_surface = surface(*motion);
+            motion_surface.format = Tegra::RenderTargetFormat::R16G16_FLOAT;
+        }
+        const std::array<f32, 2> motion_scale =
+            use_history
+                ? (from_draws ? std::array{motion_x, -1.0f}
+                              : std::array{1.0f / static_cast<f32>(output->Width()),
+                                           1.0f / static_cast<f32>(output->Height())})
+                : std::array{0.0f, 0.0f};
+        static u32 last_source = ~0U;
+        static u32 sources_logged{};
+        constexpr std::array<const char*, 3> source_names{"none", "draw", "prepass"};
+        const u32 source_index = !use_history ? 0U : from_draws ? 1U : 2U;
+        const char* const source = source_names[source_index];
+        if (source_index != last_source && sources_logged < 4) {
+            last_source = source_index;
+            ++sources_logged;
+            LOG_INFO(HW_GPU,
+                     "Duskbloods inputs: using {} (EDEN_NX2_DUSK_INPUTS={}); tracked: velocity {}, "
+                     "depth {}; render {}x{}, output {}x{}, motion scale {:.4f},{:.4f}",
+                     source, draw_inputs ? "draw" : "prepass",
+                     tracked ? fmt::format("{:#x} {}x{} R16G16_FLOAT", tracked->velocity.Address(),
+                                           tracked->velocity.width, tracked->velocity.height)
+                             : std::string{"none"},
+                     tracked && tracked->depth
+                         ? fmt::format("{:#x} {}x{} depth format {:#x}", tracked->depth,
+                                       tracked->depth_width, tracked->depth_height,
+                                       tracked->depth_format)
+                         : std::string{"none"},
+                     width, height, output->Width(), output->Height(), motion_scale[0],
+                     motion_scale[1]);
+        }
         return rasterizer->AccelerateTemporalUpscale(
-            surface(*input), surface(*output), history ? motion_surface : Fermi2D::Surface{},
-            upscale_depth, jitter ? jitter->offset : std::array{0.0f, 0.0f},
-            history ? motion_scale : std::array{0.0f, 0.0f}, history, std::array{width, height});
+            surface(*input), surface(*output), motion_surface,
+            use_history && !from_draws && allow_depth && depth_fits ? &*depth : nullptr,
+            used_jitter.value_or(std::array{0.0f, 0.0f}), motion_scale, use_history,
+            std::array{width, height}, use_history && from_draws && allow_depth);
     };
-    // Each refusal drops one input: the depth (it can be refused after it was prepared), then the
-    // history, which leaves the spatial draw the region always had.
-    bool done = use_history && depth_fits && upscale(true, &*depth);
-    if (!done && use_history) {
-        done = upscale(true, nullptr);
+    bool done = false;
+    if (tracked_valid) {
+        done = upscale(true, true, true);
+        if (!done) {
+            rasterizer->DropDuskDrawTargets();
+            static u32 declines{};
+            if (declines++ < 4) {
+                LOG_WARNING(HW_GPU, "Duskbloods: upscale declined the drawn velocity/depth; "
+                                    "using the prepass inputs");
+            }
+        }
+    }
+    if (!done && prepass_history && depth_fits) {
+        done = upscale(false, true, true);
+    }
+    if (!done && prepass_history) {
+        done = upscale(false, true, false);
     }
     if (!done) {
-        done = upscale(false, nullptr);
+        done = upscale(false, false, false);
+    }
+    if (done) {
+        // The output pass also fills the RGBA16F images at +0x350 and +0x330 (read by the
+        // reflections and the next frame); it is skipped, so fill them with the result.
+        const Fermi2D::Config copy{
+            .operation = Fermi2D::Operation::SrcCopy,
+            .filter = Fermi2D::Filter::Point,
+            .must_accelerate = true,
+            .dst_x0 = 0,
+            .dst_y0 = 0,
+            .dst_x1 = static_cast<s32>(output->Width()),
+            .dst_y1 = static_cast<s32>(output->Height()),
+            .src_x0 = 0,
+            .src_y0 = 0,
+            .src_x1 = static_cast<s32>(output->Width()),
+            .src_y1 = static_cast<s32>(output->Height()),
+        };
+        for (const u32 offset : {0x350U, 0x330U}) {
+            const auto history = ConstBuffer0Image(offset);
+            if (!history || history->format != Texture::TextureFormat::R16G16B16A16 ||
+                history->r_type != Texture::ComponentType::FLOAT || history->Address() == 0 ||
+                !history->IsBlockLinear() || history->Address() == output->Address() ||
+                history->Address() == input->Address() || history->Width() != output->Width() ||
+                history->Height() != output->Height()) {
+                continue;
+            }
+            auto destination = surface(*history);
+            destination.format = Tegra::RenderTargetFormat::R16G16B16A16_FLOAT;
+            (void)rasterizer->AccelerateSurfaceCopy(surface(*output), destination, copy);
+        }
     }
     static u32 last_width{};
+    static u32 region_logged{};
     if (width != last_width) {
         last_width = width;
-        LOG_INFO(HW_GPU, "DLSS replacement: {} region {}x{} of {}x{} to {}x{}",
-                 done ? "scaled" : "could not scale", width, height, input->Width(),
-                 input->Height(), output->Width(), output->Height());
+        if (region_logged++ < 8) {
+            LOG_INFO(HW_GPU, "DLSS replacement: {} region {}x{} of {}x{} to {}x{}",
+                     done ? "scaled" : "could not scale", width, height, input->Width(),
+                     input->Height(), output->Width(), output->Height());
+        }
     }
     return done;
 }

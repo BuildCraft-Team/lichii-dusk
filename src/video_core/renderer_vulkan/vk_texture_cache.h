@@ -354,7 +354,8 @@ public:
     bool UpscaleWithFsr3(Framebuffer* dst_framebuffer, ImageView& input_color,
                          ImageView& motion_vectors, ImageView& depth,
                          std::array<u32, 2> render_size, std::array<f32, 2> jitter,
-                         std::array<f32, 2> motion_scale, bool preserve_native);
+                         std::array<f32, 2> motion_scale, bool preserve_native,
+                         std::array<u32, 2> max_render_size);
     std::unique_ptr<Fsr3Upscaler> fsr3_upscaler;
     bool fsr3_unsupported{};
     /// The backend that last drew a DLSS replacement and why, so each change is logged once.
@@ -371,6 +372,7 @@ public:
     /// The game DLSS network's health check (ProbeGameDlssOutput), created on first use.
     std::unique_ptr<DlssNetworkProbe> dlss_network_probe;
     std::optional<std::chrono::steady_clock::time_point> fsr3_last_evaluation;
+    f32 upscale_interval_ms = 1000.0f / 30.0f;
     /// The Duskbloods' motion vectors and depth, kept for frame generation (FrameGenGameInputs).
     FrameGenGameInputs frame_gen_inputs;
     /// Copies an evaluation's motion vectors and depth (render_size of them) into

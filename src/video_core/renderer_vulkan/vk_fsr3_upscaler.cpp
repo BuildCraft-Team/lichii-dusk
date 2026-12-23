@@ -482,6 +482,11 @@ void Fsr3Upscaler::CreateResources(VkExtent2D render_size, VkExtent2D upscale_si
 }
 
 void Fsr3Upscaler::Upscale(const Inputs& in) {
+    const VkExtent2D target_max =
+        (in.max_render_size.width != 0 && in.max_render_size.height != 0)
+            ? VkExtent2D{(std::max)(in.max_render_size.width, in.render_size.width),
+                         (std::max)(in.max_render_size.height, in.render_size.height)}
+            : in.render_size;
     const bool upscale_changed = !output.image || in.upscale_size.width != upscale_extent.width ||
                                  in.upscale_size.height != upscale_extent.height;
     const bool render_grew = in.render_size.width > max_render_extent.width ||
@@ -492,9 +497,9 @@ void Fsr3Upscaler::Upscale(const Inputs& in) {
         }
         const VkExtent2D alloc_render =
             upscale_changed
-                ? in.render_size
-                : VkExtent2D{(std::max)(max_render_extent.width, in.render_size.width),
-                             (std::max)(max_render_extent.height, in.render_size.height)};
+                ? target_max
+                : VkExtent2D{(std::max)(max_render_extent.width, target_max.width),
+                             (std::max)(max_render_extent.height, target_max.height)};
         CreateResources(alloc_render, in.upscale_size);
     }
     const bool first = first_execution;

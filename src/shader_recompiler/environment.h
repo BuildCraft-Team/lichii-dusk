@@ -146,6 +146,22 @@ public:
     /// Native compute local memory allocated at the top of its 24-bit address space.
     [[nodiscard]] virtual u32 LocalMemoryHighSize() { return 0; }
 
+    /// [LICHII-DUSK] Ampere native programs keep their call stack at the top of the 16 MiB local
+    /// memory window and grow it down beyond LocalMemorySize(). Ported from d3b2714e4 (v25 fold)
+    /// for The Duskbloods' native graphics shaders (and native compute shaders without QMD high
+    /// local memory).
+    static constexpr u32 LOCAL_WINDOW_BYTES = 0x1000000;
+    static constexpr u32 NATIVE_STACK_BYTES = 0x800;
+
+    [[nodiscard]] bool UsesNativeLocalStack() const {
+        return IsNativeProgram() && stage != Stage::Compute &&
+               Settings::GetCurrentProgramID() == 0x0400D1D02399A000ULL;
+    }
+
+    [[nodiscard]] u32 LocalArraySize() const {
+        return UsesNativeLocalStack() ? LocalMemorySize() + NATIVE_STACK_BYTES : LocalMemorySize();
+    }
+
     [[nodiscard]] virtual u32 SharedMemorySize() const = 0;
 
     [[nodiscard]] virtual std::array<u32, 3> WorkgroupSize() const = 0;

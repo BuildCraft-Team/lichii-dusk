@@ -194,7 +194,10 @@ public:
                                    const Tegra::Texture::TICEntry* depth,
                                    std::array<f32, 2> jitter,
                                    std::array<f32, 2> motion_scale, bool use_history,
-                                   std::optional<std::array<u32, 2>> render_region) override;
+                                   std::optional<std::array<u32, 2>> render_region,
+                                   bool depth_from_draws) override;
+    std::optional<DuskDrawTargets> TakeDuskDrawTargets() override;
+    void DropDuskDrawTargets() override;
     /// The game's motion vectors and depth kept for frame generation.
     [[nodiscard]] const FrameGenGameInputs& FrameGenInputs() const noexcept {
         return texture_cache_runtime.frame_gen_inputs;
@@ -830,6 +833,16 @@ private:
     u64 unlend_clear_candidates{};
     u64 unlent_frame_ticks{};
     float depth_bias_slope_scale = 1.0f;
+    void TrackDuskDrawTargets();
+    struct DuskTrackedTargets {
+        Tegra::Engines::Fermi2D::Surface velocity{}; ///< address 0: nothing tracked
+        bool has_depth{};
+        Tegra::Engines::Maxwell3D::Regs::Zeta zeta{};
+        Tegra::Engines::Maxwell3D::Regs::ZetaSize zeta_size{};
+        Tegra::Texture::MsaaMode msaa{};
+        bool fresh{}; ///< drawn since the last take
+        std::optional<std::chrono::steady_clock::time_point> last_taken;
+    } dusk_targets;
     std::array<u32, 2> unclipped_rt_extent{};
     VertexInputState recorded_vertex_input;
     bool vertex_input_recorded{};

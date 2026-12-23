@@ -336,9 +336,26 @@ public:
         const Tegra::Engines::Fermi2D::Surface& motion_vectors,
         const Tegra::Texture::TICEntry* depth, std::array<f32, 2> jitter,
         std::array<f32, 2> motion_scale, bool use_history = true,
-        std::optional<std::array<u32, 2>> render_region = std::nullopt) {
+        std::optional<std::array<u32, 2>> render_region = std::nullopt,
+        bool depth_from_draws = false) {
         return false;
     }
+
+    /// [LICHII-DUSK] The Duskbloods: its velocity render target (R16G16 float, at least 1280 wide)
+    /// and the depth target bound with it, as its draws left them (12e6b1b66 / 6a9935e3a).
+    struct DuskDrawTargets {
+        Tegra::Engines::Fermi2D::Surface velocity{};
+        GPUVAddr depth{}; ///< 0: no depth target was bound
+        u32 depth_width{};
+        u32 depth_height{};
+        u32 depth_format{}; ///< Tegra::DepthFormat
+    };
+
+    [[nodiscard]] virtual std::optional<DuskDrawTargets> TakeDuskDrawTargets() {
+        return std::nullopt;
+    }
+
+    virtual void DropDuskDrawTargets() {}
 
     /// Whether a game's own DLSS network can run here: its matrix multiplies are emulated with
     /// 32-wide shuffles, and its output must be checkable (ProbeGameDlssOutput).

@@ -121,6 +121,17 @@ public:
     void RequestGpuBusySample() {
         gpu_busy_marks.store(2, std::memory_order_relaxed);
     }
+    enum class GpuMark : u8 { UpscaleBegin = 0, UpscaleEnd = 1, Present = 2 };
+    struct GpuSplit {
+        double pre_ms{};
+        double upscale_ms{};
+        double upscale_max_ms{};
+        double post_ms{};
+        u64 frames{};
+    };
+    void MarkGpu(GpuMark mark);
+    [[nodiscard]] GpuSplit TakeGpuSplit();
+
     /// Host GPU busy time of the last sampled frame, nullopt when none was taken in 3 s.
     [[nodiscard]] std::optional<double> GpuBusyMs() const;
     void TraceGraphicsPipeline(const std::array<u64, 6>& hashes);
@@ -909,6 +920,16 @@ private:
     mutable std::mutex gpu_busy_mutex;
     std::optional<GpuBusySample> gpu_busy;
 
+    void ReadGpuSplit(u64 frame);
+
+    static constexpr u32 SplitFrames = 8;
+    vk::QueryPool split_query_pool;
+    u64 split_frame{};
+    std::array<u64, SplitFrames> split_slot_frame{};
+    std::array<u8, SplitFrames> split_slot_marks{};
+    std::mutex split_mutex;
+    GpuSplit split_totals;
+
     VideoCommon::QueryCacheBase<QueryCacheParams>* query_cache = nullptr;
 
     vk::CommandBuffer current_cmdbuf;
@@ -924,9 +945,7 @@ private:
     State state;
     u64 recording_epoch = 0;
 
-    u32 num_renderpass_images = 0;
-    std::array<VkImage, 9> renderpass_images{};
-    std::array<VkImageSubresourceRange, 9> renderpass_image_ranges{};
+    u8 renderpass_aspect_mask = 0;
 
     std::queue<std::unique_ptr<CommandChunk>> work_queue;
     std::vector<std::unique_ptr<CommandChunk>> chunk_reserve;
