@@ -27,6 +27,7 @@
 #include "shader_recompiler/frontend/ir/ir_emitter.h"
 #include "shader_recompiler/frontend/ir/value.h"
 #include "shader_recompiler/host_translate_info.h"
+#include "shader_recompiler/ir_opt/dominance.h"
 #include "shader_recompiler/ir_opt/passes.h"
 #include "shader_recompiler/storage_write_extent.h"
 
@@ -56,6 +57,9 @@ struct StorageInst {
     StorageBufferAddr storage_buffer;
     IR::Inst* inst;
     IR::Block* block;
+    /// The low word of the pointer the buffer's base was loaded as (indirect buffers), see
+    /// NativeCandidates::loaded_low
+    IR::Inst* loaded_low{};
 };
 
 /// Bias towards a certain range of constant buffers when looking for storage buffers
@@ -92,6 +96,11 @@ struct NativeCandidates {
     bool complete{};
     /// The access block the table holder search left phi inputs out for (see AllowsPhi)
     const IR::Block* pruned_at{};
+    /// Set when the address is built, through additions alone, from one pointer loaded from a
+    /// constant buffer pointer's memory: the low word of that loaded pointer.
+    IR::Inst* loaded_low{};
+    /// As complete, leaving out the phi inputs the access's conditions rule out (with loaded_low)
+    bool loaded_complete{};
 };
 
 /// A global access left for the backend to route among its own candidate buffers
@@ -162,6 +171,11 @@ struct StorageInfo {
     StorageBufferSet unbounded_writes;
     /// A store or atomic stayed global without a buffer: it may land in any written buffer
     bool untracked_writes{};
+    /// A multi-candidate global store or atomic could not bind all candidates and fell back to
+    /// route 0 (every bound storage buffer).
+    bool unrouted_writes{};
+    /// Set while loads through one loaded pointer are rebased (Environment::RebasesLoadedPointers)
+    const Dominance* dominance{};
 };
 
 /// Returns true when the instruction is a global memory instruction
@@ -1447,6 +1461,7 @@ NativeCandidates NativePointerCandidates(const IR::Inst* root, Environment& env,
     }
     scratch.edge_begin.push_back(static_cast<u32>(scratch.edges.size()));
 
+    const IR::Inst* direct_load{};
     if (!scratch.load_global64_nodes.empty()) {
         // Table loads whose pointer reaches the address from another iteration (a loop back edge)
         // or another lane (a shuffle): the access's conditions say nothing about their table
@@ -1631,6 +1646,9 @@ NativeCandidates NativePointerCandidates(const IR::Inst* root, Environment& env,
                     if (Common::IsAligned(pointer.offset, 8) &&
                         env.IsCbufStorageBufferPointer(pointer.index, pointer.offset)) {
                         add(pointer, via_phi || !holder_addr);
+                        if (!via_phi && holder_addr) {
+                            direct_load = inst;
+                        }
                     } else {
                         table_complete = false;
                     }
@@ -1664,52 +1682,155 @@ NativeCandidates NativePointerCandidates(const IR::Inst* root, Environment& env,
 
     // The pointer is in one input of an addition (the others are offsets), in every input of a phi
     // or select. A greatest fixed point: a phi reached again through a loop is complete when the
-    // values entering the loop are.
+    // values entering the loop are. With `prune`, phi inputs the access's conditions rule out are
+    // left out.
     const size_t n{scratch.pending.size()};
-    scratch.complete.assign(n, 1);
-    for (bool changed{true}; changed;) {
-        changed = false;
-        for (size_t idx = n; idx-- > 0;) {
-            const IR::Inst* const inst{scratch.pending[idx]};
-            const u32 begin{scratch.edge_begin[idx]};
-            const u32 end{scratch.edge_begin[idx + 1]};
-            u8 value{};
-            switch (inst->GetOpcode()) {
-            case IR::Opcode::IAdd32:
-                for (u32 e = begin; e < end; ++e) {
-                    if (scratch.complete[scratch.edges[e]]) {
-                        value = 1;
-                        break;
-                    }
-                }
-                break;
-            case IR::Opcode::Phi:
-            case IR::Opcode::SelectU32:
-            case IR::Opcode::ShuffleIndex:
-            case IR::Opcode::CompositeExtractU32x2:
-                if (scratch.has_immediate_arg[idx]) {
-                    value = 0;
-                } else {
-                    value = 1;
+    const auto completeness = [&](bool prune) {
+        scratch.complete.assign(n, 1);
+        for (bool changed{true}; changed;) {
+            changed = false;
+            for (size_t idx = n; idx-- > 0;) {
+                const IR::Inst* const inst{scratch.pending[idx]};
+                const u32 begin{scratch.edge_begin[idx]};
+                const u32 end{scratch.edge_begin[idx + 1]};
+                u8 value{};
+                switch (inst->GetOpcode()) {
+                case IR::Opcode::IAdd32:
                     for (u32 e = begin; e < end; ++e) {
-                        if (!scratch.complete[scratch.edges[e]]) {
-                            value = 0;
+                        if (scratch.complete[scratch.edges[e]]) {
+                            value = 1;
                             break;
                         }
                     }
+                    break;
+                case IR::Opcode::Phi:
+                    if (!prune) {
+                        if (scratch.has_immediate_arg[idx]) {
+                            value = 0;
+                        } else {
+                            value = 1;
+                            for (u32 e = begin; e < end; ++e) {
+                                if (!scratch.complete[scratch.edges[e]]) {
+                                    value = 0;
+                                    break;
+                                }
+                            }
+                        }
+                    } else {
+                        value = 1;
+                        for (size_t arg = 0; arg < inst->NumArgs(); ++arg) {
+                            if (!conditions.AllowsPhi(inst, arg)) {
+                                continue;
+                            }
+                            const IR::Value arg_val{inst->Arg(arg)};
+                            if (arg_val.IsImmediate()) {
+                                value = 0;
+                                break;
+                            }
+                            const auto it = scratch.node_index.find(arg_val.InstRecursive());
+                            if (it == scratch.node_index.end() || !scratch.complete[it->second]) {
+                                value = 0;
+                                break;
+                            }
+                        }
+                    }
+                    break;
+                case IR::Opcode::SelectU32:
+                case IR::Opcode::ShuffleIndex:
+                case IR::Opcode::CompositeExtractU32x2:
+                    if (scratch.has_immediate_arg[idx]) {
+                        value = 0;
+                    } else {
+                        value = 1;
+                        for (u32 e = begin; e < end; ++e) {
+                            if (!scratch.complete[scratch.edges[e]]) {
+                                value = 0;
+                                break;
+                            }
+                        }
+                    }
+                    break;
+                default:
+                    value = scratch.sources[idx] == 2 ? u8{1} : u8{0};
+                    break;
+                }
+                if (value != scratch.complete[idx]) {
+                    scratch.complete[idx] = value;
+                    changed = true;
+                }
+            }
+        }
+        return scratch.complete[0] != 0;
+    };
+    result.complete = completeness(false);
+    if (scratch.load_global64_nodes.size() == 1 && direct_load && !result.pruned_at) {
+        // [LICHII-DUSK] b128e8cf8: The loaded pointer's low word reaches the address through
+        // additions, phis that carry it unchanged around a loop, and phis whose other inputs the
+        // access's conditions rule out (offsets may come through any phi). CollectStorageBuffers
+        // checks it dominates the access.
+        small_vector<const IR::Inst*, 16> adds{scratch.pending[0]};
+        std::unordered_set<const IR::Inst*> added;
+        small_vector<const IR::Inst*, 2> low_words;
+        bool pruned{};
+        while (!adds.empty()) {
+            const IR::Inst* const inst{adds.back()};
+            adds.pop_back();
+            if (!added.insert(inst).second) {
+                continue;
+            }
+            switch (inst->GetOpcode()) {
+            case IR::Opcode::IAdd32:
+                for (size_t arg = 0; arg < 2; ++arg) {
+                    if (!inst->Arg(arg).IsImmediate()) {
+                        adds.push_back(inst->Arg(arg).InstRecursive());
+                    }
+                }
+                break;
+            case IR::Opcode::Phi: {
+                const IR::Inst* input{};
+                for (size_t arg = 0; arg < inst->NumArgs(); ++arg) {
+                    if (!conditions.AllowsPhi(inst, arg)) {
+                        pruned = true;
+                        continue;
+                    }
+                    const IR::Value value{inst->Arg(arg)};
+                    if (!value.IsImmediate() && value.InstRecursive() == inst) {
+                        continue;
+                    }
+                    if (value.IsImmediate() || (input && input != value.InstRecursive())) {
+                        // A phi of other values: an offset, or several pointers
+                        input = nullptr;
+                        break;
+                    }
+                    input = value.InstRecursive();
+                }
+                if (input) {
+                    adds.push_back(input);
+                }
+                break;
+            }
+            case IR::Opcode::CompositeExtractU32x2:
+                if (inst->Arg(1).IsImmediate() && inst->Arg(1).U32() == 0 &&
+                    !inst->Arg(0).IsImmediate() &&
+                    inst->Arg(0).InstRecursive()->GetOpcode() == IR::Opcode::LoadGlobal64) {
+                    low_words.push_back(inst);
                 }
                 break;
             default:
-                value = scratch.sources[idx] == 2 ? u8{1} : u8{0};
                 break;
             }
-            if (value != scratch.complete[idx]) {
-                scratch.complete[idx] = value;
-                changed = true;
+        }
+        if (low_words.size() == 1 && low_words.front()->Arg(0).InstRecursive() == direct_load) {
+            result.loaded_low = const_cast<IR::Inst*>(low_words.front());
+            if (pruned) {
+                // Searched under this access's conditions
+                result.pruned_at = conditions.current;
+                result.loaded_complete = completeness(true);
+            } else {
+                result.loaded_complete = result.complete;
             }
         }
     }
-    result.complete = scratch.complete[0] != 0;
     return result;
 }
 
@@ -1771,6 +1892,22 @@ bool CollectStorageBuffers(IR::Block& block, IR::Inst& inst, StorageInfo& info, 
             (!has_loaded_pointer || !info.bind_competing_loaded || !IsRuntimeRoutable(inst))) {
             // No pointer loaded from memory competes with the paired one, or the access cannot
             // stay global: keep the pair.
+        } else if (!paired_found && it->second.loaded_low && candidates.size() == 1 &&
+                   candidates.front().indirect != ~0U && it->second.loaded_complete &&
+                   it->second.arrays.empty() && !IsGlobalMemoryWrite(inst) &&
+                   !ContainsAddr(info.table_candidates, candidates.front()) &&
+                   info.dominance && info.dominance->Dominates(it->second.loaded_low, &inst)) {
+            // [LICHII-DUSK] b128e8cf8: The binding is the pointer the access loaded, so its base
+            // is that pointer aligned down (as BindGraphicsStorageBuffer binds it): index it
+            // directly.
+            info.set.insert(candidates.front());
+            info.to_replace.push_back(StorageInst{
+                .storage_buffer{candidates.front()},
+                .inst = &inst,
+                .block = &block,
+                .loaded_low = it->second.loaded_low,
+            });
+            return true;
         } else if (candidates.size() > 1 || paired_found ||
                    (!candidates.empty() && info.native_dynamic.contains(start))) {
             // Bind every candidate and keep the access global; the backend picks the buffer at
@@ -1824,6 +1961,7 @@ bool CollectStorageBuffers(IR::Block& block, IR::Inst& inst, StorageInfo& info, 
                     info.routed.push_back(std::move(routed));
                 } else if (IsGlobalMemoryWrite(inst)) {
                     info.untracked_writes = true;
+                    info.unrouted_writes = true;
                 }
                 return true;
             }
@@ -2356,7 +2494,8 @@ private:
 };
 
 /// Returns the offset in indices (not bytes) for an equivalent storage instruction
-IR::U32 StorageOffset(IR::Block& block, IR::Inst& inst, StorageBufferAddr buffer, u32 alignment) {
+IR::U32 StorageOffset(IR::Block& block, IR::Inst& inst, StorageBufferAddr buffer, u32 alignment,
+                      IR::Inst* loaded_low = nullptr) {
     IR::IREmitter ir{block, IR::Block::InstructionList::s_iterator_to(inst)};
     IR::U32 offset;
     if (const std::optional<LowAddrInfo> low_addr{TrackLowAddress(&inst)}) {
@@ -2369,7 +2508,8 @@ IR::U32 StorageOffset(IR::Block& block, IR::Inst& inst, StorageBufferAddr buffer
     }
     // Subtract the least significant 32 bits from the guest offset. The result is the storage
     // buffer offset in bytes.
-    IR::U32 low_cbuf{ir.GetCbuf(ir.Imm32(buffer.index), ir.Imm32(buffer.offset))};
+    IR::U32 low_cbuf{loaded_low ? IR::U32{IR::Value{loaded_low}}
+                                : ir.GetCbuf(ir.Imm32(buffer.index), ir.Imm32(buffer.offset))};
 
     // Align the offset base to match the host alignment requirements
     low_cbuf = ir.BitwiseAnd(low_cbuf, ir.Imm32(~(alignment - 1U)));
@@ -2496,7 +2636,12 @@ void GlobalMemoryToStorageBufferPass(Environment& env, IR::Program& program,
     info.bind_competing_loaded = host_info.support_int64;
     info.iterator_words = CollectIteratorWords(program);
     info.atomic_pointers = CollectAtomicPointers(program);
+    std::optional<Dominance> dominance;
+    if (env.IsNativeProgram() && env.RebasesLoadedPointers()) {
+        dominance.emplace(program);
+    }
     const auto collect = [&] {
+        info.dominance = dominance ? &*dominance : nullptr;
         for (IR::Block* const block : program.post_order_blocks) {
             for (IR::Inst& inst : block->Instructions()) {
                 if (!IsGlobalMemory(inst)) {
@@ -2541,6 +2686,8 @@ void GlobalMemoryToStorageBufferPass(Environment& env, IR::Program& program,
                                       info.set.size(), max_ssbos);
     }
     program.info.native_global_bounds |= info.native_runtime_bounds;
+    program.info.has_unrouted_global_write |=
+        info.untracked_writes || info.unrouted_writes || program.info.stores_global_memory;
     // Store extents, before the accesses are rebased (the analysis reads the guest addresses).
     // None while a store stays global: the backend routes it to the descriptor whose pointer is the
     // closest one at or below the address, which need not be one of the store's candidates.
@@ -2565,11 +2712,13 @@ void GlobalMemoryToStorageBufferPass(Environment& env, IR::Program& program,
             analysis->second.AddStore(*storage_inst.inst, extents[storage_inst.storage_buffer]);
         }
     }
-    // PR #3526 marks routed pointer-array buffers and all bound SSBOs written whenever any native
-    // global store is routed/untracked (needed for Pokémon Legends: Z-A). On Duskbloods
-    // (0x0400D1D02399A000) compute shaders bind read-only CPU-readable streaming buffers in the
-    // same cbuf bank alongside routed/untracked writes; marking them written triggers ~270
-    // OnCPURead full-pipeline stalls/sec. Direct write candidates remain tracked above.
+    // PR #3526 marks all bound native SSBOs written on untracked_writes (needed for Pokémon
+    // Legends: Z-A). On Duskbloods (0x0400D1D02399A000) compute shaders bind read-only
+    // CPU-readable streaming buffers in the same cbuf bank alongside untracked writes; marking
+    // every SSBO written triggers ~270 OnCPURead full-pipeline stalls/sec. Instead, match
+    // fork/nx2 (v4.6.1): track unrouted writes via `has_unrouted_global_write` (so graphics
+    // render passes emit full storage barriers) while still marking narrow routed write targets
+    // as written so GPU culling/shadow visibility buffers stay coherent.
     const bool is_duskbloods{Settings::GetCurrentProgramID() == 0x0400D1D02399A000ULL};
     for (RoutedAccess& routed : info.routed) {
         // A dynamic index can reach slots past those searched, bound for other accesses
@@ -2607,12 +2756,22 @@ void GlobalMemoryToStorageBufferPass(Environment& env, IR::Program& program,
     // them, so the backend routes it among them alone (one routing function per distinct set).
     std::map<std::vector<u32>, u32> route_indices;
     for (RoutedAccess& routed : info.routed) {
+        const bool is_write{IsGlobalMemoryWrite(*routed.inst)};
         if (routed.buffers.size() == info.set.size()) {
+            if (is_write) {
+                program.info.has_unrouted_global_write = true;
+            }
             continue;
         }
         std::vector<u32> buffers;
         for (const StorageBufferAddr& buffer : routed.buffers) {
-            buffers.push_back(static_cast<u32>(info.set.index_of(info.set.find(buffer))));
+            const u32 idx{static_cast<u32>(info.set.index_of(info.set.find(buffer)))};
+            buffers.push_back(idx);
+            if (is_write) {
+                auto& desc = program.info.storage_buffers_descriptors[idx];
+                desc.is_written = true;
+                desc.write_extent = {};
+            }
         }
         const auto [route, inserted] = route_indices.try_emplace(
             buffers, static_cast<u32>(program.global_memory_routes.size()));
@@ -2628,7 +2787,8 @@ void GlobalMemoryToStorageBufferPass(Environment& env, IR::Program& program,
         IR::Block* const block{storage_inst.block};
         IR::Inst* const inst{storage_inst.inst};
         const IR::U32 offset{
-            StorageOffset(*block, *inst, storage_buffer, u32(host_info.min_ssbo_alignment))};
+            StorageOffset(*block, *inst, storage_buffer, u32(host_info.min_ssbo_alignment),
+                          storage_inst.loaded_low)};
         Replace(*block, *inst, index, offset);
     }
 }
@@ -2647,6 +2807,7 @@ size_t StorageBufferLimit(const HostTranslateInfo& host_info) {
 std::vector<u32> JoinStorageInfo(Info& base, Info& source, size_t limit) {
     base.requires_coherent_global_memory |= source.requires_coherent_global_memory;
     base.native_global_bounds |= source.native_global_bounds;
+    base.has_unrouted_global_write |= source.has_unrouted_global_write;
     auto& descriptors = base.storage_buffers_descriptors;
     std::vector<u32> bindings;
     for (auto& desc : source.storage_buffers_descriptors) {

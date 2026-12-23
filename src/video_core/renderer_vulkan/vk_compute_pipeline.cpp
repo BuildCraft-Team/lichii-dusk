@@ -1067,9 +1067,12 @@ ComputePipeline::ConfigureResult ComputePipeline::FinishConfigure(
         descriptor_buffer_chunk = alloc.chunk;
     }
 
+    // [LICHII-DUSK] 6d3a9600d: A deferred bind always binds its chunk, and the tracker still
+    // learns it: a later bind of the same chunk must not be skipped as already bound while this
+    // one names another.
     const bool bind_descriptor_buffer{
         uses_descriptor_buffer &&
-        (deferred_bind || scheduler.UpdateDescriptorBufferChunk(descriptor_buffer_chunk))};
+        (scheduler.UpdateDescriptorBufferChunk(descriptor_buffer_chunk) || deferred_bind)};
 
     if (shadow) {
         size_t image_index = Shader::NumDescriptors(info.texture_buffer_descriptors) +

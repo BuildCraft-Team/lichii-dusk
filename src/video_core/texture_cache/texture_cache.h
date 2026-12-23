@@ -8219,7 +8219,7 @@ void TextureCache<P>::MarkModification(ImageBase& image) noexcept {
     image.gpu_written = true;
     image.cpu_replaced_layers.clear();
     image.cpu_replaced_ranges.clear();
-    if (!was_modified || image.info.forced_flushed) {
+    if (!was_modified || image.info.forced_flushed || image.guest_size_bytes <= 0x10000) {
         ArmImageReadTraps(image);
     }
     image.storage_written_levels = 0;

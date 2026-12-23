@@ -893,7 +893,8 @@ GraphicsPipeline::GraphicsPipeline(
         return std::ranges::any_of(descriptors, [](const auto& desc) { return desc.is_written; });
     };
     writes_storage = std::ranges::any_of(stage_infos, [&](const Shader::Info& info) {
-        return info.stores_global_memory || info.uses_atomic_image_u32 ||
+        return info.stores_global_memory || info.has_unrouted_global_write ||
+               info.uses_atomic_image_u32 ||
                any_written(info.storage_buffers_descriptors) ||
                any_written(info.image_descriptors) || any_written(info.image_buffer_descriptors);
     });

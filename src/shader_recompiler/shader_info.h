@@ -339,6 +339,11 @@ struct Info {
     bool position_on_far_plane{};
 
     bool stores_global_memory{};
+    /// [LICHII-DUSK] e3de5b9c6: A global store or atomic fell back to route 0 (every bound
+    /// buffer) or stores_global_memory without a narrow route, so any bound storage buffer may be
+    /// written (ensures graphics render-pass storage write barriers without false-positive CPU
+    /// readback stalls on read-only streaming SSBOs).
+    bool has_unrouted_global_write{false};
     bool uses_local_memory{};
 
     bool uses_fp16{};

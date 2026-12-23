@@ -5,6 +5,7 @@
 
 #pragma once
 
+#include <cstdlib>
 #include <array>
 #include <optional>
 #include <utility>
@@ -12,6 +13,7 @@
 #include "common/container/unordered_map.h"
 
 #include "common/common_types.h"
+#include "common/settings.h"
 #include "shader_recompiler/program_header.h"
 #include "shader_recompiler/shader_info.h"
 #include "shader_recompiler/stage.h"
@@ -82,6 +84,19 @@ public:
     /// A Switch 2 native program lowered to Maxwell instructions. Its storage buffer pointers are
     /// raw 8-byte arguments in constant buffers, without the NVN descriptor layout.
     [[nodiscard]] virtual bool IsNativeProgram() const { return false; }
+
+    /// [LICHII-DUSK] b128e8cf8: The Duskbloods' native loads through exactly one pointer loaded
+    /// from memory index that buffer directly, instead of a run-time search over the bound
+    /// buffers (cuts deferred lighting shader 52679ba2e5a1de57 from 5111 -> 2494 instructions).
+    /// EDEN_NX2_DUSK_LOADED_REBASE=0 turns it off.
+    [[nodiscard]] bool RebasesLoadedPointers() const {
+        static const bool enabled = [] {
+            const char* value = std::getenv("EDEN_NX2_DUSK_LOADED_REBASE");
+            return value == nullptr || value[0] != '0';
+        }();
+        return enabled && IsNativeProgram() &&
+               Settings::GetCurrentProgramID() == 0x0400D1D02399A000ULL;
+    }
 
     /// Native programs: whether the 8-byte constant at (index, offset) is a mapped GPU address.
     /// Native argument tables mix pointers with scalars (sizes, strides).
