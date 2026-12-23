@@ -2591,8 +2591,12 @@ void TextureCache<P>::FillImageViews(std::span<ImageViewInOut> views, bool compu
                         continue;
                     }
                     auto& image = slot_images[image_view.image_id];
-                    has_blacklisted |= ScaleDown(image);
+                    const bool scaled_down = ScaleDown(image);
+                    has_blacklisted |= scaled_down;
                     image.scale_rating = 0;
+                    if (scaled_down) {
+                        MaybePin(image);
+                    }
                 }
             }
         }
@@ -2891,6 +2895,23 @@ void TextureCache<P>::SynchronizeComputeDescriptors(const ComputePools& pools) {
 template <class P>
 bool TextureCache<P>::RescaleRenderTargets() {
     auto& flags = maxwell3d->dirty.flags;
+    {
+        static const int pin_env = [] {
+            const char* value = std::getenv("EDEN_NX2_RESCALE_PIN");
+            return value == nullptr ? -1 : (value[0] != '0' ? 1 : 0);
+        }();
+        const bool is_dusk = Settings::GetCurrentProgramID() == 0x0400D1D02399A000ULL;
+        const bool pin = pin_env >= 0 ? (pin_env != 0) : is_dusk;
+        const bool main = pin;
+        const bool strict = pin;
+        if (pin != pin_active || main != pin_main || strict != pin_strict) {
+            pin_active = pin;
+            pin_main = main;
+            pin_strict = strict;
+            ++pin_generation;
+            pinned_shapes.clear();
+        }
+    }
     u32 scale_rating = 0;
     bool rescaled = false;
     std::array<ImageId, NUM_RT> tmp_color_images{};
@@ -2915,6 +2936,7 @@ bool TextureCache<P>::RescaleRenderTargets() {
 
         scale_rating = 0;
         bool any_rescaled = false;
+        bool any_pinned = false;
         bool can_rescale = true;
         std::array<PendingRenderTarget, NUM_RT> pending_color{};
         PendingRenderTarget pending_depth{};
@@ -2922,7 +2944,9 @@ bool TextureCache<P>::RescaleRenderTargets() {
             if (image_id) {
                 id_save = image_id;
                 auto& image = slot_images[image_id];
-                can_rescale &= ImageCanRescale(image);
+                const bool is_pinned = Pinned(image);
+                any_pinned |= is_pinned;
+                can_rescale &= ImageCanRescale(image) && !is_pinned;
                 any_rescaled |= True(image.flags & ImageFlagBits::Rescaled) ||
                                 GetFormatType(image.info.format) != SurfaceType::ColorTexture;
                 scale_rating = std::max<u32>(scale_rating, image.scale_tick <= frame_tick
@@ -2987,6 +3011,23 @@ bool TextureCache<P>::RescaleRenderTargets() {
         } else {
             check_depth_rescale();
         }
+        if (pin_active && pin_main && (any_pinned || !can_rescale)) {
+            std::array<ImageId, NUM_RT + 1> ids{};
+            std::ranges::copy(tmp_color_images, ids.begin());
+            ids.back() = tmp_depth_image;
+            if (any_pinned && ReleaseNearMain(ids)) {
+                can_rescale = true;
+                for (const ImageId id : ids) {
+                    if (id != CORRUPT_ID) {
+                        Image& image = slot_images[id];
+                        can_rescale &= ImageCanRescale(image) && !Pinned(image);
+                    }
+                }
+            }
+            if (!can_rescale) {
+                can_rescale = RaiseMainPartners(ids);
+            }
+        }
 
         if (can_rescale) {
             rescaled = any_rescaled || scale_rating >= 2;
@@ -3008,7 +3049,9 @@ bool TextureCache<P>::RescaleRenderTargets() {
             const auto scale_down = [this](ImageId image_id) {
                 if (image_id != CORRUPT_ID) {
                     Image& image = slot_images[image_id];
-                    ScaleDown(image);
+                    if (ScaleDown(image)) {
+                        MaybePin(image);
+                    }
                 }
             };
             for (size_t index = 0; index < NUM_RT; ++index) {
@@ -3924,6 +3967,10 @@ bool TextureCache<P>::BlitImage(const Tegra::Engines::Fermi2D::Surface& dst,
 
     const bool is_resolve = src_image.info.num_samples != 1 && dst_image.info.num_samples == 1;
     if (is_src_rescaled != is_dst_rescaled) {
+        // [LICHII-DUSK] History fill from main src into pinned dst keeps pinned dst at 1x.
+        if (IsMain(dst_image)) {
+            ReleaseNearMain(std::array{src_id, dst_id});
+        }
         if (ImageCanRescale(src_image)) {
             ScaleUp(src_image);
             is_src_rescaled = True(src_image.flags & ImageFlagBits::Rescaled);
@@ -4116,6 +4163,15 @@ bool TextureCache<P>::TemporalUpscale(const Tegra::Engines::Fermi2D::Surface& ds
                 return false;
             }
         }
+        if (depth_id && pin_main) {
+            for (const ImageId id : {src_id, motion_id, dst_id, depth_id}) {
+                if (id) {
+                    ReleasePin(slot_images[id]);
+                    slot_images[id].main_tick = frame_tick + 1;
+                }
+            }
+            last_upscale_tick = frame_tick;
+        }
         // With resolution scaling, bring the images that can follow to the same scale, as BlitImage
         // does; the stand-in reads each image at its own size, so any left behind still work.
         const auto rescaled = [&](ImageId id) {
@@ -4124,7 +4180,8 @@ bool TextureCache<P>::TemporalUpscale(const Tegra::Engines::Fermi2D::Surface& ds
         if (rescaled(src_id) || rescaled(motion_id) || rescaled(dst_id) ||
             (depth_id && rescaled(depth_id))) {
             for (const ImageId id : {src_id, motion_id, dst_id, depth_id}) {
-                if (id && !rescaled(id) && ImageCanRescale(slot_images[id])) {
+                if (id && !rescaled(id) && ImageCanRescale(slot_images[id]) &&
+                    !Pinned(slot_images[id])) {
                     ScaleUp(slot_images[id]);
                 }
             }
@@ -5826,6 +5883,11 @@ ImageId TextureCache<P>::FindImage(const ImageInfo& info, GPUVAddr gpu_addr,
 
 template <class P>
 bool TextureCache<P>::ImageCanRescale(ImageBase& image) {
+    return !PinBlocks(image) && ImageCanRescaleUnpinned(image);
+}
+
+template <class P>
+bool TextureCache<P>::ImageCanRescaleUnpinned(ImageBase& image) {
     if (!image.info.rescaleable || True(image.flags & ImageFlagBits::CompactLayers) ||
         DuskShadowMap(image)) {
         return false;
@@ -5862,7 +5924,7 @@ bool TextureCache<P>::ImageCanRescale(ImageBase& image) {
     image.flags |= ImageFlagBits::CheckingRescalable;
     for (const auto& alias : image.aliased_images) {
         Image& other_image = slot_images[alias.id];
-        if (!ImageCanRescale(other_image)) {
+        if (!ImageCanRescaleUnpinned(other_image)) {
             image.flags &= ~ImageFlagBits::CheckingRescalable;
             return false;
         }
@@ -6179,8 +6241,8 @@ void TextureCache<P>::TickAsyncUnswizzle() {
 }
 
 template <class P>
-bool TextureCache<P>::ScaleUp(Image& image) {
-    if (DuskShadowMap(image)) {
+bool TextureCache<P>::ScaleUp(Image& image, bool allow_pinned_alias) {
+    if ((!allow_pinned_alias && PinBlocks(image)) || DuskShadowMap(image)) {
         return false;
     }
     const bool has_copy = image.HasScaled();
@@ -6191,6 +6253,7 @@ bool TextureCache<P>::ScaleUp(Image& image) {
     if (!rescaled) {
         return false;
     }
+    NoteRescale(image);
     InvalidateScale(image);
     return true;
 }
@@ -6201,8 +6264,86 @@ bool TextureCache<P>::ScaleDown(Image& image) {
     if (!rescaled) {
         return false;
     }
+    NoteRescale(image);
     InvalidateScale(image);
     return true;
+}
+
+template <class P>
+void TextureCache<P>::NoteRescale(Image& image) {
+    const bool flip =
+        image.rescale_change_tick != 0 && frame_tick + 1 - image.rescale_change_tick < 120;
+    image.rescale_change_tick = frame_tick + 1;
+    image.flip_streak = flip ? image.flip_streak + 1 : 0;
+}
+
+template <class P>
+void TextureCache<P>::MaybePin(Image& image) {
+    if (pin_main && (IsMain(image) || frame_tick > last_upscale_tick + 2)) {
+        return;
+    }
+    if (pin_active && image.flip_streak >= 3 && image.native_pin != pin_generation) {
+        image.native_pin = pin_generation;
+        if (pinned_shapes.size() >= 4096) {
+            pinned_shapes.clear();
+        }
+        pinned_shapes[image.gpu_addr] = {image.info.size.width, image.info.size.height,
+                                         image.info.format, pin_generation};
+    }
+}
+
+template <class P>
+void TextureCache<P>::ReleasePin(Image& image) {
+    if (Pinned(image)) {
+        image.native_pin = 0;
+        pinned_shapes.erase(image.gpu_addr);
+    }
+}
+
+template <class P>
+bool TextureCache<P>::ReleaseNearMain(std::span<const ImageId> ids) {
+    if (!pin_active || pinned_shapes.empty()) {
+        return false;
+    }
+    const auto valid = [](ImageId id) { return id && id != CORRUPT_ID; };
+    if (std::ranges::none_of(ids, [&](ImageId id) {
+            return valid(id) && IsMain(slot_images[id]);
+        })) {
+        return false;
+    }
+    bool released = false;
+    for (const ImageId id : ids) {
+        if (valid(id) && Pinned(slot_images[id])) {
+            ReleasePin(slot_images[id]);
+            released = true;
+        }
+    }
+    return released;
+}
+
+template <class P>
+bool TextureCache<P>::RaiseMainPartners(std::span<const ImageId> ids) {
+    const auto valid = [](ImageId id) { return id && id != CORRUPT_ID; };
+    if (!pin_active || std::ranges::none_of(ids, [&](ImageId id) {
+            return valid(id) && IsMain(slot_images[id]);
+        })) {
+        return false;
+    }
+    bool raise = true;
+    for (const ImageId id : ids) {
+        if (!valid(id)) {
+            continue;
+        }
+        Image& image = slot_images[id];
+        if (ImageCanRescale(image) && !Pinned(image)) {
+            continue;
+        }
+        const bool held_by_alias_only = !Pinned(image) && image.info.rescaleable &&
+                                        !DuskShadowMap(image) &&
+                                        !Settings::values.resolution_info.downscale;
+        raise &= held_by_alias_only;
+    }
+    return raise;
 }
 
 template <class P>
@@ -6346,6 +6487,13 @@ ImageId TextureCache<P>::JoinImages(const ImageInfo& info, GPUVAddr gpu_addr, DA
     ForEachSparseImageInRegion(channel_state->gpu_memory.GetID(), gpu_addr, size_bytes,
                                region_check_gpu);
 
+    if (pin_active && pin_main) {
+        boost::container::small_vector<ImageId, 4> ids;
+        for (const auto& copy : join_copies_to_do) {
+            ids.push_back(copy.id);
+        }
+        ReleaseNearMain(ids);
+    }
     bool can_rescale = info.rescaleable;
     bool any_rescaled = false;
     for (const auto& copy : join_copies_to_do) {
@@ -6409,6 +6557,9 @@ ImageId TextureCache<P>::JoinImages(const ImageInfo& info, GPUVAddr gpu_addr, DA
     }
 
     new_image.allocation_tick = frame_tick;
+    for (const auto& copy : join_copies_to_do) {
+        new_image.main_tick = (std::max)(new_image.main_tick, slot_images[copy.id].main_tick);
+    }
     {
         // Which shapes are being created (periodic log): format, type, levels, layers, size.
         const u64 key = (u64{static_cast<u32>(new_info.format)} << 56) |
@@ -7272,6 +7423,14 @@ void TextureCache<P>::RegisterImage(ImageId image_id) {
     total_used_memory += ImageMemoryBytes(slot_images[image_id]);
     image.lru_index = lru_cache.Insert(image_id, frame_tick);
     image.last_lru_tick = frame_tick;
+    if (pin_active) {
+        if (const auto it = pinned_shapes.find(image.gpu_addr);
+            it != pinned_shapes.end() && it->second.generation == pin_generation &&
+            it->second.width == image.info.size.width &&
+            it->second.height == image.info.size.height && it->second.format == image.info.format) {
+            image.native_pin = pin_generation;
+        }
+    }
 
     ForEachGPUPage(image.gpu_addr, image.guest_size_bytes, [this, image_id](u64 page) {
         (*channel_state->gpu_page_table)[page].push_back(image_id);
@@ -8101,10 +8260,17 @@ void TextureCache<P>::SynchronizeAliases(ImageId image_id) {
         NoteSamplingChange();
         return;
     }
+    if (pin_active && pin_main) {
+        boost::container::small_vector<ImageId, 9> ids{image_id};
+        for (const AliasedImage* const aliased : aliased_images) {
+            ids.push_back(aliased->id);
+        }
+        ReleaseNearMain(ids);
+    }
     const bool can_rescale = ImageCanRescale(image);
     if (any_rescaled) {
         if (can_rescale) {
-            ScaleUp(image);
+            ScaleUp(image, true);
         } else {
             ScaleDown(image);
         }
@@ -8134,7 +8300,7 @@ void TextureCache<P>::SynchronizeAliases(ImageId image_id) {
             CopyImage(image_id, aliased->id, aliased->copies);
             continue;
         }
-        ScaleUp(aliased_image);
+        ScaleUp(aliased_image, true);
         CopyImage(image_id, aliased->id, aliased->copies);
     }
 }
@@ -8251,6 +8417,14 @@ void TextureCache<P>::CopyImage(ImageId dst_id, ImageId src_id, std::vector<Imag
     }
     // As in BlitImage: land a parked deferred clear before the copy overwrites the image.
     runtime.FlushDeferredClear();
+    if (True(src.flags & ImageFlagBits::Rescaled) != True(dst.flags & ImageFlagBits::Rescaled)) {
+        Image& lower = True(src.flags & ImageFlagBits::Rescaled) ? dst : src;
+        Image& higher = True(src.flags & ImageFlagBits::Rescaled) ? src : dst;
+        ReleaseNearMain(std::array{src_id, dst_id});
+        if (!(ImageCanRescale(lower) && ScaleUp(lower))) {
+            ScaleDown(higher);
+        }
+    }
     const bool is_rescaled = True(src.flags & ImageFlagBits::Rescaled);
     if (is_rescaled) {
         ASSERT(True(dst.flags & ImageFlagBits::Rescaled));

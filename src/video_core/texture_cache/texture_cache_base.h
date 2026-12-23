@@ -905,6 +905,7 @@ private:
                                                       bool mark_as_modified);
 
     bool ImageCanRescale(ImageBase& image);
+    bool ImageCanRescaleUnpinned(ImageBase& image);
     /// [LICHII-DUSK] Keep Duskbloods' square depth shadow maps (1024+) at 1x instead of
     /// scaling them to 8192x8192 at 2x (saves up to 4.6 ms/frame and 4x VRAM).
     [[nodiscard]] static bool DuskShadowMap(const ImageBase& image) {
@@ -915,7 +916,21 @@ private:
                Settings::GetCurrentProgramID() == 0x0400D1D02399A000ULL;
     }
     void InvalidateScale(Image& image);
-    bool ScaleUp(Image& image);
+    void NoteRescale(Image& image);
+    [[nodiscard]] bool Pinned(const ImageBase& image) const noexcept {
+        return pin_active && image.native_pin == pin_generation;
+    }
+    void MaybePin(Image& image);
+    void ReleasePin(Image& image);
+    [[nodiscard]] bool IsMain(const ImageBase& image) const noexcept {
+        return pin_main && image.main_tick != 0 && frame_tick <= image.main_tick + 1;
+    }
+    bool ReleaseNearMain(std::span<const ImageId> ids);
+    bool RaiseMainPartners(std::span<const ImageId> ids);
+    [[nodiscard]] bool PinBlocks(const ImageBase& image) const noexcept {
+        return pin_strict && Pinned(image);
+    }
+    bool ScaleUp(Image& image, bool allow_pinned_alias = false);
     bool ScaleDown(Image& image);
     u64 GetScaledImageSizeBytes(const ImageBase& image);
 
@@ -1164,6 +1179,19 @@ private:
     /// set first_written_frame, not blits, copies or DMA.
     bool drawing_render_targets = false;
     bool is_rescaling = false;
+    /// [LICHII-DUSK] rescale_pin: pin bouncing 1x<->2x targets at 1x on Duskbloods.
+    bool pin_active = false;
+    bool pin_main = false;
+    bool pin_strict = false;
+    u64 last_upscale_tick = 0;
+    u32 pin_generation = 1;
+    struct PinnedShape {
+        u32 width{};
+        u32 height{};
+        PixelFormat format{};
+        u32 generation{};
+    };
+    Common::unordered_map<GPUVAddr, PinnedShape> pinned_shapes;
     /// The bound depth target is wider than tall by padding only (see FindDepthBuffer).
     bool depth_target_padded = false;
     RenderTargetClip render_target_clip;
