@@ -3618,7 +3618,17 @@ void RasterizerVulkan::ClearImpl(Maxwell& regs, u32 layer_count) {
             const VideoCommon::ImageInfo info(rt, regs.anti_alias_samples_mode);
             const u64 size = VideoCommon::CalculateGuestSizeInBytes(info);
             // DMAClear and WriteBlockUnsafe translate the range as one span of device memory.
-            if (VideoCommon::GuestBytesArePixels(info) &&
+            // [LICHII-DUSK] Avoid walking thousands of GPU pages in IsContinuousRange on every
+            // render target clear when no buffer ever touched those device pages.
+            constexpr u64 DuskbloodsProgramId = 0x0400D1D02399A000ULL;
+            const bool skip_unregistered_rt = [&] {
+                if (Settings::GetCurrentProgramID() != DuskbloodsProgramId) {
+                    return false;
+                }
+                const auto cpu_addr = gpu_memory->GpuToCpuAddress(rt.Address());
+                return !cpu_addr || !buffer_cache.IsRegionEverSynchronized(*cpu_addr, size);
+            }();
+            if (!skip_unregistered_rt && VideoCommon::GuestBytesArePixels(info) &&
                 gpu_memory->IsContinuousRange(rt.Address(), size)) {
                 pending_zero_clear.emplace(rt.Address(), size);
             }

@@ -453,13 +453,131 @@ public:
         ++external_cpu_dirty_serial;
     }
 
+    [[nodiscard]] bool IsRangeCleanFast(VAddr addr, u64 size) const noexcept {
+        if (size == 0) [[unlikely]] {
+            return true;
+        }
+        const size_t first = static_cast<size_t>(addr >> HIGHER_PAGE_BITS);
+        const size_t last = static_cast<size_t>((addr + size - 1) >> HIGHER_PAGE_BITS);
+        if (last >= NUM_HIGH_PAGES) [[unlikely]] {
+            return false;
+        }
+        if (first == last) [[likely]] {
+            if (!IsManagerDirty(first)) [[likely]] {
+                return true;
+            }
+            if (const Manager* const manager = top_tier[first]; manager != nullptr) [[likely]] {
+                const u64 offset = addr & HIGHER_PAGE_MASK;
+                return manager->DirtyWords(offset / BYTES_PER_WORD,
+                                           (offset + size - 1) / BYTES_PER_WORD) == 0;
+            }
+            return false;
+        }
+        const size_t first_word = first >> 6;
+        const size_t last_word = last >> 6;
+        if (first_word == last_word) [[likely]] {
+            const u64 mask = ((~u64{0}) << (first & 63)) & ((~u64{0}) >> (63 - (last & 63)));
+            return (dirty_managers[first_word] & mask) == 0;
+        }
+        const u64 first_mask = (~u64{0}) << (first & 63);
+        if ((dirty_managers[first_word] & first_mask) != 0) {
+            return false;
+        }
+        for (size_t w = first_word + 1; w < last_word; ++w) {
+            if (dirty_managers[w] != 0) {
+                return false;
+            }
+        }
+        const u64 last_mask = (~u64{0}) >> (63 - (last & 63));
+        return (dirty_managers[last_word] & last_mask) == 0;
+    }
+
+    void BumpBucketEpochs(VAddr addr, u64 size, u64 serial) noexcept {
+        if (size == 0) {
+            return;
+        }
+        const size_t first = static_cast<size_t>(addr >> HIGHER_PAGE_BITS);
+        if (first >= NUM_HIGH_PAGES) [[unlikely]] {
+            return;
+        }
+        const size_t last =
+            (std::min<size_t>)(static_cast<size_t>((addr + size - 1) >> HIGHER_PAGE_BITS),
+                               NUM_HIGH_PAGES - 1);
+        for (size_t b = first; b <= last; ++b) {
+            bucket_cpu_epoch[b] = serial;
+        }
+        const size_t m_first = first >> 4;
+        const size_t m_last = last >> 4;
+        for (size_t m = m_first; m <= m_last; ++m) {
+            mid_cpu_epoch[m] = serial;
+        }
+        const size_t s_first = first >> 8;
+        const size_t s_last = last >> 8;
+        for (size_t s = s_first; s <= s_last; ++s) {
+            super_cpu_epoch[s] = serial;
+        }
+    }
+
+    [[nodiscard]] bool IsRangeEpochCleanSince(VAddr addr, u64 size, u64 saved_serial) const noexcept {
+        if (size == 0) {
+            return true;
+        }
+        const size_t first = static_cast<size_t>(addr >> HIGHER_PAGE_BITS);
+        if (first >= NUM_HIGH_PAGES) [[unlikely]] {
+            return false;
+        }
+        const size_t last =
+            (std::min<size_t>)(static_cast<size_t>((addr + size - 1) >> HIGHER_PAGE_BITS),
+                               NUM_HIGH_PAGES - 1);
+        if (first == last) [[likely]] {
+            return bucket_cpu_epoch[first] <= saved_serial;
+        }
+        const size_t m_first = first >> 4;
+        const size_t m_last = last >> 4;
+        if (m_first == m_last) {
+            if (mid_cpu_epoch[m_first] <= saved_serial) [[likely]] {
+                return true;
+            }
+            for (size_t b = first; b <= last; ++b) {
+                if (bucket_cpu_epoch[b] > saved_serial) {
+                    return false;
+                }
+            }
+            return true;
+        }
+        const size_t s_first = first >> 8;
+        const size_t s_last = last >> 8;
+        for (size_t s = s_first; s <= s_last; ++s) {
+            if (super_cpu_epoch[s] <= saved_serial) [[likely]] {
+                continue;
+            }
+            const size_t mb = (std::max)(m_first, s << 4);
+            const size_t me = (std::min)(m_last, (s << 4) + 15);
+            for (size_t m = mb; m <= me; ++m) {
+                if (mid_cpu_epoch[m] <= saved_serial) [[likely]] {
+                    continue;
+                }
+                const size_t bb = (std::max)(first, m << 4);
+                const size_t be = (std::min)(last, (m << 4) + 15);
+                for (size_t b = bb; b <= be; ++b) {
+                    if (bucket_cpu_epoch[b] > saved_serial) {
+                        return false;
+                    }
+                }
+            }
+        }
+        return true;
+    }
+
     void NoteTrackedWrite(VAddr addr, u64 size) noexcept {
         if (size == 0) {
             return;
         }
         ForgetSynchronized(addr, size);
         ++cpu_dirty_serial;
-        tracked_writes[++tracked_write_serial & (TrackedWriteRingSize - 1)] = {addr, addr + size};
+        const u64 next = ++tracked_write_serial;
+        tracked_writes[next & (TrackedWriteRingSize - 1)] = {addr, addr + size};
+        BumpBucketEpochs(addr, size, next);
     }
 
     [[nodiscard]] bool CleanSince(u64 saved_ext_serial, u64 saved_tracked_serial, VAddr addr,
@@ -472,7 +590,7 @@ public:
             return true;
         }
         if (diff > TrackedWriteRingSize) {
-            return false;
+            return IsRangeEpochCleanSince(addr, size, saved_tracked_serial);
         }
         const VAddr end = addr + size;
         for (u64 s = saved_tracked_serial + 1; s <= tracked_write_serial; ++s) {
@@ -527,8 +645,9 @@ private:
         ++cpu_dirty_serial;
         const VAddr aligned_begin = Common::AlignDown(addr, BYTES_PER_PAGE);
         const VAddr aligned_end = Common::AlignUp(addr + size, BYTES_PER_PAGE);
-        tracked_writes[++tracked_write_serial & (TrackedWriteRingSize - 1)] = {aligned_begin,
-                                                                               aligned_end};
+        const u64 next = ++tracked_write_serial;
+        tracked_writes[next & (TrackedWriteRingSize - 1)] = {aligned_begin, aligned_end};
+        BumpBucketEpochs(aligned_begin, aligned_end - aligned_begin, next);
         const size_t first = addr >> HIGHER_PAGE_BITS;
         const size_t last = (std::min<size_t>)((addr + size - 1) >> HIGHER_PAGE_BITS, NUM_HIGH_PAGES - 1);
         for (size_t page = first; page <= last; ++page) {
@@ -541,7 +660,9 @@ private:
             return;
         }
         ++cpu_dirty_serial;
-        tracked_writes[++tracked_write_serial & (TrackedWriteRingSize - 1)] = {addr, addr + size};
+        const u64 next = ++tracked_write_serial;
+        tracked_writes[next & (TrackedWriteRingSize - 1)] = {addr, addr + size};
+        BumpBucketEpochs(addr, size, next);
         const size_t first = addr >> HIGHER_PAGE_BITS;
         const size_t last = (std::min<size_t>)((addr + size - 1) >> HIGHER_PAGE_BITS, NUM_HIGH_PAGES - 1);
         for (size_t page = first; page <= last; ++page) {
@@ -656,6 +777,9 @@ private:
         VAddr end{};
     };
     std::array<TrackedWrite, TrackedWriteRingSize> tracked_writes{};
+    std::array<u64, NUM_HIGH_PAGES> bucket_cpu_epoch{};
+    std::array<u64, NUM_HIGH_PAGES / 16> mid_cpu_epoch{};
+    std::array<u64, NUM_HIGH_PAGES / 256> super_cpu_epoch{};
     std::deque<std::array<Manager, MANAGER_POOL_SIZE>> manager_pool;
     std::deque<Manager*> free_managers;
     ::Common::unordered_set<u32> cached_pages;

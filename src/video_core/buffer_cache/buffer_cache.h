@@ -3349,7 +3349,6 @@ void BufferCache<P>::BindHostVertexBuffers() {
             vertex_bind_fast_check.vertex_serial == vertex_buffers_serial &&
             vertex_bind_fast_check.deletions == buffer_deletions &&
             vertex_bind_fast_check.ext_cpu_serial == ext_cpu_serial &&
-            vertex_bind_fast_check.gpu_serial == gpu_serial &&
             vertex_bind_fast_check.frame_tick == frame_tick &&
             vertex_bind_fast_check.tick == cur_tick) {
             if (vertex_bind_fast_check.tracked_write_serial == tracked_write_serial) [[likely]] {
@@ -4208,6 +4207,17 @@ void BufferCache<P>::BindHostGraphicsStorageBuffers(size_t stage) {
                     bind_memo->tick = cur_tick;
                     bind_memo->usage_marked = true;
                 }
+            }
+        } else if (!is_written && !Nx2HasOwed() && !Nx2Perf::Verify() && size != 0 &&
+                   memory_tracker.IsRangeCleanFast(binding.device_addr, size)) [[likely]] {
+            const u64 ext_cpu_before = memory_tracker.ExternalCpuDirtySerial();
+            const u64 tracked_before = memory_tracker.TrackedWriteSerial();
+            TouchBuffer(buffer, binding.buffer_id);
+            shader_read_pages.Mark(binding.device_addr, size);
+            buffer.MarkUsage(offset, size);
+            if (bind_memo != nullptr) {
+                BindMemoNote(*bind_memo, binding.buffer_id, binding.device_addr, size,
+                             ext_cpu_before, tracked_before, true, false);
             }
         } else {
             const u64 ext_cpu_before = memory_tracker.ExternalCpuDirtySerial();
@@ -5710,6 +5720,11 @@ bool BufferCache<P>::UploadModifiedMemory(Buffer& buffer, DAddr device_addr, u32
     if (track_shader_read) {
         shader_read_pages.Mark(device_addr, size);
     }
+    if (skip_clean && memory_tracker.IsRangeCleanFast(device_addr, size)) [[likely]] {
+        cu_memo = {ext_cpu_serial, tracked_serial, creation_id, device_addr, size,
+                   track_shader_read};
+        return true;
+    }
     if (Nx2Perf::Verify()) {
         static std::atomic<u32> logged{};
         if (!memory_tracker.CleanWordsHold(device_addr, size) &&
@@ -5828,10 +5843,15 @@ bool BufferCache<P>::UploadModifiedMemory(Buffer& buffer, DAddr device_addr, u32
 template <class P>
 void BufferCache<P>::SynchronizeGeometryBuffer(u32 slot, BufferId buffer_id, DAddr device_addr,
                                                u32 size) {
+    ++geometry_stats.syncs;
+    if (!Nx2HasOwed() && !Nx2Perf::Verify() &&
+        memory_tracker.IsRangeCleanFast(device_addr, size)) [[likely]] {
+        ++geometry_stats.syncs_skipped;
+        return;
+    }
     Buffer& buffer = slot_buffers[buffer_id];
     // The deletion count keeps a freed and reused buffer id from passing for the scanned one.
     GeometrySync& sync = geometry_syncs[slot];
-    ++geometry_stats.syncs;
     if (memory_tracker.IsSynchronized(slot) && sync.buffer_id == buffer_id &&
         sync.device_addr == device_addr && sync.size == size &&
         sync.deletions == buffer_deletions) {
