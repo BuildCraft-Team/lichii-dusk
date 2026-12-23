@@ -4,6 +4,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include "common/alignment.h"
+#include "common/settings.h"
 #include "shader_recompiler/environment.h"
 #include "shader_recompiler/frontend/ir/modifiers.h"
 #include "shader_recompiler/frontend/ir/program.h"
@@ -1130,6 +1131,15 @@ bool IsRoutableStorageDescriptor(const Info& info, const StorageBufferDescriptor
 }
 
 void MarkRoutedGlobalWriteDescriptors(IR::Program& program) {
+    // PR #3526 (Pokémon Legends: Z-A) marks every bound native SSBO written and clears its
+    // write_extent whenever a shader has an unrouted global write. On Duskbloods
+    // (0x0400D1D02399A000), compute shaders bind read-only CPU-active streaming buffers in the
+    // 120 MiB dynamic ring buffer alongside unrouted writes; overwriting is_written=true and
+    // clearing write_extent over-marks 8 MiB of read traps per dispatch (~400 OnCPURead stalls/s,
+    // dropping Hub Hallway RAW FPS from ~128 to 47).
+    if (Settings::GetCurrentProgramID() == 0x0400D1D02399A000ULL) {
+        return;
+    }
     Info& info{program.info};
     if (!info.stores_global_memory || info.storage_buffers_descriptors.empty()) {
         return;
