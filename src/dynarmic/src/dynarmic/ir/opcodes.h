@@ -8,15 +8,14 @@
 
 #pragma once
 
-#include <array>
-#include <initializer_list>
 #include <string>
 
 #include <fmt/format.h>
 #include "common/common_types.h"
-#include "dynarmic/ir/type.h"
 
 namespace Dynarmic::IR {
+
+enum class Type : u16;
 
 /// @brief The Opcodes of our intermediate representation.
 /// Type signatures for each opcode can be found in opcodes.inc
@@ -33,64 +32,9 @@ enum class Opcode {
 
 constexpr size_t OpcodeCount = static_cast<size_t>(Opcode::NUM_OPCODE);
 
-namespace OpcodeInfo {
-
-constexpr Type Void = Type::Void;
-constexpr Type A32Reg = Type::A32Reg;
-constexpr Type A32ExtReg = Type::A32ExtReg;
-constexpr Type A64Reg = Type::A64Reg;
-constexpr Type A64Vec = Type::A64Vec;
-constexpr Type Opaque = Type::Opaque;
-constexpr Type U1 = Type::U1;
-constexpr Type U8 = Type::U8;
-constexpr Type U16 = Type::U16;
-constexpr Type U32 = Type::U32;
-constexpr Type U64 = Type::U64;
-constexpr Type U128 = Type::U128;
-constexpr Type CoprocInfo = Type::CoprocInfo;
-constexpr Type NZCV = Type::NZCVFlags;
-constexpr Type Cond = Type::Cond;
-constexpr Type Table = Type::Table;
-constexpr Type AccType = Type::AccType;
-
-struct Meta {
-    Type type{};
-    u8 num_args{};
-    std::array<Type, 4> arg_types{};
-
-    constexpr Meta(std::initializer_list<Type> args, Type ret) noexcept
-        : type(ret), num_args(static_cast<u8>(args.size())) {
-        size_t i = 0;
-        for (Type t : args) {
-            arg_types[i++] = t;
-        }
-    }
-};
-
-inline constexpr std::array<Meta, OpcodeCount> opcode_info = {{
-#define OPCODE(name, type, ...) Meta{{__VA_ARGS__}, type},
-#define A32OPC(name, type, ...) Meta{{__VA_ARGS__}, type},
-#define A64OPC(name, type, ...) Meta{{__VA_ARGS__}, type},
-#include "./opcodes.inc"
-#undef OPCODE
-#undef A32OPC
-#undef A64OPC
-}};
-
-}  // namespace OpcodeInfo
-
-constexpr Type GetTypeOf(Opcode op) noexcept {
-    return OpcodeInfo::opcode_info[static_cast<size_t>(op)].type;
-}
-
-constexpr size_t GetNumArgsOf(Opcode op) noexcept {
-    return OpcodeInfo::opcode_info[static_cast<size_t>(op)].num_args;
-}
-
-constexpr Type GetArgTypeOf(Opcode op, size_t arg_index) noexcept {
-    return OpcodeInfo::opcode_info[static_cast<size_t>(op)].arg_types[arg_index];
-}
-
+Type GetTypeOf(Opcode op) noexcept;
+size_t GetNumArgsOf(Opcode op) noexcept;
+Type GetArgTypeOf(Opcode op, size_t arg_index) noexcept;
 std::string_view GetNameOf(Opcode op) noexcept;
 
 /// @brief Determines whether or not this instruction performs an arithmetic shift.
@@ -196,18 +140,6 @@ constexpr bool IsExclusiveMemoryRead(const Opcode op) noexcept {
     case Opcode::A64ExclusiveReadMemory32:
     case Opcode::A64ExclusiveReadMemory64:
     case Opcode::A64ExclusiveReadMemory128:
-    case Opcode::A64AtomicAdd8:
-    case Opcode::A64AtomicAdd16:
-    case Opcode::A64AtomicAdd32:
-    case Opcode::A64AtomicAdd64:
-    case Opcode::A64AtomicSwap8:
-    case Opcode::A64AtomicSwap16:
-    case Opcode::A64AtomicSwap32:
-    case Opcode::A64AtomicSwap64:
-    case Opcode::A64AtomicCas8:
-    case Opcode::A64AtomicCas16:
-    case Opcode::A64AtomicCas32:
-    case Opcode::A64AtomicCas64:
         return true;
 
     default:
@@ -227,6 +159,16 @@ constexpr bool IsExclusiveMemoryWrite(const Opcode op) noexcept {
     case Opcode::A64ExclusiveWriteMemory32:
     case Opcode::A64ExclusiveWriteMemory64:
     case Opcode::A64ExclusiveWriteMemory128:
+        return true;
+
+    default:
+        return false;
+    }
+}
+
+/// @brief Determines whether or not this instruction performs a native LSE atomic read-modify-write.
+constexpr bool IsAtomicMemoryOp(const Opcode op) noexcept {
+    switch (op) {
     case Opcode::A64AtomicAdd8:
     case Opcode::A64AtomicAdd16:
     case Opcode::A64AtomicAdd32:
@@ -235,10 +177,22 @@ constexpr bool IsExclusiveMemoryWrite(const Opcode op) noexcept {
     case Opcode::A64AtomicSwap16:
     case Opcode::A64AtomicSwap32:
     case Opcode::A64AtomicSwap64:
-    case Opcode::A64AtomicCas8:
-    case Opcode::A64AtomicCas16:
-    case Opcode::A64AtomicCas32:
-    case Opcode::A64AtomicCas64:
+    case Opcode::A64AtomicClear8:
+    case Opcode::A64AtomicClear16:
+    case Opcode::A64AtomicClear32:
+    case Opcode::A64AtomicClear64:
+    case Opcode::A64AtomicSet8:
+    case Opcode::A64AtomicSet16:
+    case Opcode::A64AtomicSet32:
+    case Opcode::A64AtomicSet64:
+    case Opcode::A64AtomicEor8:
+    case Opcode::A64AtomicEor16:
+    case Opcode::A64AtomicEor32:
+    case Opcode::A64AtomicEor64:
+    case Opcode::A64AtomicCompareAndSwap8:
+    case Opcode::A64AtomicCompareAndSwap16:
+    case Opcode::A64AtomicCompareAndSwap32:
+    case Opcode::A64AtomicCompareAndSwap64:
         return true;
 
     default:
@@ -248,12 +202,12 @@ constexpr bool IsExclusiveMemoryWrite(const Opcode op) noexcept {
 
 /// @brief Determines whether or not this instruction performs any kind of memory read.
 constexpr bool IsMemoryRead(const Opcode op) noexcept {
-    return IsSharedMemoryRead(op) || IsExclusiveMemoryRead(op);
+    return IsSharedMemoryRead(op) || IsExclusiveMemoryRead(op) || IsAtomicMemoryOp(op);
 }
 
 /// @brief Determines whether or not this instruction performs any kind of memory write.
 constexpr bool IsMemoryWrite(const Opcode op) noexcept {
-    return IsSharedMemoryWrite(op) || IsExclusiveMemoryWrite(op);
+    return IsSharedMemoryWrite(op) || IsExclusiveMemoryWrite(op) || IsAtomicMemoryOp(op);
 }
 
 /// @brief Determines whether or not this instruction performs any kind of memory access.
@@ -651,7 +605,8 @@ constexpr bool AltersExclusiveState(const Opcode op) noexcept {
     return op == Opcode::A32ClearExclusive
         || op == Opcode::A64ClearExclusive
         || IsExclusiveMemoryRead(op)
-        || IsExclusiveMemoryWrite(op);
+        || IsExclusiveMemoryWrite(op)
+        || IsAtomicMemoryOp(op);
 }
 
 /// @brief Determines whether or not this instruction accesses a coprocessor.

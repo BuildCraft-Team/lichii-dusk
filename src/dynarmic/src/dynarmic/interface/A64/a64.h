@@ -22,8 +22,7 @@
 namespace Dynarmic {
 namespace A64 {
 
-/// An empty code cache for UserConfig::shared_code_cache (x64 backend only).
-/// Returns nullptr when the backend cannot safely share executable memory.
+struct SharedCodeCache;
 std::shared_ptr<SharedCodeCache> MakeSharedCodeCache();
 
 #if defined(__x86_64__) || defined(_M_X64)
@@ -39,7 +38,6 @@ public:
     ~Jit();
 
 #if defined(__x86_64__) || defined(_M_X64)
-    /// Once per mapped module, before any Jit attached to this cache starts executing.
     StaticStats CompileStatic(std::uint64_t base, std::span<const std::uint32_t> text,
                               std::size_t max_blocks);
     StaticStats GetStaticStats(std::uint64_t base) const;
@@ -107,6 +105,10 @@ public:
     /// Modify all general-purpose registers.
     void SetRegisters(const std::array<std::uint64_t, 31>& value);
 
+    /// Direct pointer access to general-purpose registers (x0..x30).
+    std::uint64_t* RegistersData() noexcept;
+    const std::uint64_t* RegistersData() const noexcept;
+
     /// Read floating point and SIMD register.
     Vector GetVector(std::size_t index) const;
     /// Modify floating point and SIMD register.
@@ -116,6 +118,10 @@ public:
     std::array<Vector, 32> GetVectors() const;
     /// Modify all floating point and SIMD registers.
     void SetVectors(const std::array<Vector, 32>& value);
+
+    /// Direct pointer access to floating point and SIMD registers (64 x u64).
+    std::uint64_t* VectorsData() noexcept;
+    const std::uint64_t* VectorsData() const noexcept;
 
     /// View FPCR.
     std::uint32_t GetFpcr() const;
@@ -134,6 +140,15 @@ public:
 
     /// Clears exclusive state for this core.
     void ClearExclusiveState();
+
+    /// Read TPIDR_EL0 cached in JIT state.
+    std::uint64_t GetTpidrEl0() const;
+    /// Modify TPIDR_EL0 cached in JIT state.
+    void SetTpidrEl0(std::uint64_t value);
+    /// Modify TPIDRRO_EL0 cached in JIT state.
+    void SetTpidrroEl0(std::uint64_t value);
+    /// Update pointer to byte set to 1 by inlined fast SVCs (0x10 / 0x1E).
+    void SetEnteredKernelPtr(std::uint8_t* ptr);
 
     /**
      * Returns true if Jit::Run was called but hasn't returned yet.

@@ -430,6 +430,14 @@ void ArmDynarmic64::MakeJit(Common::PageTable* page_table, std::size_t address_s
     // System registers
     config.tpidrro_el0 = &m_cb->m_tpidrro_el0;
     config.tpidr_el0 = &m_cb->m_tpidr_el0;
+#if defined(ARCHITECTURE_x86_64)
+    config.inline_tpidr_in_jit_state = true;
+    static const bool getset_forward = [] {
+        const char* v = std::getenv("EDEN_NX2_GETSET_FORWARD");
+        return v == nullptr || v[0] != '0';
+    }();
+    config.getset_cross_width_forwarding = getset_forward;
+#endif
     config.dczid_el0 = 4;
     config.ctr_el0 = 0x8444c004;
     // 31.25 MHz for Switch 2 titles (Common::WallClock::SetGuestCNTFRQ, set at boot).
@@ -451,6 +459,18 @@ void ArmDynarmic64::MakeJit(Common::PageTable* page_table, std::size_t address_s
             config.inline_cntpct_last = &m_cb->m_last_cntpct;
             config.inline_cntpct_spin_ticks =
                 CntpctPauseEnabled() ? static_cast<u16>(m_cb->m_spin_ticks) : 0;
+            if (Common::g_wall_clock.IsNative() &&
+                mode->load(std::memory_order_relaxed) == 0) {
+                static_assert(sizeof(std::atomic<u64>) == sizeof(u64) &&
+                              alignof(std::atomic<u64>) == alignof(u64));
+                config.inline_cntpct_rdtsc_factor =
+                    reinterpret_cast<const std::uint64_t*>(&Common::g_wall_clock.cntpct_rdtsc_factor);
+                config.inline_cntpct_pause_streak = 8;
+                config.inline_cntpct_pause_count =
+                    (m_core_index == 0 || !CntpctPauseEnabled()) ? std::uint8_t{0} : std::uint8_t{1};
+                config.core_index = static_cast<std::uint32_t>(m_core_index);
+                config.inline_fast_svcs = true;
+            }
         }
     }
 #endif
@@ -612,6 +632,8 @@ void ArmDynarmic64::MakeJit(Common::PageTable* page_table, std::size_t address_s
 #endif
     m_shared_code_cache = config.shared_code_cache;
     m_jit.emplace(config);
+    m_jit->SetTpidrroEl0(m_cb->m_tpidrro_el0);
+    m_jit->SetTpidrEl0(m_cb->m_tpidr_el0);
 }
 
 #ifdef ARCHITECTURE_x86_64
@@ -720,15 +742,11 @@ u32 ArmDynarmic64::GetSvcNumber() const {
 }
 
 void ArmDynarmic64::GetSvcArguments(std::span<uint64_t, 8> args) const {
-    Dynarmic::A64::Jit const& j = *m_jit;
-    for (size_t i = 0; i < 8; i++)
-        args[i] = j.GetRegister(i);
+    std::memcpy(args.data(), m_jit->RegistersData(), 8 * sizeof(u64));
 }
 
 void ArmDynarmic64::SetSvcArguments(std::span<const uint64_t, 8> args) {
-    Dynarmic::A64::Jit& j = *m_jit;
-    for (size_t i = 0; i < 8; i++)
-        j.SetRegister(i, args[i]);
+    std::memcpy(m_jit->RegistersData(), args.data(), 8 * sizeof(u64));
 }
 
 const Kernel::DebugWatchpoint* ArmDynarmic64::HaltedWatchpoint() const {
@@ -760,42 +778,38 @@ ArmDynarmic64::~ArmDynarmic64() {
 
 void ArmDynarmic64::SetTpidrroEl0(u64 value) {
     m_cb->m_tpidrro_el0 = value;
+    m_jit->SetTpidrroEl0(value);
 }
 
 void ArmDynarmic64::GetContext(Kernel::Svc::ThreadContext& ctx) const {
+    static_assert(offsetof(Kernel::Svc::ThreadContext, fp) == 29 * sizeof(u64));
+    static_assert(offsetof(Kernel::Svc::ThreadContext, lr) == 30 * sizeof(u64));
+    static_assert(sizeof(ctx.v) == 64 * sizeof(u64));
     Dynarmic::A64::Jit const& j = *m_jit;
-    auto gpr = j.GetRegisters();
-    auto fpr = j.GetVectors();
-    // TODO: this is inconvenient
-    for (size_t i = 0; i < 29; i++)
-        ctx.r[i] = gpr[i];
-    ctx.fp = gpr[29];
-    ctx.lr = gpr[30];
+    std::memcpy(ctx.r.data(), j.RegistersData(), 31 * sizeof(u64));
     ctx.sp = j.GetSP();
     ctx.pc = j.GetPC();
     ctx.pstate = j.GetPstate();
-    ctx.v = fpr;
+    std::memcpy(ctx.v.data(), j.VectorsData(), sizeof(ctx.v));
     ctx.fpcr = j.GetFpcr();
     ctx.fpsr = j.GetFpsr();
-    ctx.tpidr = m_cb->m_tpidr_el0;
+    ctx.tpidr = j.GetTpidrEl0();
 }
 
 void ArmDynarmic64::SetContext(const Kernel::Svc::ThreadContext& ctx) {
+    static_assert(offsetof(Kernel::Svc::ThreadContext, fp) == 29 * sizeof(u64));
+    static_assert(offsetof(Kernel::Svc::ThreadContext, lr) == 30 * sizeof(u64));
+    static_assert(sizeof(ctx.v) == 64 * sizeof(u64));
     Dynarmic::A64::Jit& j = *m_jit;
-    // TODO: this is inconvenient
-    std::array<u64, 31> gpr;
-    for (size_t i = 0; i < 29; i++)
-        gpr[i] = ctx.r[i];
-    gpr[29] = ctx.fp;
-    gpr[30] = ctx.lr;
-    j.SetRegisters(gpr);
+    std::memcpy(j.RegistersData(), ctx.r.data(), 31 * sizeof(u64));
     j.SetSP(ctx.sp);
     j.SetPC(ctx.pc);
     j.SetPstate(ctx.pstate);
-    j.SetVectors(ctx.v);
+    std::memcpy(j.VectorsData(), ctx.v.data(), sizeof(ctx.v));
     j.SetFpcr(ctx.fpcr);
     j.SetFpsr(ctx.fpsr);
     m_cb->m_tpidr_el0 = ctx.tpidr;
+    j.SetTpidrEl0(ctx.tpidr);
 }
 
 void ArmDynarmic64::SignalInterrupt(Kernel::KThread* thread) {

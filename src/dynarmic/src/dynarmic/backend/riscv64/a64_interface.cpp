@@ -147,6 +147,23 @@ struct Jit::Impl final {
         //jit_state.exclusive_state = 0;
     }
 
+    u64 GetTpidrEl0() const {
+        return conf.tpidr_el0 ? *conf.tpidr_el0 : 0;
+    }
+
+    void SetTpidrEl0(u64) {}
+
+    void SetTpidrroEl0(u64) {}
+
+    // No guest state on this backend yet; give callers zeroed storage.
+    u64* RegistersData() noexcept {
+        return regs_stub.data();
+    }
+
+    u64* VectorsData() noexcept {
+        return vec_stub.data();
+    }
+
     bool IsExecuting() const {
         return is_executing;
     }
@@ -175,6 +192,8 @@ private:
     boost::icl::interval_set<u64> invalid_cache_ranges;
     bool invalidate_entire_cache = false;
     std::mutex invalidation_mutex;
+    std::array<u64, 31> regs_stub{};
+    std::array<u64, 64> vec_stub{};
 };
 
 Jit::Jit(UserConfig conf) : impl(std::make_unique<Jit::Impl>(this, conf)) {}
@@ -252,6 +271,22 @@ std::array<Vector, 32> Jit::GetVectors() const {
     return impl->GetVectors();
 }
 
+u64* Jit::RegistersData() noexcept {
+    return impl->RegistersData();
+}
+
+const u64* Jit::RegistersData() const noexcept {
+    return impl->RegistersData();
+}
+
+u64* Jit::VectorsData() noexcept {
+    return impl->VectorsData();
+}
+
+const u64* Jit::VectorsData() const noexcept {
+    return impl->VectorsData();
+}
+
 void Jit::SetVectors(const std::array<Vector, 32>& value) {
     impl->SetVectors(value);
 }
@@ -284,12 +319,22 @@ void Jit::ClearExclusiveState() {
     impl->ClearExclusiveState();
 }
 
-bool Jit::IsExecuting() const {
-    return impl->IsExecuting();
+u64 Jit::GetTpidrEl0() const {
+    return impl->GetTpidrEl0();
 }
 
-std::shared_ptr<SharedCodeCache> MakeSharedCodeCache() {
-    return nullptr;
+void Jit::SetTpidrEl0(u64 value) {
+    impl->SetTpidrEl0(value);
+}
+
+void Jit::SetTpidrroEl0(u64 value) {
+    impl->SetTpidrroEl0(value);
+}
+
+void Jit::SetEnteredKernelPtr(u8*) {}
+
+bool Jit::IsExecuting() const {
+    return impl->IsExecuting();
 }
 
 std::string Jit::Disassemble() const {

@@ -59,10 +59,8 @@ static Xbyak::Address MJitStateExtReg(A32::ExtReg reg) {
     UNREACHABLE();
 }
 
-A32EmitContext::A32EmitContext(const A32::UserConfig& conf, RegAlloc& reg_alloc, IR::Block& block,
-                               LabelPool& shared_labels, std::vector<DeferredEmit>& deferred_emits,
-                               std::vector<DeferredEmit>& far_deferred_emits)
-    : EmitContext(reg_alloc, block, shared_labels, deferred_emits, far_deferred_emits)
+A32EmitContext::A32EmitContext(const A32::UserConfig& conf, RegAlloc& reg_alloc, IR::Block& block, boost::container::stable_vector<Xbyak::Label>& shared_labels)
+    : EmitContext(reg_alloc, block, shared_labels)
     , conf(conf)
 {}
 
@@ -91,8 +89,8 @@ A32EmitX64::A32EmitX64(BlockOfCode& code, A32::UserConfig conf, A32::Jit* jit_in
     ClearFastDispatchTable();
 
     if (conf.fastmem_pointer.has_value()) {
-        exception_handler.SetFastmemCallback([this](u64 rip_, u64 jit_state) {
-            return FastmemCallback(rip_, jit_state);
+        exception_handler.SetFastmemCallback([this](u64 rip_) {
+            return FastmemCallback(rip_);
         });
     }
 }
@@ -107,6 +105,7 @@ A32EmitX64::BlockDescriptor A32EmitX64::Emit(IR::Block& block) {
     code.EnableWriting();
     this->reg_alloc.Reset([this] {
         std::bitset<32> gprs{any_gpr};
+        gprs.reset(size_t(HostLoc::RBP));
         if (conf.fastmem_pointer)
             gprs.reset(size_t(HostLoc::R13));
         if (conf.page_table)
@@ -114,9 +113,7 @@ A32EmitX64::BlockDescriptor A32EmitX64::Emit(IR::Block& block) {
         return gprs;
     }(), any_xmm);
 
-    deferred_emits.clear();
-    far_deferred_emits.clear();
-    A32EmitContext ctx{conf, reg_alloc, block, shared_labels, deferred_emits, far_deferred_emits};
+    A32EmitContext ctx{conf, reg_alloc, block, shared_labels};
 
     // Start emitting.
     code.align();
@@ -196,9 +193,7 @@ finish_this_inst:
 
     auto const bdesc = RegisterBlock(descriptor, entrypoint, size);
     code.DisableWriting();
-    deferred_emits.clear();
-    far_deferred_emits.clear();
-    shared_labels.Clear();
+    shared_labels.clear();
     return bdesc;
 }
 

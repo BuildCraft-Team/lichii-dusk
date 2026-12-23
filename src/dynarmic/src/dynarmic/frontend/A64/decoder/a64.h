@@ -36,17 +36,8 @@ static std::optional<ReturnType> Decode(V& visitor, u32 instruction) noexcept {
         u32 mask;
         u32 expect;
     };
-    struct Bucket {
-        u32 offset;
-        u16 count;
-    };
-    struct FlatTable {
-        alignas(64) std::array<Bucket, 0x1000> buckets{};
-        std::vector<Handler> handlers;
-    };
-    static const FlatTable table = [&] {
-        std::vector<std::vector<Handler>> t(0x1000);
-        size_t total = 0;
+    alignas(64) static const std::array<std::vector<Handler>, 0x1000> table = [&] {
+        std::array<std::vector<Handler>, 0x1000> t{};
         for (size_t i = 0; i < t.size(); ++i) {
 #define INST(fn, name, bitstring) \
     do { \
@@ -59,21 +50,12 @@ static std::optional<ReturnType> Decode(V& visitor, u32 instruction) noexcept {
     } while (0);
 #include "./a64.inc"
 #undef INST
-            total += t[i].size();
         }
-        FlatTable flat;
-        flat.handlers.reserve(total);
-        for (size_t i = 0; i < t.size(); ++i) {
-            flat.buckets[i] = {static_cast<u32>(flat.handlers.size()), static_cast<u16>(t[i].size())};
-            flat.handlers.insert(flat.handlers.end(), t[i].begin(), t[i].end());
-        }
-        return flat;
+        return t;
     }();
-    const Bucket bucket = table.buckets[make_fast_index(instruction)];
-    const Handler* const entries = table.handlers.data() + bucket.offset;
-    for (u16 k = 0; k < bucket.count; ++k)
-        if ((instruction & entries[k].mask) == entries[k].expect)
-            return entries[k].fn(visitor, instruction);
+    for (auto const& e : table[make_fast_index(instruction)])
+        if ((instruction & e.mask) == e.expect)
+            return e.fn(visitor, instruction);
     return std::nullopt;
 }
 

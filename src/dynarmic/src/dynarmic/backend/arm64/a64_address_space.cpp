@@ -371,7 +371,11 @@ A64AddressSpace::A64AddressSpace(const A64::UserConfig& conf)
 void A64AddressSpace::GenerateIR(IR::Block& ir_block, IR::LocationDescriptor descriptor) const {
     ir_block.Reset(descriptor);
     const auto get_code = [this](u64 vaddr) { return conf.callbacks->MemoryReadCode(vaddr); };
-    A64::Translate(ir_block, A64::LocationDescriptor{descriptor}, get_code, {conf.define_unpredictable_behaviour, conf.wall_clock_cntpct});
+    A64::TranslationOptions translate_options{};
+    translate_options.define_unpredictable_behaviour = conf.define_unpredictable_behaviour;
+    translate_options.wall_clock_cntpct = conf.wall_clock_cntpct;
+    translate_options.hook_isb = conf.hook_isb;
+    A64::Translate(ir_block, A64::LocationDescriptor{descriptor}, get_code, translate_options);
     Optimization::Optimize(ir_block, conf, {});
 }
 

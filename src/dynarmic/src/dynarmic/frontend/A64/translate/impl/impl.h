@@ -21,11 +21,13 @@ namespace Dynarmic::A64 {
 struct TranslatorVisitor final {
     using instruction_return_type = bool;
 
-    explicit TranslatorVisitor(IR::Block& block, LocationDescriptor descriptor, TranslationOptions options)
-            : ir(block, descriptor), options(std::move(options)) {}
+    explicit TranslatorVisitor(IR::Block& block, LocationDescriptor descriptor, TranslationOptions options,
+                               const MemoryReadCodeFuncType* memory_read_code = nullptr)
+            : ir(block, descriptor), options(std::move(options)), memory_read_code(memory_read_code) {}
 
     A64::IREmitter ir;
     TranslationOptions options;
+    const MemoryReadCodeFuncType* memory_read_code = nullptr;
 
     bool UnpredictableInstruction();
     bool DecodeError();

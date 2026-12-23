@@ -31,7 +31,7 @@ constexpr size_t page_table_const_mask = (1 << page_table_const_bits) - 1;
 
 /// Where cold deferred code goes: the far region when there is one.
 template<typename Ctx>
-std::vector<DeferredEmit>& ColdEmits(BlockOfCode& code, Ctx& ctx) {
+std::vector<std::function<void()>>& ColdEmits(BlockOfCode& code, Ctx& ctx) {
     return code.HasFarCode() ? ctx.far_deferred_emits : ctx.deferred_emits;
 }
 
@@ -100,10 +100,19 @@ template<>
     }
 
     // check for marked bit, use as unmapped if marked
-	if (ctx.conf.page_table_marked_bit) {
-        code.bt(page, *ctx.conf.page_table_marked_bit);
-        code.jc(abort, code.T_NEAR);
-	}
+    if (ctx.conf.page_table_marked_bit) {
+        const u8 bit = static_cast<u8>(*ctx.conf.page_table_marked_bit);
+        if (bit < 8) {
+            code.test(page.cvt8(), u32(1u << bit));
+            code.jnz(abort, code.T_NEAR);
+        } else if (bit < 32) {
+            code.test(page.cvt32(), u32(1u << bit));
+            code.jnz(abort, code.T_NEAR);
+        } else {
+            code.bt(page, bit);
+            code.jc(abort, code.T_NEAR);
+        }
+    }
     // mask away attributes
     if (ctx.conf.page_table_pointer_mask == 0) {
         code.test(page, page);
@@ -134,7 +143,7 @@ template<>
     const size_t unused_top_bits = 64 - ctx.conf.page_table_address_space_bits;
 
     const Xbyak::Reg64 page = ctx.reg_alloc.ScratchGpr(code);
-    const Xbyak::Reg64 tmp = ctx.conf.absolute_offset_page_table && ctx.conf.page_table_pointer_mask == 0 ? page : ctx.reg_alloc.ScratchGpr(code);
+    const Xbyak::Reg64 tmp = ctx.conf.absolute_offset_page_table ? page : ctx.reg_alloc.ScratchGpr(code);
 
     EmitDetectMisalignedVAddr(code, ctx, bitsize, abort, vaddr, tmp);
 
@@ -176,8 +185,17 @@ template<>
 
     // check for marked bit, use as unmapped if marked
     if (ctx.conf.page_table_marked_bit) {
-        code.bt(page, *ctx.conf.page_table_marked_bit);
-        code.jc(abort, code.T_NEAR);
+        const u8 bit = static_cast<u8>(*ctx.conf.page_table_marked_bit);
+        if (bit < 8) {
+            code.test(page.cvt8(), u32(1u << bit));
+            code.jnz(abort, code.T_NEAR);
+        } else if (bit < 32) {
+            code.test(page.cvt32(), u32(1u << bit));
+            code.jnz(abort, code.T_NEAR);
+        } else {
+            code.bt(page, bit);
+            code.jc(abort, code.T_NEAR);
+        }
     }
     // mask away attributes
     if (ctx.conf.page_table_pointer_mask == 0) {
@@ -185,8 +203,7 @@ template<>
     } else if (std::in_range<s32>(ctx.conf.page_table_pointer_mask)) {
         code.and_(page, ctx.conf.page_table_pointer_mask);
     } else {
-        code.mov(tmp, ctx.conf.page_table_pointer_mask);
-        code.and_(page, tmp);
+        code.and_(page, qword[code.ABI_JIT_PTR + A64JitState::JitOff(offsetof(A64JitState, page_table_pointer_mask))]);
     }
     // check for sign bit, apply sign extension as needed
     if (ctx.conf.page_table_sign_extension) {
@@ -204,28 +221,15 @@ template<>
 }
 
 template<typename EmitContext>
-bool NeedsFastmemAbortLabel(const EmitContext& ctx);
+Xbyak::RegExp EmitFastmemVAddr(BlockOfCode& code, EmitContext& ctx, Xbyak::Label& abort, Xbyak::Reg64 vaddr, bool& require_abort_handling, std::optional<Xbyak::Reg64> tmp = std::nullopt);
 
 template<>
-[[maybe_unused]] inline bool NeedsFastmemAbortLabel<A32EmitContext>(const A32EmitContext&) {
-    return false;
-}
-
-template<>
-[[maybe_unused]] inline bool NeedsFastmemAbortLabel<A64EmitContext>(const A64EmitContext& ctx) {
-    return ctx.conf.fastmem_address_space_bits < 64 && !ctx.conf.silently_mirror_fastmem;
-}
-
-template<typename EmitContext>
-Xbyak::RegExp EmitFastmemVAddr(BlockOfCode& code, EmitContext& ctx, Xbyak::Label* abort, Xbyak::Reg64 vaddr, bool& require_abort_handling, std::optional<Xbyak::Reg64> tmp = std::nullopt);
-
-template<>
-[[maybe_unused]] Xbyak::RegExp EmitFastmemVAddr<A32EmitContext>(BlockOfCode&, A32EmitContext&, Xbyak::Label*, Xbyak::Reg64 vaddr, bool&, std::optional<Xbyak::Reg64>) {
+[[maybe_unused]] Xbyak::RegExp EmitFastmemVAddr<A32EmitContext>(BlockOfCode&, A32EmitContext&, Xbyak::Label&, Xbyak::Reg64 vaddr, bool&, std::optional<Xbyak::Reg64>) {
     return r13 + vaddr;
 }
 
 template<>
-[[maybe_unused]] Xbyak::RegExp EmitFastmemVAddr<A64EmitContext>(BlockOfCode& code, A64EmitContext& ctx, Xbyak::Label* abort, Xbyak::Reg64 vaddr, bool& require_abort_handling, std::optional<Xbyak::Reg64> tmp) {
+[[maybe_unused]] Xbyak::RegExp EmitFastmemVAddr<A64EmitContext>(BlockOfCode& code, A64EmitContext& ctx, Xbyak::Label& abort, Xbyak::Reg64 vaddr, bool& require_abort_handling, std::optional<Xbyak::Reg64> tmp) {
     auto const unused_top_bits = 64 - ctx.conf.fastmem_address_space_bits;
     if (unused_top_bits == 0) {
         return r13 + vaddr;
@@ -245,10 +249,9 @@ template<>
         }
         return r13 + *tmp;
     } else {
-        ASSERT(abort != nullptr);
         if (ctx.conf.fastmem_address_space_bits < 32) {
             code.test(vaddr, u32(-(1 << ctx.conf.fastmem_address_space_bits)));
-            code.jnz(*abort, code.T_NEAR);
+            code.jnz(abort, code.T_NEAR);
             require_abort_handling = true;
         } else {
             // TODO: Consider having TEST as above but coalesce 64-bit constant in register allocator
@@ -257,16 +260,11 @@ template<>
             }
             code.mov(*tmp, vaddr);
             code.shr(*tmp, int(ctx.conf.fastmem_address_space_bits));
-            code.jnz(*abort, code.T_NEAR);
+            code.jnz(abort, code.T_NEAR);
             require_abort_handling = true;
         }
         return r13 + vaddr;
     }
-}
-
-template<typename EmitContext>
-inline Xbyak::RegExp EmitFastmemVAddr(BlockOfCode& code, EmitContext& ctx, Xbyak::Label& abort, Xbyak::Reg64 vaddr, bool& require_abort_handling, std::optional<Xbyak::Reg64> tmp = std::nullopt) {
-    return EmitFastmemVAddr(code, ctx, &abort, vaddr, require_abort_handling, tmp);
 }
 
 template<std::size_t bitsize>
@@ -313,6 +311,46 @@ const void* EmitReadMemoryMov(BlockOfCode& code, int value_idx, const Xbyak::Reg
         break;
     default:
         UNREACHABLE();
+    }
+    return fastmem_location;
+}
+
+template<std::size_t bitsize>
+const void* EmitReadMemoryMovXmm(BlockOfCode& code, int value_idx, const Xbyak::RegExp& addr) {
+    static_assert(bitsize == 32 || bitsize == 64);
+    const void* fastmem_location = code.getCurr();
+    if constexpr (bitsize == 32) {
+        if (code.HasHostFeature(HostFeature::AVX)) {
+            code.vmovd(Xbyak::Xmm(value_idx), dword[addr]);
+        } else {
+            code.movd(Xbyak::Xmm(value_idx), dword[addr]);
+        }
+    } else {
+        if (code.HasHostFeature(HostFeature::AVX)) {
+            code.vmovq(Xbyak::Xmm(value_idx), qword[addr]);
+        } else {
+            code.movq(Xbyak::Xmm(value_idx), qword[addr]);
+        }
+    }
+    return fastmem_location;
+}
+
+template<std::size_t bitsize>
+const void* EmitWriteMemoryMovXmm(BlockOfCode& code, const Xbyak::RegExp& addr, int value_idx) {
+    static_assert(bitsize == 32 || bitsize == 64);
+    const void* fastmem_location = code.getCurr();
+    if constexpr (bitsize == 32) {
+        if (code.HasHostFeature(HostFeature::AVX)) {
+            code.vmovd(dword[addr], Xbyak::Xmm(value_idx));
+        } else {
+            code.movd(dword[addr], Xbyak::Xmm(value_idx));
+        }
+    } else {
+        if (code.HasHostFeature(HostFeature::AVX)) {
+            code.vmovq(qword[addr], Xbyak::Xmm(value_idx));
+        } else {
+            code.movq(qword[addr], Xbyak::Xmm(value_idx));
+        }
     }
     return fastmem_location;
 }
@@ -413,9 +451,10 @@ void EmitExclusiveTestAndClear(BlockOfCode& code, const UserConfig& conf, Xbyak:
 
     code.mov(tmp, 0xDEAD'DEAD'DEAD'DEAD);
     const size_t processor_count = GetExclusiveMonitorProcessorCount(conf.global_monitor);
-    // The own reservation matches too and is cleared with the others, as CheckAndClear does:
-    // the code then does not depend on the processor.
     for (size_t processor_index = 0; processor_index < processor_count; processor_index++) {
+        if (processor_index == conf.processor_id) {
+            continue;
+        }
         Xbyak::Label ok;
         code.mov(pointer, std::bit_cast<u64>(GetExclusiveMonitorAddressPointer(conf.global_monitor, processor_index)));
         code.cmp(qword[pointer], vaddr);

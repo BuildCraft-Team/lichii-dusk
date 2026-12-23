@@ -102,6 +102,10 @@ struct UserCallbacks {
 
     // Writes through these callbacks may not be aligned.
     virtual void MemoryWrite(VAddr vaddr, std::uint64_t value, std::size_t size) = 0;
+    virtual void MemoryWrite8(VAddr vaddr, std::uint8_t value) { MemoryWrite(vaddr, value, sizeof(std::uint8_t)); }
+    virtual void MemoryWrite16(VAddr vaddr, std::uint16_t value) { MemoryWrite(vaddr, value, sizeof(std::uint16_t)); }
+    virtual void MemoryWrite32(VAddr vaddr, std::uint32_t value) { MemoryWrite(vaddr, value, sizeof(std::uint32_t)); }
+    virtual void MemoryWrite64(VAddr vaddr, std::uint64_t value) { MemoryWrite(vaddr, value, sizeof(std::uint64_t)); }
     virtual void MemoryWrite128(VAddr vaddr, Vector value) = 0;
 
     // Writes through these callbacks may not be aligned.
@@ -213,11 +217,6 @@ struct UserConfig {
     // Minimum size is about 8MiB. Maximum size is about 128MiB (arm64 host) or 2GiB (x64 host).
     // Maximum size is limited by the maximum length of a x86_64 / arm64 jump.
     std::uint32_t code_cache_size = 128 * 1024 * 1024;  // bytes
-
-    /// x64 backend: Jits made with the same cache (MakeSharedCodeCache) run each other's code.
-    /// They must emulate one process (same page table and fastmem arena), count no cycles, use
-    /// compact_block_exits and be destroyed together. The first Jit's config sizes the cache.
-    std::shared_ptr<SharedCodeCache> shared_code_cache;
 
     /// Diagnostics: when set, the x64 backend counts here the dispatcher's C++ block lookups,
     /// compiled blocks, full code cache clears and handled fastmem faults; the arm64 backend
@@ -373,13 +372,42 @@ struct UserConfig {
     /// to avoid writting certain unnecessary code only needed for cycle timers.
     bool wall_clock_cntpct = false;
 
-    /// x64 wall-clock counter: use the high half of fenced RDTSC times this Q0.64 scale.
+    /// x64 only. When non-null (with wall_clock_cntpct), EmitA64GetCNTPCT reads RDTSC inline
+    /// and multiplies high by *inline_cntpct_rdtsc_factor instead of making a C++ HostCall.
+    const std::uint64_t* inline_cntpct_rdtsc_factor = nullptr;
+    /// x64 wall-clock counter fallback: use the high half of fenced RDTSC times this Q0.64 scale.
     /// A null factor or nonzero mode uses GetCNTPCT instead.
     const std::atomic<std::uint64_t>* inline_cntpct_factor = nullptr;
     const std::atomic<std::uint32_t>* inline_cntpct_mode = nullptr;
-    /// The same previous-read slot that GetCNTPCT updates, for the polling pause.
     std::uint64_t* inline_cntpct_last = nullptr;
-    std::uint16_t inline_cntpct_spin_ticks = 0;
+    std::uint64_t inline_cntpct_spin_ticks = 0;
+    std::uint32_t inline_cntpct_pause_streak = 8;
+    std::uint8_t inline_cntpct_pause_count = 1;
+
+    /// x64 only. When true, inline pure read-only SVCs (0x10 GetCurrentProcessorNumber,
+    /// 0x1E GetSystemTick) directly in JIT code without breaking the basic block.
+    bool inline_fast_svcs = false;
+    std::uint32_t core_index = 0;
+    /// Optional pointer to a per-core/thread byte set to 1 when an inlined fast SVC executes.
+    /// Can also be updated dynamically per thread via Jit::SetEnteredKernelPtr.
+    std::uint8_t* entered_kernel_ptr = nullptr;
+    /// Optional direct C thunks invoked with `callbacks` for hot SVCs instead of virtual CallSVC.
+    /// When non-null and followed on the same 4 KiB page by `RET X30`, `SVC; RET` co-emits in one block.
+    void (*fast_svc_0b)(void*) = nullptr;
+    void (*fast_svc_1a)(void*) = nullptr;
+    void (*fast_svc_1b)(void*) = nullptr;
+    void (*fast_svc_1d)(void*) = nullptr;
+
+    /// x64 only. When true, TPIDRRO_EL0 and TPIDR_EL0 are read/written directly inside
+    /// A64JitState ([r15 + off]) instead of dereferencing tpidrro_el0 / tpidr_el0 pointers.
+    /// Callers must synchronize via Jit::SetTpidrroEl0 / Jit::SetTpidrEl0 / Jit::GetTpidrEl0.
+    bool inline_tpidr_in_jit_state = false;
+
+    /// GetSetElimination extras on top of upstream: SetW->GetX, S/D/Q cross-width forwarding,
+    /// TPIDR read caching and the lane-0 extract fold. False restores upstream behaviour.
+    bool getset_cross_width_forwarding = true;
+    /// x64 only. Shared code cache handle (unused with per-core P1-P9f code caches).
+    std::shared_ptr<SharedCodeCache> shared_code_cache;
 
     /// This allows accurately emulating protection fault handlers. If true, we check
     /// for exit after every data memory access by the emulated program.

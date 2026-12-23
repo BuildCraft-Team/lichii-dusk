@@ -93,12 +93,12 @@ private:
     // Current instruction state
     uint8_t current_references = 0; //1
     uint8_t is_being_used_count = 0; //1
-    // Value state, count for LRU selection in registers
-    uint8_t lru_counter : 2 = 0; //1
     // Log 2 of bit width, valid values: log2(1,2,4,8,16,32,128) = (0, 1, 2, 3, 4, 5, 6)
     uint8_t max_bit_width : 4 = 0;
     bool is_scratch : 1 = false; //1
     bool is_set_last_use : 1 = false; //1
+    // Monotonic recency stamp for true LRU selection in registers
+    uint16_t last_used = 0;
     friend class RegAlloc;
 };
 //static_assert(sizeof(HostLocInfo) == 64);
@@ -157,8 +157,28 @@ public:
 
     ArgumentInfo GetArgumentInfo(const IR::Inst* inst) noexcept;
     void RegisterPseudoOperation(const IR::Inst* inst) noexcept;
+    void ConsumeDeadPseudoOp(const IR::Inst* inst) noexcept;
     inline bool IsValueLive(const IR::Inst* inst) const noexcept {
         return !!ValueLocation(inst);
+    }
+    /// Read-only query: if `inst` is currently resident in an XMM register, return it without
+    /// modifying refcounts or register state.
+    inline std::optional<Xbyak::Xmm> CurrentXmm(const IR::Inst* inst) const noexcept {
+        if (!inst) {
+            return std::nullopt;
+        }
+        const auto loc = ValueLocation(inst);
+        if (loc && HostLocIsXMM(*loc)) {
+            return HostLocToXmm(*loc);
+        }
+        return std::nullopt;
+    }
+    inline bool IsLastUse(const Argument& arg) const noexcept {
+        if (arg.IsImmediate()) {
+            return false;
+        }
+        const auto loc = ValueLocation(arg.GetInst());
+        return loc && HostLocIsRegister(*loc) && LocInfo(*loc).IsLastUse();
     }
     inline Xbyak::Reg64 UseGpr(BlockOfCode& code, Argument& arg) noexcept {
         ASSERT(!arg.allocated);
@@ -170,9 +190,7 @@ public:
         arg.allocated = true;
         return HostLocToXmm(UseImpl(code, arg.value, xmm_order));
     }
-    inline OpArg UseOpArg(BlockOfCode& code, Argument& arg) noexcept {
-        return UseGpr(code, arg);
-    }
+    OpArg UseOpArg(BlockOfCode& code, Argument& arg) noexcept;
     inline void Use(BlockOfCode& code, Argument& arg, const HostLoc host_loc) noexcept {
         ASSERT(!arg.allocated);
         arg.allocated = true;
@@ -312,6 +330,7 @@ private:
     u64 occupied_lo = 0;
     u64 occupied_hi = 0;
     mutable u32 touched_regs = 0;
+    mutable uint16_t lru_clock = 0;
     bool spill_to_gpr = false;
     bool scratch_copy = false;
     std::optional<s32> spill_jit_offset;

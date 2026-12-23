@@ -10,32 +10,36 @@
 
 #include <cstddef>
 
+#include "common/common_types.h"
+
 namespace Dynarmic::Backend::X64 {
 
 struct JitStateInfo {
     template<typename JitStateType>
     JitStateInfo(const JitStateType&, size_t rsb_ptr_mask_ = JitStateType::RSB_PTR_MASK)
-            : offsetof_guest_MXCSR(offsetof(JitStateType, guest_MXCSR))
-            , offsetof_asimd_MXCSR(offsetof(JitStateType, asimd_MXCSR))
-            , offsetof_rsb_ptr(offsetof(JitStateType, rsb_ptr))
+            : jit_state_bias(JitStateType::JIT_STATE_BIAS)
+            , offsetof_guest_MXCSR(JitStateType::JitOff(offsetof(JitStateType, guest_MXCSR)))
+            , offsetof_asimd_MXCSR(JitStateType::JitOff(offsetof(JitStateType, asimd_MXCSR)))
+            , offsetof_rsb_ptr(JitStateType::JitOff(offsetof(JitStateType, rsb_ptr)))
             , rsb_ptr_mask(rsb_ptr_mask_ & JitStateType::RSB_PTR_MASK)
-            , offsetof_rsb_location_descriptors(offsetof(JitStateType, rsb_location_descriptors))
-            , offsetof_rsb_codeptrs(offsetof(JitStateType, rsb_codeptrs))
-            , offsetof_cpsr_nzcv(offsetof(JitStateType, cpsr_nzcv))
-            , offsetof_fpsr_exc(offsetof(JitStateType, fpsr_exc))
-            , offsetof_fpsr_qc(offsetof(JitStateType, fpsr_qc))
-            , offsetof_halt_reason(offsetof(JitStateType, halt_reason)) {}
+            , offsetof_rsb_location_descriptors(JitStateType::JitOff(offsetof(JitStateType, rsb_location_descriptors)))
+            , offsetof_rsb_codeptrs(JitStateType::JitOff(offsetof(JitStateType, rsb_codeptrs)))
+            , offsetof_cpsr_nzcv(JitStateType::JitOff(offsetof(JitStateType, cpsr_nzcv)))
+            , offsetof_fpsr_exc(JitStateType::JitOff(offsetof(JitStateType, fpsr_exc)))
+            , offsetof_fpsr_qc(JitStateType::JitOff(offsetof(JitStateType, fpsr_qc)))
+            , offsetof_halt_reason(JitStateType::JitOff(offsetof(JitStateType, halt_reason))) {}
 
-    const size_t offsetof_guest_MXCSR;
-    const size_t offsetof_asimd_MXCSR;
-    const size_t offsetof_rsb_ptr;
+    const s32 jit_state_bias;
+    const s32 offsetof_guest_MXCSR;
+    const s32 offsetof_asimd_MXCSR;
+    const s32 offsetof_rsb_ptr;
     const size_t rsb_ptr_mask;
-    const size_t offsetof_rsb_location_descriptors;
-    const size_t offsetof_rsb_codeptrs;
-    const size_t offsetof_cpsr_nzcv;
-    const size_t offsetof_fpsr_exc;
-    const size_t offsetof_fpsr_qc;
-    const size_t offsetof_halt_reason;
+    const s32 offsetof_rsb_location_descriptors;
+    const s32 offsetof_rsb_codeptrs;
+    const s32 offsetof_cpsr_nzcv;
+    const s32 offsetof_fpsr_exc;
+    const s32 offsetof_fpsr_qc;
+    const s32 offsetof_halt_reason;
 };
 
 }  // namespace Dynarmic::Backend::X64

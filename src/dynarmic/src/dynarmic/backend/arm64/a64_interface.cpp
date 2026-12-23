@@ -136,6 +136,14 @@ struct Jit::Impl final {
         current_state.exclusive_state = false;
     }
 
+    std::uint64_t GetTpidrEl0() const {
+        return conf.tpidr_el0 ? *conf.tpidr_el0 : 0;
+    }
+
+    void SetTpidrEl0(std::uint64_t) {}
+
+    void SetTpidrroEl0(std::uint64_t) {}
+
     bool IsExecuting() const {
         return is_executing;
     }
@@ -283,6 +291,22 @@ std::array<Vector, 32> Jit::GetVectors() const {
     return ret;
 }
 
+std::uint64_t* Jit::RegistersData() noexcept {
+    return impl->Regs().data();
+}
+
+const std::uint64_t* Jit::RegistersData() const noexcept {
+    return impl->Regs().data();
+}
+
+std::uint64_t* Jit::VectorsData() noexcept {
+    return impl->VecRegs().data();
+}
+
+const std::uint64_t* Jit::VectorsData() const noexcept {
+    return impl->VecRegs().data();
+}
+
 void Jit::SetVectors(const std::array<Vector, 32>& value) {
     std::memcpy(impl->VecRegs().data(), value.data(), sizeof(value));
 }
@@ -315,12 +339,22 @@ void Jit::ClearExclusiveState() {
     impl->ClearExclusiveState();
 }
 
-bool Jit::IsExecuting() const {
-    return impl->IsExecuting();
+std::uint64_t Jit::GetTpidrEl0() const {
+    return impl->GetTpidrEl0();
 }
 
-std::shared_ptr<SharedCodeCache> MakeSharedCodeCache() {
-    return nullptr;
+void Jit::SetTpidrEl0(std::uint64_t value) {
+    impl->SetTpidrEl0(value);
+}
+
+void Jit::SetTpidrroEl0(std::uint64_t value) {
+    impl->SetTpidrroEl0(value);
+}
+
+void Jit::SetEnteredKernelPtr(std::uint8_t*) {}
+
+bool Jit::IsExecuting() const {
+    return impl->IsExecuting();
 }
 
 std::string Jit::Disassemble() const {

@@ -23,6 +23,7 @@
 #include "dynarmic/interface/A64/config.h"
 #include "dynarmic/interface/optimization_flags.h"
 #include "dynarmic/common/safe_ops.h"
+#include "dynarmic/ir/acc_type.h"
 #include "dynarmic/ir/basic_block.h"
 #include "dynarmic/ir/microinstruction.h"
 #include "dynarmic/ir/opcodes.h"
@@ -83,6 +84,82 @@ static void ConstantMemoryReads(IR::Block& block, A32::UserCallbacks* cb) {
             break;
         }
     }
+}
+
+static bool A64ConstantMemoryReads(IR::Block& block, A64::UserCallbacks* cb) {
+    bool changed = false;
+    const auto is_unordered = [](IR::AccType acctype) {
+        return acctype == IR::AccType::NORMAL || acctype == IR::AccType::VEC ||
+               acctype == IR::AccType::STREAM || acctype == IR::AccType::VECSTREAM ||
+               acctype == IR::AccType::UNPRIV;
+    };
+    const auto is_readonly_range = [cb](u64 vaddr, size_t size) {
+        if (!cb->IsReadOnlyMemory(vaddr)) {
+            return false;
+        }
+        if (size <= 1) {
+            return true;
+        }
+        const u64 last = vaddr + (size - 1);
+        return last >= vaddr && cb->IsReadOnlyMemory(last);
+    };
+    for (auto& inst : block.instructions) {
+        switch (inst.GetOpcode()) {
+        case IR::Opcode::A64ReadMemory8:
+            if (inst.GetArg(1).IsImmediate() && is_unordered(inst.GetArg(2).GetAccType())) {
+                const u64 vaddr = inst.GetArg(1).GetU64();
+                if (is_readonly_range(vaddr, sizeof(u8))) {
+                    inst.ReplaceUsesWith(IR::Value{u8(cb->MemoryRead(vaddr, sizeof(u8)))});
+                    changed = true;
+                }
+            }
+            break;
+        case IR::Opcode::A64ReadMemory16:
+            if (inst.GetArg(1).IsImmediate() && is_unordered(inst.GetArg(2).GetAccType())) {
+                const u64 vaddr = inst.GetArg(1).GetU64();
+                if (is_readonly_range(vaddr, sizeof(u16))) {
+                    inst.ReplaceUsesWith(IR::Value{u16(cb->MemoryRead(vaddr, sizeof(u16)))});
+                    changed = true;
+                }
+            }
+            break;
+        case IR::Opcode::A64ReadMemory32:
+            if (inst.GetArg(1).IsImmediate() && is_unordered(inst.GetArg(2).GetAccType())) {
+                const u64 vaddr = inst.GetArg(1).GetU64();
+                if (is_readonly_range(vaddr, sizeof(u32))) {
+                    inst.ReplaceUsesWith(IR::Value{u32(cb->MemoryRead(vaddr, sizeof(u32)))});
+                    changed = true;
+                }
+            }
+            break;
+        case IR::Opcode::A64ReadMemory64:
+            if (inst.GetArg(1).IsImmediate() && is_unordered(inst.GetArg(2).GetAccType())) {
+                const u64 vaddr = inst.GetArg(1).GetU64();
+                if (is_readonly_range(vaddr, sizeof(u64))) {
+                    inst.ReplaceUsesWith(IR::Value{u64(cb->MemoryRead(vaddr, sizeof(u64)))});
+                    changed = true;
+                }
+            }
+            break;
+        case IR::Opcode::A64ReadMemory128:
+            if (inst.GetArg(1).IsImmediate() && is_unordered(inst.GetArg(2).GetAccType())) {
+                const u64 vaddr = inst.GetArg(1).GetU64();
+                if (is_readonly_range(vaddr, 16)) {
+                    const A64::Vector vec = cb->MemoryRead128(vaddr);
+                    if (vec[0] == 0 && vec[1] == 0) {
+                        A64::IREmitter ir{block};
+                        ir.SetInsertionPointBefore(&inst);
+                        inst.ReplaceUsesWith(ir.ZeroVector());
+                        changed = true;
+                    }
+                }
+            }
+            break;
+        default:
+            break;
+        }
+    }
+    return changed;
 }
 
 static void FlagsPass(IR::Block& block) {
@@ -444,7 +521,7 @@ static void A32GetSetElimination(IR::Block& block, A32GetSetEliminationOptions) 
 }
 
 static void A64CallbackConfigPass(IR::Block& block, const A64::UserConfig& conf) {
-    if (conf.hook_data_cache_operations || !block.HasDcOp()) {
+    if (conf.hook_data_cache_operations) {
         return;
     }
 
@@ -495,7 +572,7 @@ static void ReplaceUsesWith(IR::Inst& inst, bool is_32_bit, u64 value) {
     }
 }
 
-static void A64GetSetElimination(IR::Block& block) {
+static void A64GetSetElimination(IR::Block& block, bool cross_width) {
     using Iterator = IR::Block::iterator;
 
     enum class TrackingType {
@@ -512,19 +589,17 @@ static void A64GetSetElimination(IR::Block& block) {
         IR::Value register_value;
         TrackingType tracking_type;
         Iterator last_set_instruction;
-        bool set_instruction_present;
+        bool set_instruction_present = false;
     };
     std::array<RegisterInfo, 31> reg_info;
     std::array<RegisterInfo, 32> vec_info;
     RegisterInfo sp_info;
     RegisterInfo nzcv_info;
-    u32 reg_valid = 0;
-    u32 vec_valid = 0;
-    bool sp_valid = false;
-    bool nzcv_valid = false;
+    IR::Value tpidrro_value;
+    IR::Value tpidr_value;
 
-    const auto do_set = [&block](RegisterInfo& info, bool is_valid, IR::Value value, Iterator set_inst, TrackingType tracking_type) {
-        if (is_valid && info.set_instruction_present) {
+    const auto do_set = [&block](RegisterInfo& info, IR::Value value, Iterator set_inst, TrackingType tracking_type) {
+        if (info.set_instruction_present) {
             info.last_set_instruction->Invalidate();
             block.Instructions().erase(info.last_set_instruction);
         }
@@ -533,10 +608,51 @@ static void A64GetSetElimination(IR::Block& block) {
         info.set_instruction_present = true;
         info.last_set_instruction = set_inst;
     };
-    const auto do_get = [&block](RegisterInfo& info, bool is_valid, Iterator get_inst, TrackingType tracking_type) {
-        if (is_valid && !info.register_value.IsEmpty() && info.tracking_type == tracking_type) {
+    const auto is_upper_64_zero = [](IR::Value v) -> bool {
+        if (v.IsImmediate()) {
+            return false;
+        }
+        switch (v.GetInstRecursive()->GetOpcode()) {
+        case IR::Opcode::VectorZeroUpper:
+        case IR::Opcode::ZeroExtendLongToQuad:
+        case IR::Opcode::A64GetD:
+        case IR::Opcode::A64GetS:
+        case IR::Opcode::ZeroVector:
+            return true;
+        default:
+            return false;
+        }
+    };
+    const auto is_upper_96_zero = [](IR::Value v) -> bool {
+        if (v.IsImmediate()) {
+            return false;
+        }
+        const IR::Inst* inst = v.GetInstRecursive();
+        if (inst->GetOpcode() == IR::Opcode::VectorZeroUpper && !inst->GetArg(0).IsImmediate()) {
+            inst = inst->GetArg(0).GetInstRecursive();
+        }
+        switch (inst->GetOpcode()) {
+        case IR::Opcode::A64GetS:
+        case IR::Opcode::ZeroVector:
+            return true;
+        case IR::Opcode::ZeroExtendLongToQuad: {
+            const IR::Value arg0 = inst->GetArg(0);
+            if (arg0.IsImmediate()) {
+                return (arg0.GetImmediateAsU64() >> 32) == 0;
+            }
+            const auto op = arg0.GetInstRecursive()->GetOpcode();
+            return op == IR::Opcode::ZeroExtendWordToLong ||
+                   op == IR::Opcode::ZeroExtendHalfToLong ||
+                   op == IR::Opcode::ZeroExtendByteToLong;
+        }
+        default:
+            return false;
+        }
+    };
+    const auto do_get = [&block, &is_upper_64_zero, &is_upper_96_zero, cross_width](RegisterInfo& info, Iterator get_inst, TrackingType tracking_type) {
+        if (!info.register_value.IsEmpty() && info.tracking_type == tracking_type) {
             get_inst->ReplaceUsesWith(info.register_value);
-        } else if (is_valid && !info.register_value.IsEmpty()
+        } else if (!info.register_value.IsEmpty()
             && tracking_type == TrackingType::W
             && info.tracking_type == TrackingType::X) {
             // A sequence like
@@ -548,10 +664,79 @@ static void A64GetSetElimination(IR::Block& block) {
                 ir.SetInsertionPointBefore(&*get_inst);
                 get_inst->ReplaceUsesWith(ir.LeastSignificantWord(IR::U64{info.register_value}));
             }
+        } else if (cross_width
+            && !info.register_value.IsEmpty()
+            && tracking_type == TrackingType::X
+            && info.tracking_type == TrackingType::W
+            && info.set_instruction_present) {
+            // A sequence like SetW r1 -> GetX r1 zero-extends the 32-bit value to 64 bits
+            if (info.register_value.IsImmediate()) {
+                ReplaceUsesWith(*get_inst, false, u64(u32(info.register_value.GetImmediateAsU64())));
+            } else {
+                A64::IREmitter ir{block};
+                ir.SetInsertionPointBefore(&*get_inst);
+                get_inst->ReplaceUsesWith(ir.ZeroExtendWordToLong(IR::U32{info.register_value}));
+            }
+        } else if (cross_width
+            && !info.register_value.IsEmpty()
+            && !info.register_value.IsImmediate()
+            && tracking_type == TrackingType::Q
+            && info.tracking_type == TrackingType::D
+            && info.set_instruction_present) {
+            // SetD -> GetQ: SetD zeroed bits [127:64] of the vector register.
+            if (is_upper_64_zero(info.register_value)) {
+                get_inst->ReplaceUsesWith(info.register_value);
+            } else {
+                A64::IREmitter ir{block};
+                ir.SetInsertionPointBefore(&*get_inst);
+                get_inst->ReplaceUsesWith(ir.VectorZeroUpper(IR::U128{info.register_value}));
+            }
+        } else if (cross_width
+            && !info.register_value.IsEmpty()
+            && !info.register_value.IsImmediate()
+            && (tracking_type == TrackingType::Q || tracking_type == TrackingType::D)
+            && info.tracking_type == TrackingType::S
+            && info.set_instruction_present) {
+            // SetS -> GetQ/GetD: SetS zeroed bits [127:32] of the vector register.
+            if (is_upper_96_zero(info.register_value)) {
+                get_inst->ReplaceUsesWith(info.register_value);
+            } else {
+                A64::IREmitter ir{block};
+                ir.SetInsertionPointBefore(&*get_inst);
+                const IR::U32 lo = ir.VectorGetElement(32, IR::U128{info.register_value}, 0);
+                get_inst->ReplaceUsesWith(ir.ZeroExtendToQuad(lo));
+            }
+        } else if (cross_width
+            && !info.register_value.IsEmpty()
+            && !info.register_value.IsImmediate()
+            && tracking_type == TrackingType::D
+            && info.tracking_type == TrackingType::Q) {
+            // SetQ/GetQ -> GetD: lower 64 bits with upper 64 bits zeroed.
+            if (is_upper_64_zero(info.register_value)) {
+                get_inst->ReplaceUsesWith(info.register_value);
+            } else {
+                A64::IREmitter ir{block};
+                ir.SetInsertionPointBefore(&*get_inst);
+                get_inst->ReplaceUsesWith(ir.VectorZeroUpper(IR::U128{info.register_value}));
+            }
+        } else if (cross_width
+            && !info.register_value.IsEmpty()
+            && !info.register_value.IsImmediate()
+            && tracking_type == TrackingType::S
+            && (info.tracking_type == TrackingType::Q || info.tracking_type == TrackingType::D)) {
+            // SetQ/GetQ/SetD/GetD -> GetS: lower 32 bits with upper 96 bits zeroed.
+            if (is_upper_96_zero(info.register_value)) {
+                get_inst->ReplaceUsesWith(info.register_value);
+            } else {
+                A64::IREmitter ir{block};
+                ir.SetInsertionPointBefore(&*get_inst);
+                const IR::U32 lo = ir.VectorGetElement(32, IR::U128{info.register_value}, 0);
+                get_inst->ReplaceUsesWith(ir.ZeroExtendToQuad(lo));
+            }
         } else {
+            info = {};
             info.register_value = IR::Value(&*get_inst);
             info.tracking_type = tracking_type;
-            info.set_instruction_present = false;
         }
     };
     for (auto inst = block.instructions.begin(); inst != block.instructions.end(); ++inst) {
@@ -559,113 +744,200 @@ static void A64GetSetElimination(IR::Block& block) {
         switch (opcode) {
         case IR::Opcode::A64GetW: {
             const size_t index = A64::RegNumber(inst->GetArg(0).GetA64RegRef());
-            const u32 bit = u32{1} << index;
-            do_get(reg_info[index], (reg_valid & bit) != 0, inst, TrackingType::W);
-            reg_valid |= bit;
+            do_get(reg_info[index], inst, TrackingType::W);
             break;
         }
         case IR::Opcode::A64GetX: {
             const size_t index = A64::RegNumber(inst->GetArg(0).GetA64RegRef());
-            const u32 bit = u32{1} << index;
-            do_get(reg_info[index], (reg_valid & bit) != 0, inst, TrackingType::X);
-            reg_valid |= bit;
+            do_get(reg_info[index], inst, TrackingType::X);
             break;
         }
         case IR::Opcode::A64GetS: {
             const size_t index = A64::VecNumber(inst->GetArg(0).GetA64VecRef());
-            const u32 bit = u32{1} << index;
-            do_get(vec_info[index], (vec_valid & bit) != 0, inst, TrackingType::S);
-            vec_valid |= bit;
+            do_get(vec_info[index], inst, TrackingType::S);
             break;
         }
         case IR::Opcode::A64GetD: {
             const size_t index = A64::VecNumber(inst->GetArg(0).GetA64VecRef());
-            const u32 bit = u32{1} << index;
-            do_get(vec_info[index], (vec_valid & bit) != 0, inst, TrackingType::D);
-            vec_valid |= bit;
+            do_get(vec_info[index], inst, TrackingType::D);
             break;
         }
         case IR::Opcode::A64GetQ: {
             const size_t index = A64::VecNumber(inst->GetArg(0).GetA64VecRef());
-            const u32 bit = u32{1} << index;
-            do_get(vec_info[index], (vec_valid & bit) != 0, inst, TrackingType::Q);
-            vec_valid |= bit;
+            do_get(vec_info[index], inst, TrackingType::Q);
             break;
         }
         case IR::Opcode::A64GetSP: {
-            do_get(sp_info, sp_valid, inst, TrackingType::SP);
-            sp_valid = true;
+            do_get(sp_info, inst, TrackingType::SP);
             break;
         }
         case IR::Opcode::A64GetNZCVRaw: {
-            do_get(nzcv_info, nzcv_valid, inst, TrackingType::NZCVRaw);
-            nzcv_valid = true;
+            do_get(nzcv_info, inst, TrackingType::NZCVRaw);
             break;
         }
         case IR::Opcode::A64SetW: {
             const size_t index = A64::RegNumber(inst->GetArg(0).GetA64RegRef());
-            const u32 bit = u32{1} << index;
-            do_set(reg_info[index], (reg_valid & bit) != 0, inst->GetArg(1), inst, TrackingType::W);
-            reg_valid |= bit;
+            do_set(reg_info[index], inst->GetArg(1), inst, TrackingType::W);
             break;
         }
         case IR::Opcode::A64SetX: {
             const size_t index = A64::RegNumber(inst->GetArg(0).GetA64RegRef());
-            const u32 bit = u32{1} << index;
-            do_set(reg_info[index], (reg_valid & bit) != 0, inst->GetArg(1), inst, TrackingType::X);
-            reg_valid |= bit;
+            do_set(reg_info[index], inst->GetArg(1), inst, TrackingType::X);
             break;
         }
         case IR::Opcode::A64SetS: {
             const size_t index = A64::VecNumber(inst->GetArg(0).GetA64VecRef());
-            const u32 bit = u32{1} << index;
-            do_set(vec_info[index], (vec_valid & bit) != 0, inst->GetArg(1), inst, TrackingType::S);
-            vec_valid |= bit;
+            do_set(vec_info[index], inst->GetArg(1), inst, TrackingType::S);
             break;
         }
         case IR::Opcode::A64SetD: {
             const size_t index = A64::VecNumber(inst->GetArg(0).GetA64VecRef());
-            const u32 bit = u32{1} << index;
-            do_set(vec_info[index], (vec_valid & bit) != 0, inst->GetArg(1), inst, TrackingType::D);
-            vec_valid |= bit;
+            do_set(vec_info[index], inst->GetArg(1), inst, TrackingType::D);
             break;
         }
         case IR::Opcode::A64SetQ: {
             const size_t index = A64::VecNumber(inst->GetArg(0).GetA64VecRef());
-            const u32 bit = u32{1} << index;
-            do_set(vec_info[index], (vec_valid & bit) != 0, inst->GetArg(1), inst, TrackingType::Q);
-            vec_valid |= bit;
+            do_set(vec_info[index], inst->GetArg(1), inst, TrackingType::Q);
             break;
         }
         case IR::Opcode::A64SetSP: {
-            do_set(sp_info, sp_valid, inst->GetArg(0), inst, TrackingType::SP);
-            sp_valid = true;
+            do_set(sp_info, inst->GetArg(0), inst, TrackingType::SP);
             break;
         }
         case IR::Opcode::A64SetNZCV: {
-            do_set(nzcv_info, nzcv_valid, inst->GetArg(0), inst, TrackingType::NZCV);
-            nzcv_valid = true;
+            do_set(nzcv_info, inst->GetArg(0), inst, TrackingType::NZCV);
             break;
         }
         case IR::Opcode::A64SetNZCVRaw: {
-            do_set(nzcv_info, nzcv_valid, inst->GetArg(0), inst, TrackingType::NZCVRaw);
-            nzcv_valid = true;
+            do_set(nzcv_info, inst->GetArg(0), inst, TrackingType::NZCVRaw);
+            break;
+        }
+        case IR::Opcode::A64GetTPIDRRO: {
+            if (!cross_width) {
+                break;
+            }
+            if (!tpidrro_value.IsEmpty()) {
+                inst->ReplaceUsesWith(tpidrro_value);
+            } else {
+                tpidrro_value = IR::Value(&*inst);
+            }
+            break;
+        }
+        case IR::Opcode::A64GetTPIDR: {
+            if (!cross_width) {
+                break;
+            }
+            if (!tpidr_value.IsEmpty()) {
+                inst->ReplaceUsesWith(tpidr_value);
+            } else {
+                tpidr_value = IR::Value(&*inst);
+            }
+            break;
+        }
+        case IR::Opcode::A64SetTPIDR: {
+            tpidr_value = inst->GetArg(0);
+            break;
+        }
+        case IR::Opcode::A64CallSupervisor: {
+            // Bit 31 marks pure inline fast SVCs (0x10/0x1E) that do not invoke host callbacks
+            // or mutate any guest register state directly. Real SVCs (including SVC; RET fast thunks)
+            // may read/write guest registers in A64JitState, so flush tracked state cleanly.
+            if (!inst->GetArg(0).IsImmediate() || (inst->GetArg(0).GetU32() & 0x8000'0000u) == 0) {
+                reg_info = {};
+                vec_info = {};
+                sp_info = {};
+                nzcv_info = {};
+                tpidr_value = {};
+                tpidrro_value = {};
+            }
+            break;
+        }
+        case IR::Opcode::A64ExceptionRaised: {
+            reg_info = {};
+            vec_info = {};
+            sp_info = {};
+            nzcv_info = {};
+            tpidr_value = {};
+            tpidrro_value = {};
             break;
         }
         default: {
-            // An LSE atomic that does not retire leaves the block at its own PC (x64), so every
-            // store before it must reach the JIT state.
-            const bool atomic = IsExclusiveMemoryRead(opcode) && IsExclusiveMemoryWrite(opcode);
-            if (atomic || ReadsFromCPSR(opcode) || WritesToCPSR(opcode)) {
-                nzcv_valid = false;
+            if (ReadsFromCPSR(opcode) || WritesToCPSR(opcode)) {
+                nzcv_info = {};
             }
-            if (atomic || ReadsFromCoreRegister(opcode) || WritesToCoreRegister(opcode)) {
-                reg_valid = 0;
-                vec_valid = 0;
-                sp_valid = false;
+            if (ReadsFromCoreRegister(opcode) || WritesToCoreRegister(opcode)) {
+                reg_info = {};
+                vec_info = {};
+                sp_info = {};
             }
             break;
         }
+        }
+    }
+
+    // Fold lane-0 scalar vector extractions through ZeroExtendLongToQuad / ZeroExtend*ToLong
+    // and peel redundant VectorZeroUpper wrappers before DeadCodeElimination so dead
+    // ZeroExtendWordToLong / ZeroExtendLongToQuad / VectorZeroUpper chains vanish early.
+    if (!cross_width) {
+        return;
+    }
+    for (auto& inst : block.instructions) {
+        const auto op = inst.GetOpcode();
+        if (op != IR::Opcode::VectorGetElement8 && op != IR::Opcode::VectorGetElement16 &&
+            op != IR::Opcode::VectorGetElement32 && op != IR::Opcode::VectorGetElement64) {
+            continue;
+        }
+        if (!inst.GetArg(1).IsImmediate() || inst.GetArg(1).GetU8() != 0 || inst.GetArg(0).IsImmediate()) {
+            continue;
+        }
+        IR::Inst* vec = inst.GetArg(0).GetInstRecursive();
+        IR::Value peeled_arg{};
+        while (vec->GetOpcode() == IR::Opcode::VectorZeroUpper && !vec->GetArg(0).IsImmediate()) {
+            peeled_arg = vec->GetArg(0);
+            vec = peeled_arg.GetInstRecursive();
+        }
+        bool folded = false;
+        if (vec->GetOpcode() == IR::Opcode::ZeroExtendLongToQuad) {
+            const IR::Value arg = vec->GetArg(0);
+            if (op == IR::Opcode::VectorGetElement64) {
+                if (arg.GetType() == IR::Type::U64) {
+                    inst.ReplaceUsesWith(arg);
+                    folded = true;
+                }
+            } else if (arg.IsImmediate()) {
+                const u64 val = arg.GetImmediateAsU64();
+                if (op == IR::Opcode::VectorGetElement32) {
+                    inst.ReplaceUsesWith(IR::Value{static_cast<u32>(val)});
+                    folded = true;
+                } else if (op == IR::Opcode::VectorGetElement16) {
+                    inst.ReplaceUsesWith(IR::Value{static_cast<u16>(val)});
+                    folded = true;
+                } else if (op == IR::Opcode::VectorGetElement8) {
+                    inst.ReplaceUsesWith(IR::Value{static_cast<u8>(val)});
+                    folded = true;
+                }
+            } else {
+                IR::Inst* zext = arg.GetInstRecursive();
+                if (op == IR::Opcode::VectorGetElement32 &&
+                    zext->GetOpcode() == IR::Opcode::ZeroExtendWordToLong &&
+                    zext->GetArg(0).GetType() == IR::Type::U32) {
+                    inst.ReplaceUsesWith(zext->GetArg(0));
+                    folded = true;
+                } else if (op == IR::Opcode::VectorGetElement16 &&
+                           zext->GetOpcode() == IR::Opcode::ZeroExtendHalfToLong &&
+                           zext->GetArg(0).GetType() == IR::Type::U16) {
+                    inst.ReplaceUsesWith(zext->GetArg(0));
+                    folded = true;
+                } else if (op == IR::Opcode::VectorGetElement8 &&
+                           zext->GetOpcode() == IR::Opcode::ZeroExtendByteToLong &&
+                           zext->GetArg(0).GetType() == IR::Type::U8) {
+                    inst.ReplaceUsesWith(zext->GetArg(0));
+                    folded = true;
+                }
+            }
+        }
+        if (!folded && !peeled_arg.IsEmpty()) {
+            inst.SetArg(0, peeled_arg);
         }
     }
 }
@@ -677,7 +949,7 @@ static IR::Value Value(bool is_32_bit, u64 value) {
 }
 
 template<typename ImmFn>
-static bool FoldCommutative(IR::Inst& inst, bool is_32_bit, bool& modified, ImmFn imm_fn) {
+static bool FoldCommutative(IR::Inst& inst, bool is_32_bit, ImmFn imm_fn) {
     const auto lhs = inst.GetArg(0);
     const auto rhs = inst.GetArg(1);
 
@@ -687,7 +959,6 @@ static bool FoldCommutative(IR::Inst& inst, bool is_32_bit, bool& modified, ImmF
     if (is_lhs_immediate && is_rhs_immediate) {
         const u64 result = imm_fn(lhs.GetImmediateAsU64(), rhs.GetImmediateAsU64());
         ReplaceUsesWith(inst, is_32_bit, result);
-        modified = true;
         return false;
     }
 
@@ -697,7 +968,6 @@ static bool FoldCommutative(IR::Inst& inst, bool is_32_bit, bool& modified, ImmF
             const u64 combined = imm_fn(lhs.GetImmediateAsU64(), rhs_inst->GetArg(1).GetImmediateAsU64());
             inst.SetArg(0, rhs_inst->GetArg(0));
             inst.SetArg(1, Value(is_32_bit, combined));
-            modified = true;
         } else {
             // Normalize
             inst.SetArg(0, rhs);
@@ -711,14 +981,13 @@ static bool FoldCommutative(IR::Inst& inst, bool is_32_bit, bool& modified, ImmF
             const u64 combined = imm_fn(rhs.GetImmediateAsU64(), lhs_inst->GetArg(1).GetImmediateAsU64());
             inst.SetArg(0, lhs_inst->GetArg(0));
             inst.SetArg(1, Value(is_32_bit, combined));
-            modified = true;
         }
     }
 
     return true;
 }
 
-static bool FoldAdd(IR::Inst& inst, bool is_32_bit) {
+static void FoldAdd(IR::Inst& inst, bool is_32_bit) {
     const auto lhs = inst.GetArg(0);
     const auto rhs = inst.GetArg(1);
     const auto carry = inst.GetArg(2);
@@ -727,37 +996,58 @@ static bool FoldAdd(IR::Inst& inst, bool is_32_bit) {
         // Normalize
         inst.SetArg(0, rhs);
         inst.SetArg(1, lhs);
-        return FoldAdd(inst, is_32_bit);
+        FoldAdd(inst, is_32_bit);
+        return;
     }
 
     if (inst.HasAssociatedPseudoOperation()) {
-        return false;
+        return;
     }
 
     if (!lhs.IsImmediate() && rhs.IsImmediate()) {
         const IR::Inst* lhs_inst = lhs.GetInstRecursive();
-        if (lhs_inst->GetOpcode() == inst.GetOpcode() && lhs_inst->GetArg(1).IsImmediate() && lhs_inst->GetArg(2).IsImmediate()) {
-            const u64 combined = rhs.GetImmediateAsU64() + lhs_inst->GetArg(1).GetImmediateAsU64() + lhs_inst->GetArg(2).GetU1();
-            if (combined == 0) {
+        if (lhs_inst->GetOpcode() == inst.GetOpcode() && !lhs_inst->HasAssociatedPseudoOperation() &&
+            lhs_inst->GetArg(1).IsImmediate() && lhs_inst->GetArg(2).IsImmediate()) {
+            const u64 c_in = carry.IsImmediate() ? u64{carry.GetU1()} : u64{0};
+            const u64 combined = rhs.GetImmediateAsU64() + lhs_inst->GetArg(1).GetImmediateAsU64() + lhs_inst->GetArg(2).GetU1() + c_in;
+            const u64 masked_combined = is_32_bit ? u32(combined) : combined;
+            if (masked_combined == 0 && carry.IsImmediate()) {
                 inst.ReplaceUsesWith(lhs_inst->GetArg(0));
-                return true;
+                return;
             }
             inst.SetArg(0, lhs_inst->GetArg(0));
             inst.SetArg(1, Value(is_32_bit, combined));
-            return true;
+            if (carry.IsImmediate() && carry.GetU1()) {
+                inst.SetArg(2, IR::Value{false});
+            }
+            if (inst.AreAllArgsImmediates()) {
+                const u64 result = inst.GetArg(0).GetImmediateAsU64() + inst.GetArg(1).GetImmediateAsU64() + inst.GetArg(2).GetU1();
+                ReplaceUsesWith(inst, is_32_bit, result);
+            }
+            return;
+        }
+        if (carry.IsImmediate() && carry.GetU1()) {
+            const u64 combined = rhs.GetImmediateAsU64() + 1;
+            const u64 masked_combined = is_32_bit ? u32(combined) : combined;
+            if (masked_combined == 0) {
+                inst.ReplaceUsesWith(lhs);
+                return;
+            }
+            inst.SetArg(1, Value(is_32_bit, combined));
+            inst.SetArg(2, IR::Value{false});
+            return;
         }
         if (rhs.IsZero() && carry.IsZero()) {
             inst.ReplaceUsesWith(lhs);
-            return true;
+            return;
         }
     }
 
     if (inst.AreAllArgsImmediates()) {
         const u64 result = lhs.GetImmediateAsU64() + rhs.GetImmediateAsU64() + carry.GetU1();
         ReplaceUsesWith(inst, is_32_bit, result);
-        return true;
+        return;
     }
-    return false;
 }
 
 /// Folds AND operations based on the following:
@@ -767,14 +1057,18 @@ static bool FoldAdd(IR::Inst& inst, bool is_32_bit) {
 /// 3. 0 & y -> 0
 /// 4. x & y -> y (where x has all bits set to 1)
 /// 5. x & y -> x (where y has all bits set to 1)
+/// 6. x & x -> x
 ///
-static void FoldAND(IR::Inst& inst, bool is_32_bit, bool& modified) {
-    if (FoldCommutative(inst, is_32_bit, modified, [](u64 a, u64 b) { return a & b; })) {
+static void FoldAND(IR::Inst& inst, bool is_32_bit) {
+    if (FoldCommutative(inst, is_32_bit, [](u64 a, u64 b) { return a & b; })) {
+        const auto lhs = inst.GetArg(0);
         const auto rhs = inst.GetArg(1);
         if (rhs.IsZero()) {
             ReplaceUsesWith(inst, is_32_bit, 0);
         } else if (rhs.HasAllBitsSet()) {
-            inst.ReplaceUsesWith(inst.GetArg(0));
+            inst.ReplaceUsesWith(lhs);
+        } else if (!lhs.IsImmediate() && !rhs.IsImmediate() && lhs.GetInstRecursive() == rhs.GetInstRecursive()) {
+            inst.ReplaceUsesWith(lhs);
         }
     }
 }
@@ -859,11 +1153,14 @@ static void FoldDivide(IR::Inst& inst, bool is_32_bit, bool is_signed) {
 // 2. x ^ 0 -> x
 // 3. 0 ^ y -> y
 //
-static void FoldEOR(IR::Inst& inst, bool is_32_bit, bool& modified) {
-    if (FoldCommutative(inst, is_32_bit, modified, [](u64 a, u64 b) { return a ^ b; })) {
+static void FoldEOR(IR::Inst& inst, bool is_32_bit) {
+    if (FoldCommutative(inst, is_32_bit, [](u64 a, u64 b) { return a ^ b; })) {
+        const auto lhs = inst.GetArg(0);
         const auto rhs = inst.GetArg(1);
         if (rhs.IsZero()) {
-            inst.ReplaceUsesWith(inst.GetArg(0));
+            inst.ReplaceUsesWith(lhs);
+        } else if (!lhs.IsImmediate() && !rhs.IsImmediate() && lhs.GetInstRecursive() == rhs.GetInstRecursive()) {
+            ReplaceUsesWith(inst, is_32_bit, 0);
         }
     }
 }
@@ -887,12 +1184,15 @@ static void FoldLeastSignificantHalf(IR::Inst& inst) {
 }
 
 static void FoldLeastSignificantWord(IR::Inst& inst) {
-    if (!inst.AreAllArgsImmediates()) {
+    const auto operand = inst.GetArg(0);
+    if (operand.IsImmediate()) {
+        inst.ReplaceUsesWith(IR::Value{static_cast<u32>(operand.GetImmediateAsU64())});
         return;
     }
-
-    const auto operand = inst.GetArg(0);
-    inst.ReplaceUsesWith(IR::Value{static_cast<u32>(operand.GetImmediateAsU64())});
+    const IR::Inst* src = operand.GetInstRecursive();
+    if (src->GetOpcode() == Op::ZeroExtendWordToLong && src->GetArg(0).GetType() == IR::Type::U32) {
+        inst.ReplaceUsesWith(src->GetArg(0));
+    }
 }
 
 static void FoldMostSignificantBit(IR::Inst& inst) {
@@ -926,8 +1226,8 @@ static void FoldMostSignificantWord(IR::Inst& inst) {
 // 4. x * 1 -> x
 // 5. 1 * y -> y
 //
-static void FoldMultiply(IR::Inst& inst, bool is_32_bit, bool& modified) {
-    if (FoldCommutative(inst, is_32_bit, modified, [](u64 a, u64 b) { return a * b; })) {
+static void FoldMultiply(IR::Inst& inst, bool is_32_bit) {
+    if (FoldCommutative(inst, is_32_bit, [](u64 a, u64 b) { return a * b; })) {
         const auto rhs = inst.GetArg(1);
         if (rhs.IsZero()) {
             ReplaceUsesWith(inst, is_32_bit, 0);
@@ -955,24 +1255,24 @@ static void FoldNOT(IR::Inst& inst, bool is_32_bit) {
 // 2. x | 0 -> x
 // 3. 0 | y -> y
 //
-static void FoldOR(IR::Inst& inst, bool is_32_bit, bool& modified) {
-    if (FoldCommutative(inst, is_32_bit, modified, [](u64 a, u64 b) { return a | b; })) {
+static void FoldOR(IR::Inst& inst, bool is_32_bit) {
+    if (FoldCommutative(inst, is_32_bit, [](u64 a, u64 b) { return a | b; })) {
+        const auto lhs = inst.GetArg(0);
         const auto rhs = inst.GetArg(1);
         if (rhs.IsZero()) {
-            inst.ReplaceUsesWith(inst.GetArg(0));
+            inst.ReplaceUsesWith(lhs);
+        } else if (!lhs.IsImmediate() && !rhs.IsImmediate() && lhs.GetInstRecursive() == rhs.GetInstRecursive()) {
+            inst.ReplaceUsesWith(lhs);
         }
     }
 }
 
-static bool FoldShifts(IR::Inst& inst, bool& modified) {
+static bool FoldShifts(IR::Inst& inst) {
     IR::Inst* carry_inst = inst.GetAssociatedPseudoOperation(Op::GetCarryFromOp);
 
     // The 32-bit variants can contain 3 arguments, while the
     // 64-bit variants only contain 2.
     if (inst.NumArgs() == 3 && !carry_inst) {
-        if (!inst.GetArg(2).IsImmediate()) {
-            modified = true;
-        }
         inst.SetArg(2, IR::Value(false));
     }
 
@@ -983,14 +1283,10 @@ static bool FoldShifts(IR::Inst& inst, bool& modified) {
             carry_inst->ReplaceUsesWith(inst.GetArg(2));
         }
         inst.ReplaceUsesWith(inst.GetArg(0));
-        modified = true;
         return false;
     }
 
     if (inst.NumArgs() == 3 && shift_amount.IsImmediate() && !shift_amount.IsZero()) {
-        if (!inst.GetArg(2).IsImmediate()) {
-            modified = true;
-        }
         inst.SetArg(2, IR::Value(false));
     }
 
@@ -1020,7 +1316,7 @@ static void FoldSignExtendXToLong(IR::Inst& inst) {
 }
 
 static void FoldSub(IR::Inst& inst, bool is_32_bit) {
-    if (!inst.AreAllArgsImmediates() || inst.HasAssociatedPseudoOperation()) {
+    if (inst.HasAssociatedPseudoOperation()) {
         return;
     }
 
@@ -1028,8 +1324,25 @@ static void FoldSub(IR::Inst& inst, bool is_32_bit) {
     const auto rhs = inst.GetArg(1);
     const auto carry = inst.GetArg(2);
 
-    const u64 result = lhs.GetImmediateAsU64() + (~rhs.GetImmediateAsU64()) + carry.GetU1();
-    ReplaceUsesWith(inst, is_32_bit, result);
+    if (inst.AreAllArgsImmediates()) {
+        const u64 result = lhs.GetImmediateAsU64() + (~rhs.GetImmediateAsU64()) + carry.GetU1();
+        ReplaceUsesWith(inst, is_32_bit, result);
+        return;
+    }
+
+    if (carry.IsUnsignedImmediate(1) && !lhs.IsImmediate() && !rhs.IsImmediate() &&
+        lhs.GetInstRecursive() == rhs.GetInstRecursive()) {
+        ReplaceUsesWith(inst, is_32_bit, 0);
+        return;
+    }
+
+    if (carry.IsUnsignedImmediate(1) && !lhs.IsImmediate() && rhs.IsImmediate()) {
+        const u64 neg_imm = 0ULL - rhs.GetImmediateAsU64();
+        inst.op = is_32_bit ? Op::Add32 : Op::Add64;
+        inst.SetArg(1, Value(is_32_bit, neg_imm));
+        inst.SetArg(2, IR::Value{false});
+        FoldAdd(inst, is_32_bit);
+    }
 }
 
 static void FoldZeroExtendXToWord(IR::Inst& inst) {
@@ -1050,8 +1363,7 @@ static void FoldZeroExtendXToLong(IR::Inst& inst) {
     inst.ReplaceUsesWith(IR::Value{value});
 }
 
-static bool ConstantPropagation(IR::Block& block) {
-    bool modified = false;
+static void ConstantPropagation(IR::Block& block) {
     for (auto& inst : block.instructions) {
         auto const opcode = inst.GetOpcode();
         // skip NZCV so we dont end up discarding side effects :)
@@ -1086,42 +1398,42 @@ static bool ConstantPropagation(IR::Block& block) {
             }
             break;
         case Op::LogicalShiftLeft32:
-            if (FoldShifts(inst, modified)) {
+            if (FoldShifts(inst)) {
                 ReplaceUsesWith(inst, true, Safe::LogicalShiftLeft<u32>(inst.GetArg(0).GetU32(), inst.GetArg(1).GetU8()));
             }
             break;
         case Op::LogicalShiftLeft64:
-            if (FoldShifts(inst, modified)) {
+            if (FoldShifts(inst)) {
                 ReplaceUsesWith(inst, false, Safe::LogicalShiftLeft<u64>(inst.GetArg(0).GetU64(), inst.GetArg(1).GetU8()));
             }
             break;
         case Op::LogicalShiftRight32:
-            if (FoldShifts(inst, modified)) {
+            if (FoldShifts(inst)) {
                 ReplaceUsesWith(inst, true, Safe::LogicalShiftRight<u32>(inst.GetArg(0).GetU32(), inst.GetArg(1).GetU8()));
             }
             break;
         case Op::LogicalShiftRight64:
-            if (FoldShifts(inst, modified)) {
+            if (FoldShifts(inst)) {
                 ReplaceUsesWith(inst, false, Safe::LogicalShiftRight<u64>(inst.GetArg(0).GetU64(), inst.GetArg(1).GetU8()));
             }
             break;
         case Op::ArithmeticShiftRight32:
-            if (FoldShifts(inst, modified)) {
+            if (FoldShifts(inst)) {
                 ReplaceUsesWith(inst, true, Safe::ArithmeticShiftRight<u32>(inst.GetArg(0).GetU32(), inst.GetArg(1).GetU8()));
             }
             break;
         case Op::ArithmeticShiftRight64:
-            if (FoldShifts(inst, modified)) {
+            if (FoldShifts(inst)) {
                 ReplaceUsesWith(inst, false, Safe::ArithmeticShiftRight<u64>(inst.GetArg(0).GetU64(), inst.GetArg(1).GetU8()));
             }
             break;
         case Op::BitRotateRight32:
-            if (FoldShifts(inst, modified)) {
+            if (FoldShifts(inst)) {
                 ReplaceUsesWith(inst, true, std::rotr<u32>(inst.GetArg(0).GetU32(), inst.GetArg(1).GetU8()));
             }
             break;
         case Op::BitRotateRight64:
-            if (FoldShifts(inst, modified)) {
+            if (FoldShifts(inst)) {
                 ReplaceUsesWith(inst, false, std::rotr<u64>(inst.GetArg(0).GetU64(), inst.GetArg(1).GetU8()));
             }
             break;
@@ -1167,9 +1479,7 @@ static bool ConstantPropagation(IR::Block& block) {
             break;
         case Op::Add32:
         case Op::Add64:
-            if (FoldAdd(inst, opcode == Op::Add32)) {
-                modified = true;
-            }
+            FoldAdd(inst, opcode == Op::Add32);
             break;
         case Op::Sub32:
         case Op::Sub64:
@@ -1177,7 +1487,7 @@ static bool ConstantPropagation(IR::Block& block) {
             break;
         case Op::Mul32:
         case Op::Mul64:
-            FoldMultiply(inst, opcode == Op::Mul32, modified);
+            FoldMultiply(inst, opcode == Op::Mul32);
             break;
         case Op::SignedDiv32:
         case Op::SignedDiv64:
@@ -1189,15 +1499,15 @@ static bool ConstantPropagation(IR::Block& block) {
             break;
         case Op::And32:
         case Op::And64:
-            FoldAND(inst, opcode == Op::And32, modified);
+            FoldAND(inst, opcode == Op::And32);
             break;
         case Op::Eor32:
         case Op::Eor64:
-            FoldEOR(inst, opcode == Op::Eor32, modified);
+            FoldEOR(inst, opcode == Op::Eor32);
             break;
         case Op::Or32:
         case Op::Or64:
-            FoldOR(inst, opcode == Op::Or32, modified);
+            FoldOR(inst, opcode == Op::Or32);
             break;
         case Op::Not32:
         case Op::Not64:
@@ -1230,14 +1540,143 @@ static bool ConstantPropagation(IR::Block& block) {
         case Op::CountLeadingZeros64:
             FoldCountLeadingZeros(inst, opcode == Op::CountLeadingZeros32);
             break;
+        case Op::VectorGetElement8:
+        case Op::VectorGetElement16:
+        case Op::VectorGetElement32:
+        case Op::VectorGetElement64:
+            if (inst.GetArg(1).IsImmediate() && inst.GetArg(1).GetU8() == 0 && !inst.GetArg(0).IsImmediate()) {
+                IR::Inst* vec = inst.GetArg(0).GetInstRecursive();
+                IR::Value peeled_arg{};
+                while (vec->GetOpcode() == Op::VectorZeroUpper && !vec->GetArg(0).IsImmediate()) {
+                    peeled_arg = vec->GetArg(0);
+                    vec = peeled_arg.GetInstRecursive();
+                }
+                bool folded = false;
+                if (vec->GetOpcode() == Op::ZeroExtendLongToQuad) {
+                    const IR::Value arg = vec->GetArg(0);
+                    if (opcode == Op::VectorGetElement64) {
+                        if (arg.GetType() == IR::Type::U64) {
+                            inst.ReplaceUsesWith(arg);
+                            folded = true;
+                        }
+                    } else if (arg.IsImmediate()) {
+                        const u64 val = arg.GetImmediateAsU64();
+                        if (opcode == Op::VectorGetElement32) {
+                            inst.ReplaceUsesWith(IR::Value{static_cast<u32>(val)});
+                            folded = true;
+                        } else if (opcode == Op::VectorGetElement16) {
+                            inst.ReplaceUsesWith(IR::Value{static_cast<u16>(val)});
+                            folded = true;
+                        } else if (opcode == Op::VectorGetElement8) {
+                            inst.ReplaceUsesWith(IR::Value{static_cast<u8>(val)});
+                            folded = true;
+                        }
+                    } else {
+                        IR::Inst* zext = arg.GetInstRecursive();
+                        if (opcode == Op::VectorGetElement32 &&
+                            zext->GetOpcode() == Op::ZeroExtendWordToLong &&
+                            zext->GetArg(0).GetType() == IR::Type::U32) {
+                            inst.ReplaceUsesWith(zext->GetArg(0));
+                            folded = true;
+                        } else if (opcode == Op::VectorGetElement16 &&
+                                   zext->GetOpcode() == Op::ZeroExtendHalfToLong &&
+                                   zext->GetArg(0).GetType() == IR::Type::U16) {
+                            inst.ReplaceUsesWith(zext->GetArg(0));
+                            folded = true;
+                        } else if (opcode == Op::VectorGetElement8 &&
+                                   zext->GetOpcode() == Op::ZeroExtendByteToLong &&
+                                   zext->GetArg(0).GetType() == IR::Type::U8) {
+                            inst.ReplaceUsesWith(zext->GetArg(0));
+                            folded = true;
+                        }
+                    }
+                }
+                if (!folded && !peeled_arg.IsEmpty()) {
+                    inst.SetArg(0, peeled_arg);
+                }
+            }
+            break;
+        case Op::VectorZeroUpper:
+            if (!inst.GetArg(0).IsImmediate()) {
+                const Op src_op = inst.GetArg(0).GetInstRecursive()->GetOpcode();
+                if (src_op == Op::VectorZeroUpper || src_op == Op::ZeroExtendLongToQuad ||
+                    src_op == Op::VectorZeroExtend64 ||
+                    src_op == Op::A64GetD || src_op == Op::A64GetS || src_op == Op::ZeroVector) {
+                    inst.ReplaceUsesWith(inst.GetArg(0));
+                }
+            }
+            break;
         default:
             break;
         }
-        if (inst.GetOpcode() != opcode) {
-            modified = true;
+    }
+}
+
+static void MiniCSE(IR::Block& block) {
+    struct Entry {
+        Op op;
+        const IR::Inst* src;
+        u64 imm;
+        IR::Inst* inst;
+    };
+    std::array<Entry, 24> entries{};
+    size_t count = 0;
+
+    for (auto& inst : block.instructions) {
+        if (inst.HasAssociatedPseudoOperation()) {
+            continue;
+        }
+        const Op op = inst.GetOpcode();
+        const IR::Inst* src = nullptr;
+        u64 imm = 0;
+        if (op == Op::VectorBroadcastElement32 || op == Op::VectorBroadcastElement64) {
+            if (inst.GetArg(0).IsImmediate() || !inst.GetArg(1).IsImmediate()) {
+                continue;
+            }
+            src = inst.GetArg(0).GetInstRecursive();
+            imm = inst.GetArg(1).GetU8();
+        } else if (op == Op::Add64) {
+            if (inst.GetArg(0).IsImmediate() || !inst.GetArg(1).IsImmediate() ||
+                !inst.GetArg(2).IsImmediate() || inst.GetArg(2).GetU1()) {
+                continue;
+            }
+            src = inst.GetArg(0).GetInstRecursive();
+            imm = inst.GetArg(1).GetU64();
+        } else if (op == Op::Add32) {
+            if (inst.GetArg(0).IsImmediate() || !inst.GetArg(1).IsImmediate() ||
+                !inst.GetArg(2).IsImmediate() || inst.GetArg(2).GetU1()) {
+                continue;
+            }
+            src = inst.GetArg(0).GetInstRecursive();
+            imm = inst.GetArg(1).GetU32();
+        } else if (op == Op::LogicalShiftLeft64) {
+            if (inst.GetArg(0).IsImmediate() || !inst.GetArg(1).IsImmediate()) {
+                continue;
+            }
+            src = inst.GetArg(0).GetInstRecursive();
+            imm = inst.GetArg(1).GetU8();
+        } else if (op == Op::SignExtendWordToLong || op == Op::ZeroExtendWordToLong) {
+            if (inst.GetArg(0).IsImmediate()) {
+                continue;
+            }
+            src = inst.GetArg(0).GetInstRecursive();
+            imm = 0;
+        } else {
+            continue;
+        }
+
+        bool found = false;
+        for (size_t i = 0; i < count; ++i) {
+            if (entries[i].op == op && entries[i].src == src && entries[i].imm == imm) {
+                inst.ReplaceUsesWith(IR::Value{entries[i].inst});
+                found = true;
+                break;
+            }
+        }
+        if (!found && count < entries.size()) {
+            entries[count++] = {op, src, imm, &inst};
         }
     }
-    return modified;
 }
 
 static void DeadCodeElimination(IR::Block& block) {
@@ -1413,7 +1852,7 @@ static void PolyfillVectorMultiplyWiden(IR::IREmitter& ir, IR::Inst& inst) {
 }
 
 static void PolyfillPass(IR::Block& block, const PolyfillOptions& polyfill) {
-    if (polyfill == PolyfillOptions{} || !block.HasPolyfill()) {
+    if (polyfill == PolyfillOptions{}) {
         return;
     }
 
@@ -1514,17 +1953,17 @@ void Optimize(IR::Block& block, const A64::UserConfig& conf, const Optimization:
     Optimization::PolyfillPass(block, polyfill_options);
     Optimization::A64CallbackConfigPass(block, conf);
     Optimization::NamingPass(block);
-    bool ran_dce = false;
     if (conf.HasOptimization(OptimizationFlag::GetSetElimination) && !conf.check_halt_on_memory_access) {
-        Optimization::A64GetSetElimination(block);
+        Optimization::A64GetSetElimination(block, conf.getset_cross_width_forwarding);
         Optimization::DeadCodeElimination(block);
-        ran_dce = true;
     }
     if (conf.HasOptimization(OptimizationFlag::ConstProp)) {
-        const bool folded = Optimization::ConstantPropagation(block);
-        if (folded || !ran_dce) {
-            Optimization::DeadCodeElimination(block);
+        Optimization::ConstantPropagation(block);
+        if (!conf.check_halt_on_memory_access && Optimization::A64ConstantMemoryReads(block, conf.callbacks)) {
+            Optimization::ConstantPropagation(block);
         }
+        Optimization::MiniCSE(block);
+        Optimization::DeadCodeElimination(block);
     }
     Optimization::IdentityRemovalPass(block);
     if (!conf.HasOptimization(OptimizationFlag::DisableVerification)) {

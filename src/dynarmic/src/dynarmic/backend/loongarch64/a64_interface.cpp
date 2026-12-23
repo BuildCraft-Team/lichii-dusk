@@ -100,6 +100,14 @@ struct Jit::Impl final {
         return vectors;
     }
 
+    u64* RegistersData() noexcept {
+        return regs.data();
+    }
+
+    u64* VectorsData() noexcept {
+        return vectors.front().data();
+    }
+
     void SetVectors(const std::array<Vector, 32>& value) {
         vectors = value;
     }
@@ -129,6 +137,14 @@ struct Jit::Impl final {
     }
 
     void ClearExclusiveState() {}
+
+    u64 GetTpidrEl0() const {
+        return conf.tpidr_el0 ? *conf.tpidr_el0 : 0;
+    }
+
+    void SetTpidrEl0(u64) {}
+
+    void SetTpidrroEl0(u64) {}
 
     bool IsExecuting() const {
         return false;
@@ -225,6 +241,22 @@ std::array<Vector, 32> Jit::GetVectors() const {
     return impl->GetVectors();
 }
 
+u64* Jit::RegistersData() noexcept {
+    return impl->RegistersData();
+}
+
+const u64* Jit::RegistersData() const noexcept {
+    return impl->RegistersData();
+}
+
+u64* Jit::VectorsData() noexcept {
+    return impl->VectorsData();
+}
+
+const u64* Jit::VectorsData() const noexcept {
+    return impl->VectorsData();
+}
+
 void Jit::SetVectors(const std::array<Vector, 32>& value) {
     impl->SetVectors(value);
 }
@@ -256,6 +288,20 @@ void Jit::SetPstate(u32 value) {
 void Jit::ClearExclusiveState() {
     impl->ClearExclusiveState();
 }
+
+u64 Jit::GetTpidrEl0() const {
+    return impl->GetTpidrEl0();
+}
+
+void Jit::SetTpidrEl0(u64 value) {
+    impl->SetTpidrEl0(value);
+}
+
+void Jit::SetTpidrroEl0(u64 value) {
+    impl->SetTpidrroEl0(value);
+}
+
+void Jit::SetEnteredKernelPtr(u8*) {}
 
 bool Jit::IsExecuting() const {
     return impl->IsExecuting();
