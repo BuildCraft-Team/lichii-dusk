@@ -75,6 +75,36 @@ public:
         return !pending_sync.empty();
     }
 
+    std::span<const SyncValuesStruct> CollectPendingSyncValues() {
+        sync_values_scratch.clear();
+        for (const PendingSync& pending : pending_sync) {
+            if (pending.id == NoQuery) {
+                sync_values_scratch.push_back(pending.value);
+                continue;
+            }
+            const auto& query = slot_queries[pending.id];
+            if (True(query.flags & QueryFlagBits::IsRewritten) ||
+                True(query.flags & QueryFlagBits::IsInvalidated)) {
+                continue;
+            }
+            sync_values_scratch.emplace_back(SyncValuesStruct{
+                .address = query.guest_address,
+                .value = query.value,
+                .size = static_cast<u64>(
+                    True(query.flags & QueryFlagBits::HasTimestamp) ? 8 : 4)});
+        }
+        return sync_values_scratch;
+    }
+
+    void ClearPrunedPendingSync() {
+        pending_sync.clear();
+        sync_values_scratch.clear();
+    }
+
+    void ClearSyncValuesScratch() {
+        sync_values_scratch.clear();
+    }
+
     void SyncWrites() override {
         if (pending_sync.empty()) {
             return;
@@ -563,6 +593,36 @@ void QueryCacheBase<Traits>::UnregisterPending() {
 template <typename Traits>
 bool QueryCacheBase<Traits>::NotifyWFI(bool skip_post_barrier) {
     VideoCommon::GpuSplit::RenderOwned("QueryCache::NotifyWFI");
+    // [LICHII-DUSK] Port v4.6.1 TryPruneUnregisteredSyncs: drop Payload and ZPassPixelCount64
+    // pending syncs whose guest addresses are not registered in BufferCache before tearing the
+    // active render pass for PresyncWrites / CopyQueryPoolResults / pipeline barriers.
+    if constexpr (requires {
+                      impl->runtime.TryPruneUnregisteredSyncs(
+                          false, std::span<const SyncValuesStruct>{}, false);
+                  }) {
+        constexpr u64 payload_bit = 1ULL << static_cast<u64>(QueryType::Payload);
+        constexpr u64 samples_bit = 1ULL << static_cast<u64>(QueryType::ZPassPixelCount64);
+        auto* guest_streamer = static_cast<GuestStreamer<Traits>*>(
+            impl->streamers[static_cast<size_t>(QueryType::Payload)]);
+        auto* samples_streamer = impl->streamers[static_cast<size_t>(QueryType::ZPassPixelCount64)];
+        const bool check_guest = guest_streamer && guest_streamer->HasPendingSync();
+        const bool check_samples = samples_streamer && samples_streamer->HasPendingSync();
+        if (check_guest || check_samples) {
+            const std::span<const SyncValuesStruct> guest_values =
+                check_guest ? guest_streamer->CollectPendingSyncValues()
+                            : std::span<const SyncValuesStruct>{};
+            const u64 pruned = impl->runtime.TryPruneUnregisteredSyncs(
+                check_guest, guest_values, check_samples);
+            if (check_guest) {
+                if ((pruned & payload_bit) != 0) {
+                    guest_streamer->ClearPrunedPendingSync();
+                } else {
+                    guest_streamer->ClearSyncValuesScratch();
+                }
+            }
+            (void)samples_bit;
+        }
+    }
     bool should_sync = false;
     impl->ForEachStreamer(
         [&should_sync](StreamerInterface* streamer) { should_sync |= streamer->HasPendingSync(); });

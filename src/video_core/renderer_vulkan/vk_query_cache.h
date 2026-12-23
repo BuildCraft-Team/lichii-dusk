@@ -16,6 +16,7 @@ class RasterizerInterface;
 
 namespace VideoCommon {
 class StreamerInterface;
+struct SyncValuesStruct;
 }
 
 namespace Vulkan {
@@ -48,7 +49,15 @@ public:
     ~QueryCacheRuntime();
 
     template <typename SyncValuesType>
-    void SyncValues(std::span<SyncValuesType> values, VkBuffer base_src_buffer = VkBuffer{});
+    void SyncValues(std::span<SyncValuesType> values, VkBuffer base_src_buffer = VkBuffer{},
+                    bool force_host_sync = false);
+
+    [[nodiscard]] u64 TryPruneUnregisteredSyncs(
+        bool check_guest, std::span<const VideoCommon::SyncValuesStruct> guest_values,
+        bool check_samples);
+
+    void MarkHcrUsed() noexcept;
+    [[nodiscard]] bool IsHcrUsed() const noexcept;
 
     void Barriers(bool is_prebarrier);
 
