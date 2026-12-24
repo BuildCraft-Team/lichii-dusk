@@ -252,8 +252,10 @@ u64 KScheduler::UpdateHighestPriorityThreadsImpl(KernelCore& kernel) {
     }
 
     // Idle cores are bad. We're going to try to migrate threads to each idle core in turn.
+    // [LICHII-DUSK] Prefer migrating onto higher-indexed worker cores (5 -> 0) before Core 0 so
+    // higher-priority multi-core threads do not steal Core 0 from Core-0-bound main render threads.
     while (idle_cores != 0) {
-        const s32 core_id = static_cast<s32>(std::countr_zero(idle_cores));
+        const s32 core_id = static_cast<s32>(63 - std::countl_zero(idle_cores));
 
         if (KThread* suggested = priority_queue.GetSuggestedFront(core_id); suggested != nullptr) {
             s32 migration_candidates[Core::Hardware::NUM_CPU_CORES];
