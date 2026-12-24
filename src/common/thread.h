@@ -271,5 +271,7 @@ constexpr std::chrono::nanoseconds NextPollWindow(std::chrono::nanoseconds poll,
 /// the flag's cache line ends the wait within a few hundred nanoseconds, and the core neither
 /// issues instructions nor enters the OS meanwhile. Other CPUs yield until then.
 bool WaitForFlag(const std::atomic<bool>& flag, std::chrono::steady_clock::time_point deadline);
+bool WaitForFlagEquals(const std::atomic<u32>& flag, u32 expected,
+                       std::chrono::steady_clock::time_point deadline);
 
 } // namespace Common

@@ -29,6 +29,20 @@ PhysicalCore::PhysicalCore(KernelCore& kernel, std::size_t core_index)
 }
 PhysicalCore::~PhysicalCore() = default;
 
+void PhysicalCore::ExitActiveContext() {
+    if (!m_in_fast_context) {
+        return;
+    }
+    m_in_fast_context = false;
+    m_arm_interface.store(nullptr, std::memory_order_seq_cst);
+    while (m_active_interrupts.load(std::memory_order_seq_cst) != 0) [[unlikely]] {
+#if defined(__x86_64__) || defined(_M_X64)
+        __builtin_ia32_pause();
+#endif
+    }
+    m_current_thread.store(nullptr, std::memory_order_relaxed);
+}
+
 void PhysicalCore::RunThread(KernelCore& kernel, Kernel::KThread* thread) {
     auto* process = thread->GetOwnerProcess();
     auto& system = kernel.System();
@@ -36,18 +50,50 @@ void PhysicalCore::RunThread(KernelCore& kernel, Kernel::KThread* thread) {
 
     interface->Initialize();
 
+    const bool use_lock_free = !interface->NeedsThreadLock();
+    const bool defer_exit = use_lock_free && !m_is_single_core && !system.DebuggerEnabled();
+
+    SCOPE_EXIT {
+        // Only clear this core's context if this fiber is still executing on this core;
+        // if it migrated inside Svc::Call, KScheduler::ScheduleImpl already exited this core's
+        // context before yielding the fiber.
+        if (defer_exit && &kernel.CurrentPhysicalCore() == this) {
+            ExitActiveContext();
+        }
+    };
+
     const auto EnterContext = [&]() {
+        if (use_lock_free) [[likely]] {
+            m_current_thread.store(thread, std::memory_order_relaxed);
+            m_arm_interface.store(interface, std::memory_order_seq_cst);
+            if (m_interrupt_state.load(std::memory_order_seq_cst) == InterruptSignaled)
+                [[unlikely]] {
+                m_arm_interface.store(nullptr, std::memory_order_seq_cst);
+                while (m_active_interrupts.load(std::memory_order_seq_cst) != 0) [[unlikely]] {
+#if defined(__x86_64__) || defined(_M_X64)
+                    __builtin_ia32_pause();
+#endif
+                }
+                m_current_thread.store(nullptr, std::memory_order_relaxed);
+                return false;
+            }
+            if (defer_exit) [[likely]] {
+                m_in_fast_context = true;
+            }
+            return true;
+        }
+
         // Lock the core context.
-        std::scoped_lock lk{m_guard};
+        std::scoped_lock lk{m_thread_lock_guard};
 
         // Check if we are already interrupted. If we are, we can just stop immediately.
-        if (m_is_interrupted) {
+        if (m_interrupt_state.load(std::memory_order_seq_cst) == InterruptSignaled) {
             return false;
         }
 
         // Mark that we are running.
-        m_arm_interface = interface;
-        m_current_thread = thread;
+        m_current_thread.store(thread, std::memory_order_relaxed);
+        m_arm_interface.store(interface, std::memory_order_release);
 
         // Acquire the lock on the thread parameters.
         // This allows us to force synchronization with Interrupt.
@@ -61,30 +107,46 @@ void PhysicalCore::RunThread(KernelCore& kernel, Kernel::KThread* thread) {
         // read the current register state. Debug halt paths (step,
         // breakpoint, watchpoint) return from RunThread without going
         // through the scheduler's Unload/SaveContext.
-        if (system.DebuggerEnabled()) {
+        if (system.DebuggerEnabled()) [[unlikely]] {
             interface->GetContext(thread->GetContext());
+            m_loaded_thread = nullptr;
+        }
+
+        if (use_lock_free) [[likely]] {
+            m_in_fast_context = false;
+            m_arm_interface.store(nullptr, std::memory_order_seq_cst);
+            while (m_active_interrupts.load(std::memory_order_seq_cst) != 0) [[unlikely]] {
+#if defined(__x86_64__) || defined(_M_X64)
+                __builtin_ia32_pause();
+#endif
+            }
+            m_current_thread.store(nullptr, std::memory_order_relaxed);
+            return;
         }
 
         // Unlock the thread.
         interface->UnlockThread(thread);
 
         // Lock the core context.
-        std::scoped_lock lk{m_guard};
+        std::scoped_lock lk{m_thread_lock_guard};
 
         // On exit, we no longer are running.
-        m_arm_interface = nullptr;
-        m_current_thread = nullptr;
+        m_arm_interface.store(nullptr, std::memory_order_release);
+        m_current_thread.store(nullptr, std::memory_order_relaxed);
     };
 
     while (true) {
         // If the thread is scheduled for termination, exit.
         if (thread->HasDpc() && thread->IsTerminationRequested()) {
+            ExitActiveContext();
             thread->Exit(kernel);
         }
 
         // Notify the debugger and go to sleep if a step was performed
         // and this thread has been scheduled again.
         if (thread->GetStepState() == StepState::StepPerformed) {
+            ExitActiveContext();
+            m_loaded_thread = nullptr;
             system.GetDebugger().NotifyThreadStopped(thread);
             thread->RequestSuspend(kernel, SuspendType::Debug);
             return;
@@ -93,12 +155,19 @@ void PhysicalCore::RunThread(KernelCore& kernel, Kernel::KThread* thread) {
         // Otherwise, run the thread.
         Core::HaltReason hr{};
         {
-            // If we were interrupted, exit immediately.
-            if (!EnterContext()) {
+            // Keep fast context active across non-yielding SVCs (zero mutexes / zero seq_cst).
+            if (defer_exit && m_in_fast_context) {
+                if (m_interrupt_state.load(std::memory_order_acquire) == InterruptSignaled)
+                    [[unlikely]] {
+                    ExitActiveContext();
+                    return;
+                }
+            } else if (!EnterContext()) {
                 return;
             }
 
             if (thread->GetStepState() == StepState::StepPending) {
+                m_loaded_thread = nullptr;
                 hr = interface->StepThread(thread);
 
                 if (True(hr & Core::HaltReason::StepThread)) {
@@ -108,7 +177,9 @@ void PhysicalCore::RunThread(KernelCore& kernel, Kernel::KThread* thread) {
                 hr = interface->RunThread(thread);
             }
 
-            ExitContext();
+            if (!defer_exit) {
+                ExitContext();
+            }
         }
 
         // Determine why we stopped.
@@ -126,9 +197,29 @@ void PhysicalCore::RunThread(KernelCore& kernel, Kernel::KThread* thread) {
         // Since scheduling may occur here, we cannot use any cached
         // state after returning from calls we make.
 
+        // Handle system calls (keep fast context active across non-yielding SVCs).
+        if (supervisor_call) [[likely]] {
+            if (Nx2ThreadStats::TakeStackDump()) [[unlikely]] {
+                Nx2ThreadStats::DumpStacks(kernel, process);
+            }
+            // Perform call.
+            Svc::Call(system, interface->GetSvcNumber());
+            if (!m_is_single_core &&
+                m_interrupt_state.load(std::memory_order_acquire) != InterruptSignaled &&
+                &kernel.CurrentPhysicalCore() == this) {
+                continue;
+            }
+            return;
+        }
+
+        if (defer_exit) {
+            ExitActiveContext();
+        }
+
         // Notify the debugger and go to sleep if a breakpoint was hit,
         // or if the thread is unable to continue for any reason.
         if (breakpoint || prefetch_abort) {
+            m_loaded_thread = nullptr;
             if (breakpoint) {
                 interface->RewindBreakpointInstruction();
                 // RewindBreakpointInstruction sets the JIT state to the
@@ -148,6 +239,7 @@ void PhysicalCore::RunThread(KernelCore& kernel, Kernel::KThread* thread) {
 
         // Notify the debugger and go to sleep on data abort.
         if (data_abort) {
+            m_loaded_thread = nullptr;
             if (system.DebuggerEnabled()) {
                 if (const auto* watchpoint = interface->HaltedWatchpoint()) {
                     system.GetDebugger().NotifyThreadWatchpoint(thread, *watchpoint);
@@ -156,20 +248,6 @@ void PhysicalCore::RunThread(KernelCore& kernel, Kernel::KThread* thread) {
                 }
             }
             thread->RequestSuspend(kernel, SuspendType::Debug);
-            return;
-        }
-
-        // Handle system calls.
-        if (supervisor_call) {
-            if (Nx2ThreadStats::TakeStackDump()) {
-                Nx2ThreadStats::DumpStacks(kernel, process);
-            }
-            // Perform call.
-            Svc::Call(system, interface->GetSvcNumber());
-            if (!m_is_single_core && !m_is_interrupted.load(std::memory_order_relaxed) &&
-                &kernel.CurrentPhysicalCore() == this) {
-                continue;
-            }
             return;
         }
 
@@ -253,6 +331,9 @@ void PhysicalCore::LogBacktrace(KernelCore& kernel) {
 }
 
 void PhysicalCore::Idle(KernelCore& kernel) {
+    if (!m_idle_stats && m_interrupt_state.load(std::memory_order_acquire) == InterruptSignaled) {
+        return;
+    }
     // Guest job systems hand work between cores many times per frame; blocking at once adds the
     // host's thread wake-up latency to every handoff. EDEN_NX2_IDLE_SPIN_US=<n>: poll for up to
     // that many microseconds before blocking. Switch 2 titles poll 100 us by default outside Android
@@ -270,9 +351,10 @@ void PhysicalCore::Idle(KernelCore& kernel) {
         spin_us = process != nullptr && process->IsSwitch2() ? 100 : 0;
 #endif
     }
-    // That poll is a hardware wait on the interrupt flag (Common::WaitForFlag) rather than a spin
-    // of yields, and only as long as recent idle periods suggest it pays (Common::NextPollWindow):
-    // a core that keeps idling past the limit polls less, and blocks sooner.
+    // That poll is a hardware wait on the interrupt state (Common::WaitForFlagEquals) rather than
+    // a spin of yields, and only as long as recent idle periods suggest it pays
+    // (Common::NextPollWindow): a core that keeps idling past the limit polls less, and blocks
+    // sooner.
     const std::chrono::nanoseconds limit = std::chrono::microseconds{spin_us};
     const auto start = std::chrono::steady_clock::now();
     bool polled = false;
@@ -281,15 +363,19 @@ void PhysicalCore::Idle(KernelCore& kernel) {
         if (m_idle_poll.count() <= 0 || m_idle_poll > limit) {
             m_idle_poll = limit;
         }
-        polled = Common::WaitForFlag(m_is_interrupted, start + m_idle_poll);
+        polled =
+            Common::WaitForFlagEquals(m_interrupt_state, InterruptSignaled, start + m_idle_poll);
     }
     if (!polled) {
-        std::unique_lock lk{m_guard};
-        m_is_sleeping_on_cv = true;
-        m_on_interrupt.wait(lk, [this] { return m_is_interrupted.load(); });
-        m_is_sleeping_on_cv = false;
-        // Under m_guard, as Interrupt writes it: no later interrupt can replace it yet.
-        interrupt_time = m_interrupt_time.load(std::memory_order_relaxed);
+        u32 expected = InterruptClear;
+        if (m_interrupt_state.compare_exchange_strong(expected, InterruptSleeping,
+                                                      std::memory_order_seq_cst,
+                                                      std::memory_order_acquire)) {
+            while (m_interrupt_state.load(std::memory_order_acquire) == InterruptSleeping) {
+                m_interrupt_state.wait(InterruptSleeping, std::memory_order_relaxed);
+            }
+        }
+        interrupt_time = m_interrupt_time.load(std::memory_order_acquire);
     }
     const auto end = std::chrono::steady_clock::now();
     const auto poll = m_idle_poll;
@@ -344,42 +430,43 @@ void PhysicalCore::Idle(KernelCore& kernel) {
 }
 
 bool PhysicalCore::IsInterrupted() const {
-    return m_is_interrupted;
+    return m_interrupt_state.load(std::memory_order_acquire) == InterruptSignaled;
 }
 
 void PhysicalCore::Interrupt() {
-    bool notify_cv = false;
-    {
-        // Lock core context.
-        std::scoped_lock lk{m_guard};
+    if (m_idle_stats) [[unlikely]] {
+        m_interrupt_time.store(std::chrono::steady_clock::now().time_since_epoch().count(),
+                               std::memory_order_release);
+    }
 
-        // Load members.
-        auto* arm_interface = m_arm_interface;
-        auto* thread = m_current_thread;
+    // Atomically transition Clear/Sleeping -> Signaled with seq_cst ordering (Dekker pair with
+    // both Idle() CAS Clear->Sleeping and EnterContext() m_arm_interface store).
+    const u32 prev = m_interrupt_state.exchange(InterruptSignaled, std::memory_order_seq_cst);
+    m_active_interrupts.fetch_add(1, std::memory_order_seq_cst);
 
-        if (m_idle_stats) {
-            m_interrupt_time.store(std::chrono::steady_clock::now().time_since_epoch().count(),
-                                   std::memory_order_relaxed);
-        }
+    // Only the first interrupter observing Sleeping wakes WaitOnAddress (zero redundant wakes).
+    if (prev == InterruptSleeping) [[unlikely]] {
+        m_interrupt_state.notify_one();
+    }
 
-        // Add interrupt flag.
-        m_is_interrupted = true;
-        notify_cv = m_is_sleeping_on_cv;
-
-        // If a thread is running, interrupt the CPU while holding m_guard.
-        if (arm_interface != nullptr) {
+    // Signal the running ARM interface if one is active.
+    if (auto* arm_interface = m_arm_interface.load(std::memory_order_acquire)) {
+        auto* thread = m_current_thread.load(std::memory_order_relaxed);
+        if (arm_interface->NeedsThreadLock()) [[unlikely]] {
+            std::scoped_lock lk{m_thread_lock_guard};
+            if (auto* locked_iface = m_arm_interface.load(std::memory_order_relaxed)) {
+                locked_iface->SignalInterrupt(m_current_thread.load(std::memory_order_relaxed));
+            }
+        } else {
             arm_interface->SignalInterrupt(thread);
         }
     }
 
-    if (notify_cv) {
-        m_on_interrupt.notify_one();
-    }
+    m_active_interrupts.fetch_sub(1, std::memory_order_release);
 }
 
 void PhysicalCore::ClearInterrupt() {
-    std::scoped_lock lk{m_guard};
-    m_is_interrupted = false;
+    m_interrupt_state.store(InterruptClear, std::memory_order_seq_cst);
 }
 
 } // namespace Kernel

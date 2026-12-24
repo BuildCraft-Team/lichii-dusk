@@ -67,6 +67,9 @@ public:
     virtual HaltReason StepThread(Kernel::KThread* thread) = 0;
 
     // Admits a backend-specific mechanism to lock the thread context.
+    virtual bool NeedsThreadLock() const {
+        return false;
+    }
     virtual void LockThread(Kernel::KThread* thread) {}
     virtual void UnlockThread(Kernel::KThread* thread) {}
 

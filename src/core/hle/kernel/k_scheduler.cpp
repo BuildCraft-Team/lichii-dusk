@@ -423,6 +423,9 @@ void KScheduler::ScheduleImpl(KernelCore& kernel) {
         return;
     }
 
+    // Clear any deferred fast-SVC physical core context before yielding away from this core.
+    kernel.PhysicalCore(m_core_id).ExitActiveContext();
+
     // The highest priority thread is not the same as the current thread.
     // Jump to the switcher and continue executing from there.
     m_switch_cur_thread = cur_thread;

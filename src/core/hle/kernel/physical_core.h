@@ -26,7 +26,7 @@ class System;
 
 namespace Kernel {
 
-class PhysicalCore {
+class alignas(64) PhysicalCore {
 public:
     PhysicalCore(KernelCore& kernel, std::size_t core_index);
     ~PhysicalCore();
@@ -63,22 +63,31 @@ public:
     // Check if this core is interrupted.
     bool IsInterrupted() const;
 
+    // Clear deferred fast-SVC context on this core before switching fibers away.
+    void ExitActiveContext();
+
     std::size_t CoreIndex() const {
         return m_core_index;
     }
 
 private:
+    enum InterruptState : u32 {
+        InterruptClear = 0,
+        InterruptSleeping = 1,
+        InterruptSignaled = 2,
+    };
+
     const std::size_t m_core_index;
     // EDEN_NX2_IDLE_STATS=1: every 10 s, each core logs how often it went idle, how many of those
     // periods its poll caught, and how long blocked periods took to wake after the interrupt.
     const bool m_idle_stats;
-    std::mutex m_guard;
-    std::condition_variable m_on_interrupt;
-    Core::ArmInterface* m_arm_interface{};
-    KThread* m_current_thread{};
-    std::atomic<bool> m_is_interrupted{};
-    bool m_is_sleeping_on_cv{};
+    std::mutex m_thread_lock_guard;
+    alignas(64) std::atomic<Core::ArmInterface*> m_arm_interface{};
+    std::atomic<KThread*> m_current_thread{};
+    std::atomic<u32> m_active_interrupts{};
+    alignas(64) std::atomic<u32> m_interrupt_state{InterruptClear};
     bool m_is_single_core{};
+    bool m_in_fast_context{};
 
     mutable const KThread* m_loaded_thread{};
     mutable const KProcess* m_loaded_process{};
