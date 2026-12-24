@@ -54,9 +54,42 @@ bool TraceEnabled() {
     return enabled;
 }
 
+// EDEN_NX2_AUDIO_STATS=1 logs compact per-manager counters every ~15 s (batches, tasks, decoded,
+// decode errors, silent PCM outputs, IPC rejections, instance/IO peaks, max batch and exec time).
+bool AudioStatsEnabled() {
+    static const bool enabled = [] {
+        const char* const v = std::getenv("EDEN_NX2_AUDIO_STATS");
+        return v != nullptr && v[0] == '1';
+    }();
+    return enabled;
+}
+
 struct InstanceTrace {
     u32 tasks, resets, errors;
     u64 total_tasks;
+};
+
+struct HwacodAudioStats {
+    std::chrono::steady_clock::time_point window_start{};
+    u64 batches{};
+    u64 tasks{};
+    u64 decoded{};
+    u64 decode_errors{};
+    u64 silent_pcm{};
+    u64 exec_reject_reclaim{};
+    u64 exec_reject_limit{};
+    u64 exec_reject_other{};
+    u64 guard_rejects{};
+    u64 init_ok{};
+    u64 init_fail{};
+    u64 fin_ok{};
+    u64 fin_fail_outstanding{};
+    u64 fin_fail_other{};
+    u32 peak_live{};
+    u32 peak_outstanding{};
+    u32 max_batch{};
+    u64 max_exec_us{};
+    u32 logged_rejects{};
 };
 }
 
@@ -438,6 +471,48 @@ struct IHardwareAudioCodecManagerSession::Impl {
     std::vector<InstanceTrace> trace;
     u32 trace_batches{};
     std::chrono::steady_clock::time_point trace_start;
+    bool audio_stats_enabled{};
+    HwacodAudioStats stats{};
+
+    void NoteReject(const char* op, Result result, u32 detail) {
+        if (audio_stats_enabled && stats.logged_rejects < 8) {
+            ++stats.logged_rejects;
+            LOG_WARNING(Service_Audio,
+                        "Nx2AudioStats hwacod tag={} {} rejected: result={:#x} detail={} "
+                        "(live={}/{} outstanding={}/{})",
+                        tag, op, result.raw, detail, batch.State().live_instances,
+                        layout.instance_count, batch.State().outstanding, layout.io_count);
+        }
+    }
+
+    void MaybeFlushStats() {
+        if (!audio_stats_enabled) {
+            return;
+        }
+        const auto now = std::chrono::steady_clock::now();
+        if (now - stats.window_start < std::chrono::seconds{15}) {
+            return;
+        }
+        const double secs = std::chrono::duration<double>(now - stats.window_start).count();
+        const auto& s = batch.State();
+        LOG_INFO(Service_Audio,
+                 "Nx2AudioStats hwacod tag={} ({:.1f} s): batches={} tasks={} decoded={} "
+                 "dec_err={} silent_pcm={} exec_rej(reclaim={} limit={} other={}) guard_rej={} "
+                 "inst(init={}/{} fin={}/out:{}/oth:{}) live={}/peak:{}/max:{} "
+                 "io_out={}/peak:{}/max:{} max_batch={} max_exec_us={}",
+                 tag, secs, stats.batches, stats.tasks, stats.decoded, stats.decode_errors,
+                 stats.silent_pcm, stats.exec_reject_reclaim, stats.exec_reject_limit,
+                 stats.exec_reject_other, stats.guard_rejects, stats.init_ok, stats.init_fail,
+                 stats.fin_ok, stats.fin_fail_outstanding, stats.fin_fail_other, s.live_instances,
+                 stats.peak_live, layout.instance_count, s.outstanding, stats.peak_outstanding,
+                 layout.io_count, stats.max_batch, stats.max_exec_us);
+        const u32 kept_logged = stats.logged_rejects;
+        stats = {};
+        stats.window_start = now;
+        stats.logged_rejects = kept_logged;
+        stats.peak_live = s.live_instances;
+        stats.peak_outstanding = s.outstanding;
+    }
     u64 address{}, size{}, ring{};
     Hwacod::SharedMemoryWire layout{};
     Hwacod::BatchState batch;
@@ -504,6 +579,10 @@ Result IHardwareAudioCodecManagerSession::Initialize(
         p.trace.resize(layout.instance_count);
         p.trace_start = std::chrono::steady_clock::now();
     }
+    p.audio_stats_enabled = AudioStatsEnabled();
+    if (p.audio_stats_enabled) {
+        p.stats.window_start = std::chrono::steady_clock::now();
+    }
     p.event = p.context.CreateEvent("hwacod completion");
     R_UNLESS(p.event, ResultOutOfSessions);
     auto& memory = process->GetMemory();
@@ -537,16 +616,25 @@ void IHardwareAudioCodecManagerSession::Dispatch(HLERequestContext& ctx) {
         case 0:
             if (GuardHardwareAudioCodecRequest(ctx, {4, 0, Hwacod::InputBuffer::Parameter})) {
                 CmifReplyWrap<true, &IHardwareAudioCodecManagerSession::InitializeInstance>(ctx);
+            } else if (impl->audio_stats_enabled) {
+                ++impl->stats.guard_rejects;
+                impl->NoteReject("Guard(Init)", ResultInvalidArgument, 0);
             }
             break;
         case 1:
             if (GuardHardwareAudioCodecRequest(ctx, {4, 0, Hwacod::InputBuffer::None})) {
                 CmifReplyWrap<true, &IHardwareAudioCodecManagerSession::FinalizeInstance>(ctx);
+            } else if (impl->audio_stats_enabled) {
+                ++impl->stats.guard_rejects;
+                impl->NoteReject("Guard(Fin)", ResultInvalidArgument, 1);
             }
             break;
         case 10:
             if (GuardHardwareAudioCodecRequest(ctx, {0, 0, Hwacod::InputBuffer::Tasks})) {
                 CmifReplyWrap<true, &IHardwareAudioCodecManagerSession::Execute>(ctx);
+            } else if (impl->audio_stats_enabled) {
+                ++impl->stats.guard_rejects;
+                impl->NoteReject("Guard(Exec)", ResultInvalidArgument, 10);
             }
             break;
         }
@@ -558,17 +646,38 @@ void IHardwareAudioCodecManagerSession::Dispatch(HLERequestContext& ctx) {
 Result IHardwareAudioCodecManagerSession::InitializeInstance(
     u32 id, InBuffer<BufferAttr_HipcPointer> bytes) {
     auto& p = *impl;
-    R_UNLESS(!p.faulted, ResultOperationFailed);
-    R_UNLESS(id < p.instances.size() && !p.instances[id], ResultInvalidArgument);
+    const auto fail = [&](Result r) {
+        if (p.audio_stats_enabled) {
+            ++p.stats.init_fail;
+            p.NoteReject("InitializeInstance", r, id);
+        }
+        return r;
+    };
+    if (p.faulted) {
+        R_RETURN(fail(ResultOperationFailed));
+    }
+    if (id >= p.instances.size() || p.instances[id]) {
+        R_RETURN(fail(ResultInvalidArgument));
+    }
     AudioCore::OpusDecoder::CodecConfig config{};
-    R_TRY(Hwacod::ParseParameters(bytes, config));
-    R_UNLESS(Align(u64{config.frame_samples} * config.channels * sizeof(s16), 64) <= p.layout.output_stride,
-             ResultBufferTooSmall);
+    if (const auto r = Hwacod::ParseParameters(bytes, config); r.IsFailure()) {
+        R_RETURN(fail(r));
+    }
+    if (Align(u64{config.frame_samples} * config.channels * sizeof(s16), 64) >
+        p.layout.output_stride) {
+        R_RETURN(fail(ResultBufferTooSmall));
+    }
     auto decoder = std::make_unique<AudioCore::OpusDecoder::HostDecoder>();
-    R_TRY(decoder->Initialize(config, p.layout.instance_stride));
+    if (const auto r = decoder->Initialize(config, p.layout.instance_stride); r.IsFailure()) {
+        R_RETURN(fail(r));
+    }
     p.instances[id] = std::move(decoder);
     p.live[id] = 1;
     ++p.batch.State().live_instances;
+    if (p.audio_stats_enabled) {
+        ++p.stats.init_ok;
+        p.stats.peak_live = (std::max)(p.stats.peak_live, p.batch.State().live_instances);
+    }
     if (!p.trace.empty()) {
         p.trace[id].total_tasks = 0;
         LOG_INFO(Service_Audio,
@@ -582,12 +691,33 @@ Result IHardwareAudioCodecManagerSession::InitializeInstance(
 
 Result IHardwareAudioCodecManagerSession::FinalizeInstance(u32 id) {
     auto& p = *impl;
-    R_TRY(p.Reclaim());
-    R_UNLESS(id < p.instances.size() && p.instances[id], ResultInvalidArgument);
-    R_UNLESS(!p.batch.HasOutstanding(id), ResultBufferCountReached);
+    if (const auto r = p.Reclaim(); r.IsFailure()) {
+        if (p.audio_stats_enabled) {
+            ++p.stats.fin_fail_other;
+            p.NoteReject("FinalizeInstance(Reclaim)", r, id);
+        }
+        R_RETURN(r);
+    }
+    if (id >= p.instances.size() || !p.instances[id]) {
+        if (p.audio_stats_enabled) {
+            ++p.stats.fin_fail_other;
+            p.NoteReject("FinalizeInstance(Arg)", ResultInvalidArgument, id);
+        }
+        R_RETURN(ResultInvalidArgument);
+    }
+    if (p.batch.HasOutstanding(id)) {
+        if (p.audio_stats_enabled) {
+            ++p.stats.fin_fail_outstanding;
+            p.NoteReject("FinalizeInstance(Outstanding)", ResultBufferCountReached, id);
+        }
+        R_RETURN(ResultBufferCountReached);
+    }
     p.instances[id].reset();
     p.live[id] = 0;
     --p.batch.State().live_instances;
+    if (p.audio_stats_enabled) {
+        ++p.stats.fin_ok;
+    }
     if (!p.trace.empty()) {
         LOG_INFO(Service_Audio, "hwacod tag={} instance {} finalized after {} tasks", p.tag, id,
                  p.trace[id].total_tasks);
@@ -597,15 +727,43 @@ Result IHardwareAudioCodecManagerSession::FinalizeInstance(u32 id) {
 
 Result IHardwareAudioCodecManagerSession::Execute(InBuffer<BufferAttr_HipcAutoSelect> bytes) {
     auto& p = *impl;
-    R_TRY(p.Reclaim());
-    R_UNLESS(bytes.size() % sizeof(Hwacod::Task) == 0 &&
-                 bytes.size() / sizeof(Hwacod::Task) <= p.layout.io_count, ResultInvalidArgument);
+    const auto exec_start = p.audio_stats_enabled ? std::chrono::steady_clock::now()
+                                                  : std::chrono::steady_clock::time_point{};
+    if (const auto r = p.Reclaim(); r.IsFailure()) {
+        if (p.audio_stats_enabled) {
+            ++p.stats.exec_reject_reclaim;
+            p.NoteReject("Execute(Reclaim)", r,
+                         static_cast<u32>(bytes.size() / sizeof(Hwacod::Task)));
+            p.MaybeFlushStats();
+        }
+        R_RETURN(r);
+    }
+    if (bytes.size() % sizeof(Hwacod::Task) != 0 ||
+        bytes.size() / sizeof(Hwacod::Task) > p.layout.io_count) {
+        if (p.audio_stats_enabled) {
+            ++p.stats.exec_reject_other;
+            p.NoteReject("Execute(Size)", ResultInvalidArgument, static_cast<u32>(bytes.size()));
+            p.MaybeFlushStats();
+        }
+        R_RETURN(ResultInvalidArgument);
+    }
     const size_t task_count = bytes.size() / sizeof(Hwacod::Task);
     if (task_count > 0) {
         std::memcpy(p.tasks_scratch.data(), bytes.data(), bytes.size());
     }
     const std::span<const Hwacod::Task> tasks{p.tasks_scratch.data(), task_count};
-    R_TRY(p.batch.ValidateTasks(tasks, p.live, p.layout.input_stride));
+    if (const auto r = p.batch.ValidateTasks(tasks, p.live, p.layout.input_stride); r.IsFailure()) {
+        if (p.audio_stats_enabled) {
+            if (r == ResultBufferCountReached) {
+                ++p.stats.exec_reject_limit;
+            } else {
+                ++p.stats.exec_reject_other;
+            }
+            p.NoteReject("Execute(Validate)", r, static_cast<u32>(tasks.size()));
+            p.MaybeFlushStats();
+        }
+        R_RETURN(r);
+    }
     R_SUCCEED_IF(tasks.empty());
     auto& memory = p.process->GetMemory();
     const size_t input_stride = p.layout.input_stride;
@@ -615,11 +773,36 @@ Result IHardwareAudioCodecManagerSession::Execute(InBuffer<BufferAttr_HipcAutoSe
         u8* const pkt = p.packets_scratch.data() + i * input_stride;
         const u64 input = p.address + p.layout.io_offset +
                           u64{task.io} * (u64{p.layout.input_stride} + p.layout.output_stride);
-        R_UNLESS(memory.ReadBlock(input, pkt, task.input_bytes), ResultInvalidAddressInfo);
+        if (!memory.ReadBlock(input, pkt, task.input_bytes)) {
+            if (p.audio_stats_enabled) {
+                ++p.stats.exec_reject_other;
+                p.NoteReject("Execute(Read)", ResultInvalidAddressInfo, task.io);
+                p.MaybeFlushStats();
+            }
+            R_RETURN(ResultInvalidAddressInfo);
+        }
     }
-    R_TRY(p.Reclaim());
-    R_TRY(p.batch.ValidateTasks(tasks, p.live, p.layout.input_stride));
-    u32 successful{}, failed{};
+    if (const auto r = p.Reclaim(); r.IsFailure()) {
+        if (p.audio_stats_enabled) {
+            ++p.stats.exec_reject_reclaim;
+            p.NoteReject("Execute(Reclaim2)", r, static_cast<u32>(tasks.size()));
+            p.MaybeFlushStats();
+        }
+        R_RETURN(r);
+    }
+    if (const auto r = p.batch.ValidateTasks(tasks, p.live, p.layout.input_stride); r.IsFailure()) {
+        if (p.audio_stats_enabled) {
+            if (r == ResultBufferCountReached) {
+                ++p.stats.exec_reject_limit;
+            } else {
+                ++p.stats.exec_reject_other;
+            }
+            p.NoteReject("Execute(Validate2)", r, static_cast<u32>(tasks.size()));
+            p.MaybeFlushStats();
+        }
+        R_RETURN(r);
+    }
+    u32 successful{}, failed{}, silent_pcm{};
     u64 output_total{};
     for (size_t i = 0; i < tasks.size(); ++i) {
         const auto& task = tasks[i];
@@ -657,6 +840,14 @@ Result IHardwareAudioCodecManagerSession::Execute(InBuffer<BufferAttr_HipcAutoSe
         if (result.IsSuccess()) {
             ++successful;
             output_total += output_bytes;
+            if (p.audio_stats_enabled && output_bytes != 0) {
+                const size_t sample_count = output_bytes / sizeof(s16);
+                const bool any_nonzero =
+                    std::any_of(pcm.data(), pcm.data() + sample_count, [](s16 s) { return s != 0; });
+                if (!any_nonzero) {
+                    ++silent_pcm;
+                }
+            }
         } else {
             ++failed;
             if (p.logged_errors < 4) {
@@ -703,6 +894,23 @@ Result IHardwareAudioCodecManagerSession::Execute(InBuffer<BufferAttr_HipcAutoSe
             p.trace_batches = 0;
             p.trace_start = now;
         }
+    }
+    if (p.audio_stats_enabled) {
+        const auto exec_us = static_cast<u64>(
+            std::chrono::duration_cast<std::chrono::microseconds>(
+                std::chrono::steady_clock::now() - exec_start)
+                .count());
+        ++p.stats.batches;
+        p.stats.tasks += tasks.size();
+        p.stats.decoded += successful;
+        p.stats.decode_errors += failed;
+        p.stats.silent_pcm += silent_pcm;
+        p.stats.peak_live = (std::max)(p.stats.peak_live, p.batch.State().live_instances);
+        p.stats.peak_outstanding =
+            (std::max)(p.stats.peak_outstanding, p.batch.State().outstanding);
+        p.stats.max_batch = (std::max)(p.stats.max_batch, static_cast<u32>(tasks.size()));
+        p.stats.max_exec_us = (std::max)(p.stats.max_exec_us, exec_us);
+        p.MaybeFlushStats();
     }
     R_SUCCEED();
 }
