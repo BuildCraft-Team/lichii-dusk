@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <chrono>
 #include <fstream>
+#include <new>
 #include <system_error>
 
 #include "common/fs/file.h"
@@ -21,7 +22,7 @@ using Common::FS::FileShareFlag;
 using Common::FS::FileType;
 using Common::FS::IOFile;
 
-/// How many bytes LogBuilder writes at once
+/// How many bytes LogBuilder and CompactLog write at once
 constexpr size_t WriteChunk = 4 * 1024 * 1024;
 
 u64 FileSize(const std::filesystem::path& file) {
@@ -30,16 +31,20 @@ u64 FileSize(const std::filesystem::path& file) {
     return error ? 0 : static_cast<u64>(size);
 }
 
-/// Writes `bytes` to a temporary file, commits it to the disk and renames it over `file`
-WriteResult ReplaceFile(const std::filesystem::path& file, std::span<const u8> bytes) {
-    auto temporary = file;
-    temporary += ".tmp";
+std::filesystem::path TemporaryPath(std::filesystem::path file) {
+    return file += ".tmp";
+}
+
+/// Has `write` fill a temporary file, commits it to the disk and renames it over `file`
+template <typename Write>
+WriteResult ReplaceFile(const std::filesystem::path& file, Write&& write) {
+    const auto temporary = TemporaryPath(file);
     bool written{};
     {
         const IOFile target{temporary, FileAccessMode::Write, FileType::BinaryFile,
                             FileShareFlag::ShareReadWrite};
         // The rename can reach the disk before the data: commit the data first.
-        written = target.IsOpen() && target.WriteSpan(bytes) == bytes.size() && target.Commit();
+        written = target.IsOpen() && write(target) && target.Commit();
     }
     std::error_code error;
     if (written) {
@@ -190,11 +195,8 @@ WriteResult AppendToLog(const std::filesystem::path& file, std::span<const u8> r
     return WriteResult::Failed;
 }
 
-WriteResult CompactLog(const std::filesystem::path& file, const CompactLimit& limit) {
-    const Common::FS::FileLock lock{PipelineCacheLockPath(file)};
-    if (!lock.Held()) {
-        return WriteResult::Busy;
-    }
+namespace {
+WriteResult CompactLocked(const std::filesystem::path& file, const CompactLimit& limit) {
     const LogFile log = ReadLogFile(file);
     if (log.parsed.header == HeaderStatus::Empty) {
         return WriteResult::Written;
@@ -204,7 +206,6 @@ WriteResult CompactLog(const std::filesystem::path& file, const CompactLimit& li
     }
     const auto header = EncodeFileHeader(log.parsed.created_unix != 0 ? log.parsed.created_unix
                                                                        : UnixNow());
-    std::vector<u8> bytes(header.begin(), header.end());
     u64 live_bytes{};
     for (const LogRecord& record : log.parsed.live) {
         live_bytes += RecordSize(record.payload.size());
@@ -233,10 +234,39 @@ WriteResult CompactLog(const std::filesystem::path& file, const CompactLimit& li
         kept.resize(count);
         std::ranges::sort(kept, {}, &LogRecord::offset);
     }
-    for (const LogRecord* record : kept) {
-        EncodeRecord(bytes, record->kind, record->key, record->payload, record->flags);
+    // In chunks: the log is in memory already, and can take gigabytes.
+    return ReplaceFile(file, [&](const IOFile& target) {
+        std::vector<u8> buffer(header.begin(), header.end());
+        const auto flush = [&] {
+            const bool flushed = target.WriteSpan(std::span<const u8>{buffer}) == buffer.size();
+            buffer.clear();
+            return flushed;
+        };
+        for (const LogRecord* record : kept) {
+            EncodeRecord(buffer, record->kind, record->key, record->payload, record->flags);
+            if (buffer.size() >= WriteChunk && !flush()) {
+                return false;
+            }
+        }
+        return flush();
+    });
+}
+} // Anonymous namespace
+
+WriteResult CompactLog(const std::filesystem::path& file, const CompactLimit& limit) {
+    const Common::FS::FileLock lock{PipelineCacheLockPath(file)};
+    if (!lock.Held()) {
+        return WriteResult::Busy;
     }
-    return ReplaceFile(file, bytes);
+    try {
+        return CompactLocked(file, limit);
+    } catch (const std::bad_alloc&) {
+        LOG_WARNING(Common_Filesystem, "Not enough memory to compact shader cache {}",
+                    Common::FS::PathToUTF8String(file));
+        std::error_code error;
+        std::filesystem::remove(TemporaryPath(file), error);
+        return WriteResult::Failed;
+    }
 }
 
 // Out of line so that a caller does not need the complete type of the lock it holds

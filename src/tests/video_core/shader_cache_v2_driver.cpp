@@ -5,6 +5,7 @@
 #include <chrono>
 #include <filesystem>
 #include <fstream>
+#include <new>
 #include <optional>
 #include <span>
 #include <string>
@@ -566,6 +567,46 @@ TEST_CASE("Shader cache v2: a compaction limit keeps the lowest ranks, then the 
         keys.push_back(r.key);
     }
     REQUIRE(keys == std::vector<u64>{1, 3, 7, 8, 9});
+}
+
+TEST_CASE("Shader cache v2: a compaction that runs out of memory leaves the log as it was",
+          "[video_core][shader_cache_v2]") {
+    TempDir temp;
+    const auto file = temp.path / "cache.bin";
+    std::vector<u8> records;
+    for (u64 key = 0; key < 10; ++key) {
+        V2::EncodeRecord(records, RecordKind::Compute, key, std::vector<u8>(100, 7));
+    }
+    REQUIRE(V2::AppendToLog(file, records) == V2::WriteResult::Written);
+    const V2::LogFile before = V2::ReadLogFile(file);
+    const auto no_memory = [](const V2::LogRecord&) -> u32 { throw std::bad_alloc{}; };
+    REQUIRE(V2::CompactLog(file, {.max_bytes = 1, .target_bytes = 1, .rank = no_memory}) ==
+            V2::WriteResult::Failed);
+    REQUIRE(V2::ReadLogFile(file).bytes == before.bytes);
+    REQUIRE_FALSE(std::filesystem::exists(temp.path / "cache.bin.tmp"));
+    // The lock is free again
+    REQUIRE(V2::CompactLog(file) == V2::WriteResult::Written);
+}
+
+TEST_CASE("Shader cache v2: a compaction written in several chunks keeps every live record",
+          "[video_core][shader_cache_v2]") {
+    TempDir temp;
+    const auto file = temp.path / "cache.bin";
+    std::vector<u8> records;
+    std::vector<u8> live;
+    for (u64 key = 0; key < 24; ++key) {
+        // Past twice the 4 MiB chunk in all, with odd sizes for the padding between records
+        const std::vector<u8> payload(700'000 + key, static_cast<u8>(key));
+        V2::EncodeRecord(records, RecordKind::Compute, key % 16, payload);
+        if (key >= 8) {
+            V2::EncodeRecord(live, RecordKind::Compute, key % 16, payload);
+        }
+    }
+    REQUIRE(V2::AppendToLog(file, records) == V2::WriteResult::Written);
+    REQUIRE(V2::CompactLog(file) == V2::WriteResult::Written);
+    const V2::LogFile after = V2::ReadLogFile(file);
+    REQUIRE(after.parsed.stats.dead_bytes == 0);
+    REQUIRE(std::ranges::equal(std::span{after.bytes}.subspan(V2::FileHeaderSize), live));
 }
 
 TEST_CASE("Shader cache v2 driver blobs: a session stores nothing past the ceiling",

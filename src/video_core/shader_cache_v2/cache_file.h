@@ -70,7 +70,8 @@ struct CompactLimit {
 
 /// Rewrites the log with only its live records: to a temporary file that is committed to the disk
 /// and renamed over it. Holding the log's lock, tried once, so that it never runs while another
-/// process reads it under the lock or writes it.
+/// process reads it under the lock or writes it. `Failed` also when the memory for it runs out: the
+/// log stays as it was.
 [[nodiscard]] WriteResult CompactLog(const std::filesystem::path& file,
                                      const CompactLimit& limit = {});
 
