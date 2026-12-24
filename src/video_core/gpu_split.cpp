@@ -1054,6 +1054,15 @@ void GpuSplit::NoteWriteAt(const Tegra::MemoryManager& memory, GPUVAddr address,
         return;
     }
     if (size > MaxNotedBytes) {
+        // Batch 18: Contiguous uploads cover hundreds/thousands of 4 KiB pages; resolve in O(1)
+        // via MaxContinuousRange + GpuToCpuAddress TLB instead of walking every page.
+        if (memory.MaxContinuousRange(address, size) == size) [[likely]] {
+            if (const auto dev = memory.GpuToCpuAddress(address);
+                dev && ((*dev + size - 1) >> Tegra::MaxwellDeviceMemoryManager::AS_BITS) == 0) {
+                NoteCoarseDeviceWriteAt(*dev, size, position);
+                return;
+            }
+        }
         ForEachDeviceRange(memory, address, size, [this, position](DAddr device, u64 bytes) {
             NoteCoarseDeviceWriteAt(device, bytes, position);
         });

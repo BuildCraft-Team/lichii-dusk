@@ -379,14 +379,11 @@ public:
             return this;
         }
         const u64 h = QuickKeyHash(current_key);
-        const size_t n = transition_hashes.size();
-        for (size_t i = 0; i < n; ++i) {
-            if (transition_hashes[i] == h && transition_keys[i] == current_key) {
-                GraphicsPipeline* const found = transitions[i];
-                if (i != 0) {
-                    std::swap(transition_hashes[0], transition_hashes[i]);
-                    std::swap(transition_keys[0], transition_keys[i]);
-                    std::swap(transitions[0], transitions[i]);
+        for (auto& entry : hot_transitions) {
+            if (entry.hash == h && entry.pipeline->key == current_key) {
+                GraphicsPipeline* const found = entry.pipeline;
+                if (&entry != hot_transitions.data()) {
+                    std::swap(hot_transitions.front(), entry);
                 }
                 return found;
             }
@@ -429,9 +426,7 @@ public:
 
     /// Forgets the transitions, which may point to pipelines the cache evicted.
     void ClearTransitions() noexcept {
-        transition_hashes.clear();
-        transition_keys.clear();
-        transitions.clear();
+        hot_transitions.clear();
     }
 
     [[nodiscard]] bool WritesStorage() const noexcept {
@@ -607,9 +602,13 @@ private:
     bool unlend_texel_buffers{};
     bool unlend_images{};
 
-    std::vector<u64> transition_hashes;
-    std::vector<GraphicsPipelineCacheKey> transition_keys;
-    std::vector<GraphicsPipeline*> transitions;
+    struct HotTransition {
+        u64 hash;
+        GraphicsPipeline* pipeline;
+    };
+    static_assert(sizeof(HotTransition) == 16);
+
+    std::vector<HotTransition> hot_transitions;
     VideoCommon::EvictedPointerSlots::Slots mapped_pointers;
     u64 last_use_frame{};
     bool used{};

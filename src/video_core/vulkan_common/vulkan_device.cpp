@@ -558,7 +558,10 @@ namespace {
 /// the emulator's shaders use neither for it.
 bool WantsAmdFsr4(VkDriverId driver_id) {
 #ifdef _WIN32
-    return driver_id == VK_DRIVER_ID_AMD_PROPRIETARY && Settings::values.amd_fsr4.GetValue();
+    const bool amd_fg = Settings::values.frame_gen.GetValue() &&
+                        Settings::values.frame_gen_type.GetValue() == Settings::FrameGenType::AmdFsr;
+    return driver_id == VK_DRIVER_ID_AMD_PROPRIETARY &&
+           (Settings::values.amd_fsr4.GetValue() || amd_fg);
 #elif defined(__linux__) && !defined(__ANDROID__)
     return driver_id == VK_DRIVER_ID_MESA_RADV && Settings::values.amd_fsr4.GetValue();
 #else
@@ -813,10 +816,15 @@ Device::Device(VkInstance instance_, vk::PhysicalDevice physical_, VkSurfaceKHR 
             has_broken_cube_compatibility = true;
         }
 
-        // AMD drivers (2026+) have broken float16 math on DKCR
+        // AMD drivers (2026+) have broken float16 math on DKCR (Switch 1).
+        // Keep host_float16_supported on RDNA+ so Switch 2 titles (The Duskbloods) and host
+        // shaders (FSR 3.1) can still use native packed FP16 while DKCR stays protected.
         if (features.shader_float16_int8.shaderFloat16) {
             LOG_WARNING(Render_Vulkan,
                         "AMD drivers (2026+) have broken float16 math");
+            if (!amd_gcn4_or_older) {
+                host_float16_supported = true;
+            }
             features.shader_float16_int8.shaderFloat16 = false;
         }
     }
@@ -1025,6 +1033,16 @@ Device::Device(VkInstance instance_, vk::PhysicalDevice physical_, VkSurfaceKHR 
 
     graphics_queue = logical.GetQueue(graphics_family);
     present_queue = logical.GetQueue(present_family);
+    if (frame_gen_present) {
+        for (u32 i = 0; i < frame_gen_queue_count && i < frame_gen_queues.size(); ++i) {
+            dld.vkGetDeviceQueue(*logical, frame_gen_present->first, frame_gen_present->second + i,
+                                 &frame_gen_queues[i]);
+        }
+    }
+    if (frame_gen_async_compute) {
+        dld.vkGetDeviceQueue(*logical, frame_gen_async_compute->first,
+                             frame_gen_async_compute->second, &frame_gen_async_compute_queue);
+    }
 
 #ifdef EGLANTINE_STREAMLINE
     if (streamline_extensions) {
@@ -2553,6 +2571,55 @@ void Device::SetupFamilies(VkSurfaceKHR surface) {
     if (present) {
         present_family = *present;
     }
+#ifdef _WIN32
+    // AMD's frame generation swapchain presents from its own threads, so it gets dedicated queues.
+    // Prefer extra queues on the graphics family for present/acquire:
+    //  1) Same family as gameQueue -> no cross-family ownership hazards on EXCLUSIVE swapchains.
+    //  2) Has VK_QUEUE_GRAPHICS_BIT -> Vulkan overlays (RTSS/RivaTuner, Steam, OBS) that inject a
+    //     graphics render pass on vkQueuePresentKHR do not GPU page-fault on a compute-only queue.
+    // Give asyncComputeQueue a dedicated non-graphics compute queue when available.
+    if (surface && Settings::values.frame_gen.GetValue() &&
+        Settings::values.frame_gen_type.GetValue() == Settings::FrameGenType::AmdFsr) {
+        const u32 families = static_cast<u32>(queue_family_properties.size());
+        if (queue_family_properties[graphics_family].queueCount > 1 &&
+            physical.GetSurfaceSupportKHR(graphics_family, surface)) {
+            frame_gen_present = std::pair{graphics_family, 1u};
+            frame_gen_queue_count =
+                (std::min)(queue_family_properties[graphics_family].queueCount - 1, 3u);
+        }
+        for (u32 index = 0; index < families && !frame_gen_present; ++index) {
+            const auto& family = queue_family_properties[index];
+            if (index != graphics_family && family.queueCount > 0 &&
+                (family.queueFlags & VK_QUEUE_COMPUTE_BIT) &&
+                physical.GetSurfaceSupportKHR(index, surface)) {
+                frame_gen_present = std::pair{index, 0u};
+                frame_gen_queue_count = (std::min)(family.queueCount, 3u);
+            }
+        }
+        for (u32 index = 0; index < families && !frame_gen_async_compute; ++index) {
+            const auto& family = queue_family_properties[index];
+            if (index != graphics_family &&
+                (!frame_gen_present || index != frame_gen_present->first) &&
+                family.queueCount > 0 && (family.queueFlags & VK_QUEUE_COMPUTE_BIT)) {
+                frame_gen_async_compute = std::pair{index, 0u};
+            }
+        }
+        if (frame_gen_present) {
+            LOG_INFO(Render_Vulkan,
+                     "AMD FSR frame generation: reserved {} present/acquire queue(s) on family {} "
+                     "starting at index {}{}",
+                     frame_gen_queue_count, frame_gen_present->first, frame_gen_present->second,
+                     frame_gen_async_compute
+                         ? fmt::format(", async compute on family {}",
+                                       frame_gen_async_compute->first)
+                         : std::string{});
+        } else {
+            LOG_WARNING(Render_Vulkan,
+                        "AMD FSR frame generation: no spare present queue on this GPU, "
+                        "falling back to Optical Flow");
+        }
+    }
+#endif
 }
 
 bool Device::TryReserveCustomBorderColorSamplers(size_t count) const {
@@ -2714,14 +2781,27 @@ void Device::CollectPhysicalMemoryInfo() {
             std::max<s64>(std::min<s64>(available_memory - 8_GiB, static_cast<s64>(memory_size)),
                           std::min<s64>(local_memory, static_cast<s64>(memory_size))));
     } else {
+        const u64 budget_memory = device_access_memory;
         const u64 reserve_memory = std::min<u64>(device_access_memory / 8, 1_GiB);
         device_access_memory -= reserve_memory;
         if (Settings::values.vram_usage_mode.GetValue() != Settings::VramUsageMode::Aggressive) {
             // Account for resolution scaling in memory limits
             const size_t normal_memory = 6_GiB;
             const size_t scaler_memory = 1_GiB * Settings::values.resolution_info.ScaleUp(1);
-            device_access_memory = std::min<u64>(device_access_memory, normal_memory + scaler_memory);
+            const u64 capped =
+                std::min<u64>(device_access_memory, normal_memory + scaler_memory);
+            // [LICHII-DUSK] 7c36178f0: Cards with >= 12 GiB VRAM budget keep 3/4 of it instead of
+            // 8 GiB at 2x (prevents constant VRAM eviction & system RAM spill on 16 GB RX 9070 XT).
+            device_access_memory = budget_memory >= 12_GiB
+                                       ? std::max<u64>(capped, device_access_memory / 4 * 3)
+                                       : capped;
         }
+        LOG_INFO(Render_Vulkan, "VRAM for the caches: {} MiB of a {} MiB budget ({})",
+                 device_access_memory >> 20, budget_memory >> 20,
+                 Settings::values.vram_usage_mode.GetValue() == Settings::VramUsageMode::Aggressive
+                     ? "aggressive"
+                     : budget_memory >= 12_GiB ? "three quarters of a large budget"
+                                               : "conservative cap 6 GiB + 1 GiB per scale");
     }
 }
 
@@ -2746,22 +2826,35 @@ void Device::CollectToolingInfo() {
 }
 
 std::vector<VkDeviceQueueCreateInfo> Device::GetDeviceQueueCreateInfos() const {
-    static constexpr float QUEUE_PRIORITY = 1.0f;
+    static constexpr std::array<float, 4> QUEUE_PRIORITIES{1.0f, 1.0f, 1.0f, 1.0f};
 
     ::Common::unordered_set<u32> unique_queue_families{graphics_family, present_family};
+    if (frame_gen_present) {
+        unique_queue_families.insert(frame_gen_present->first);
+    }
+    if (frame_gen_async_compute) {
+        unique_queue_families.insert(frame_gen_async_compute->first);
+    }
     std::vector<VkDeviceQueueCreateInfo> queue_cis;
     queue_cis.reserve(unique_queue_families.size());
 
     for (const u32 queue_family : unique_queue_families) {
+        u32 count = 1;
+        if (frame_gen_present && frame_gen_present->first == queue_family) {
+            count = (std::max)(count, frame_gen_present->second + frame_gen_queue_count);
+        }
+        if (frame_gen_async_compute && frame_gen_async_compute->first == queue_family) {
+            count = (std::max)(count, frame_gen_async_compute->second + 1u);
+        }
         auto& ci = queue_cis.emplace_back(VkDeviceQueueCreateInfo{
             .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
             .pNext = nullptr,
             .flags = 0,
             .queueFamilyIndex = queue_family,
-            .queueCount = 1,
-            .pQueuePriorities = nullptr,
+            .queueCount = count,
+            .pQueuePriorities = QUEUE_PRIORITIES.data(),
         });
-        ci.pQueuePriorities = &QUEUE_PRIORITY;
+        (void)ci;
     }
 
     return queue_cis;

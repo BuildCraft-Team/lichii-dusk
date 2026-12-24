@@ -753,6 +753,19 @@ PipelineCache::PipelineCache(Tegra::MaxwellDeviceMemoryManager& device_memory_,
                 return true;
             }
         }
+        if (device.IsHostFloat16Supported() &&
+            (device.GetDriverID() == VK_DRIVER_ID_AMD_PROPRIETARY ||
+             device.GetDriverID() == VK_DRIVER_ID_AMD_OPEN_SOURCE ||
+             device.GetDriverID() == VK_DRIVER_ID_MESA_RADV) &&
+            Settings::GetCurrentProgramID() == 0x0400D1D02399A000ULL) {
+            const char* env = std::getenv("EDEN_NX2_AMD_FP16");
+            if (env == nullptr || env[0] != '0') {
+                LOG_INFO(Render_Vulkan,
+                         "Batch 18: Enabling native shaderFloat16 for The Duskbloods on AMD "
+                         "(override: EDEN_NX2_AMD_FP16=0)");
+                return true;
+            }
+        }
         return false;
     }();
     profile = Shader::Profile{
