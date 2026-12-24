@@ -164,6 +164,11 @@ void TestNx2SwitchesRejectsPlugin(const std::filesystem::path& temp_dir) {
     Common::FS::g_test_exe_dir = exe_dir;
     Common::FS::g_test_config_dir = cfg_root;
 
+    // Off Windows this is the running test's own folder, whatever argv0 says.
+    const std::string fake_argv0 = (exe_dir / "lichii").string();
+    const std::filesystem::path switches_file =
+        GetSwitchExeDirectory(fake_argv0.c_str()) / "nx2_switches.txt";
+
     CHECK(IsBlockedSwitchName("EDEN_NX2_PLUGIN"));
 #ifdef _WIN32
     CHECK(IsBlockedSwitchName("eden_nx2_plugin"));
@@ -172,7 +177,7 @@ void TestNx2SwitchesRejectsPlugin(const std::filesystem::path& temp_dir) {
     CHECK(!IsBlockedSwitchName("EDEN_NX2_PASS_TIMING"));
 
     {
-        std::ofstream out{exe_dir / "nx2_switches.txt"};
+        std::ofstream out{switches_file};
         out << "EDEN_NX2_PLUGIN=C:\\evil\\plugin.dll\n";
         out << "eden_nx2_plugin=C:\\evil\\lower.dll\n";
         out << "EDEN_NX2_PASS_TIMING=1\n";
@@ -186,8 +191,9 @@ void TestNx2SwitchesRejectsPlugin(const std::filesystem::path& temp_dir) {
     UnsetEnvVar("EDEN_NX2_PLUGIN");
     UnsetEnvVar("EDEN_NX2_PASS_TIMING");
 
-    const std::string fake_argv0 = (exe_dir / "lichii").string();
     LoadNx2Switches(fake_argv0.c_str());
+    std::error_code ec;
+    std::filesystem::remove(switches_file, ec);
 
     const char* plugin_env = std::getenv("EDEN_NX2_PLUGIN");
     CHECK(plugin_env == nullptr || *plugin_env == '\0');
