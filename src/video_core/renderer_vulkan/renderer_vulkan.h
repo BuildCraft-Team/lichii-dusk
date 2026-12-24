@@ -66,6 +66,10 @@ public:
 #ifdef HAS_LSFG
         return frame_gen.CurrentStatus();
 #else
+        if (AmdFrameGen::SwapchainActive()) {
+            return {.state = VideoCore::FrameGenState::AmdFrameGen,
+                    .generated_frames = AmdFrameGen::GeneratedFrames()};
+        }
 #ifdef EGLANTINE_STREAMLINE
         if (Streamline::FrameGenActive()) {
             return {.state = VideoCore::FrameGenState::NvidiaFrameGen};

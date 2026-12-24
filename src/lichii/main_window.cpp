@@ -283,6 +283,7 @@ static void KeepOnScreen(QWidget* window) {
 #include "video_core/gpu.h"
 #include "video_core/renderer_base.h"
 #include "video_core/shader_notify.h"
+#include "video_core/renderer_vulkan/vk_amd_frame_gen.h"
 #ifdef EGLANTINE_STREAMLINE
 #include "video_core/vulkan_common/streamline.h"
 #include "video_core/vulkan_common/streamline_frame_gen.h"
@@ -1547,6 +1548,11 @@ void MainWindow::InitializeWidgets() {
 #endif
 #ifndef HAS_FLYHIGH
         if (type == Settings::FrameGenType::FlyHigh) {
+            continue;
+        }
+#endif
+#ifndef _WIN32
+        if (type == Settings::FrameGenType::AmdFsr) {
             continue;
         }
 #endif
@@ -7900,6 +7906,16 @@ void MainWindow::UpdateStatusBar() {
 
     QString fpsText = tr("Game: %1 FPS").arg(std::round(results.average_game_fps), 0, 'f', 0);
     QString fpsSuffix = m_fpsSuffix;
+    if (Vulkan::AmdFrameGen::SwapchainActive()) {
+        const std::string ver = Vulkan::AmdFrameGen::ActiveVersion();
+        QString frameGen =
+            Vulkan::AmdFrameGen::GeneratingNow()
+                ? (ver.starts_with("4.") ? tr("FSR 4 FG") : tr("FSR FG"))
+                : (ver.starts_with("4.") ? tr("FSR 4 FG paused") : tr("FSR FG paused"));
+        if (!fpsSuffix.isEmpty())
+            frameGen = frameGen % QStringLiteral(", ") % fpsSuffix;
+        fpsSuffix = frameGen;
+    }
 #ifdef EGLANTINE_STREAMLINE
     if (Vulkan::Streamline::FrameGenActive()) {
         QString frameGen = Vulkan::Streamline::FrameGenRecentRates().generating
@@ -8079,18 +8095,26 @@ void MainWindow::UpdateFrameGenButton() {
     const bool dlssg_fallback = selected_type == Settings::FrameGenType::NvidiaDlssG &&
                                 emulation_running &&
                                 frame_gen_state == VideoCore::FrameGenState::Running;
+    const bool amd_fg_fallback = selected_type == Settings::FrameGenType::AmdFsr &&
+                                 emulation_running &&
+                                 frame_gen_state == VideoCore::FrameGenState::Running;
     const bool flyhigh_fallback = selected_type == Settings::FrameGenType::FlyHigh &&
                                   emulation_running &&
                                   frame_gen_state == VideoCore::FrameGenState::MissingFlyHigh;
     const Settings::FrameGenType shown_type =
-        dlssg_fallback || flyhigh_fallback ? Settings::FrameGenType::OpticalFlow : selected_type;
+        dlssg_fallback || amd_fg_fallback || flyhigh_fallback ? Settings::FrameGenType::OpticalFlow
+                                                              : selected_type;
     const QString& type_text =
         ConfigurationShared::frame_gen_type_texts_map.find(shown_type)->second;
     const QString type = shown_type == Settings::FrameGenType::NvidiaDlssG
                              ? QStringLiteral("DLSS-G")
+                         : shown_type == Settings::FrameGenType::AmdFsr
+                             ? QStringLiteral("FSR FG")
                              : ConfigurationShared::TranslateMapText(translator, type_text).toUpper();
     const u32 target_rate = Settings::values.frame_gen_target_rate.GetValue();
-    const QString mode = target_rate == 0
+    const QString mode = shown_type == Settings::FrameGenType::AmdFsr
+                             ? tr("%1 ×2").arg(type)
+                         : target_rate == 0
                              ? tr("%1 ×%2").arg(type).arg(Settings::FrameGenMultiplier())
                              : tr("%1 Auto").arg(type);
     const QString target = target_rate == 0
@@ -8134,6 +8158,8 @@ void MainWindow::UpdateFrameGenButton() {
         break;
     case VideoCore::FrameGenState::MissingFlyHigh:
         break;
+    case VideoCore::FrameGenState::AmdFrameGen:
+        break;
     }
 
     if (!unavailable.isEmpty()) {
@@ -8147,6 +8173,10 @@ void MainWindow::UpdateFrameGenButton() {
     const QString fallback =
         dlssg_fallback ? tr(" NVIDIA DLSS Frame Generation can't run for this game or setup, so "
                             "Lichii Optical Flow Frame Generation runs instead; the log says why.")
+        : amd_fg_fallback
+            ? tr(" AMD FSR Frame Generation couldn't start (missing FidelityFX DLLs or spare "
+                 "present queue — check Graphics settings or the log), so Lichii Optical Flow "
+                 "runs instead.")
         : flyhigh_fallback
             ? tr(" FlyHigh can't run yet (its model is not downloaded, or the log says why), so "
                  "Lichii Optical Flow runs instead. Use the gear next to FlyHigh to open its "

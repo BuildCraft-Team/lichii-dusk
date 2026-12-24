@@ -10,6 +10,7 @@
 #include <optional>
 #include <string>
 #include <system_error>
+#include <vector>
 
 #include <QApplication>
 #include <QCryptographicHash>
@@ -38,10 +39,27 @@ QString PathText(const std::filesystem::path& path) {
     return QString::fromStdWString(path.wstring());
 }
 
-u64 DownloadSize() {
+std::vector<FfxRuntime::File> WantedFiles(bool frame_gen_mode) {
+    std::vector<FfxRuntime::File> files{FfxRuntime::FILES.begin(), FfxRuntime::FILES.end()};
+    if (frame_gen_mode) {
+        files.push_back(FfxRuntime::FRAME_GEN_FILE);
+    }
+    return files;
+}
+
+u64 DownloadSize(bool frame_gen_mode) {
+    const std::filesystem::path folder = FfxRuntime::Folder();
+    std::error_code ec;
     u64 total = 0;
-    for (const FfxRuntime::File& file : FfxRuntime::FILES) {
-        total += file.size;
+    for (const FfxRuntime::File& file : WantedFiles(frame_gen_mode)) {
+        if (std::filesystem::file_size(folder / file.name, ec) != file.size || ec) {
+            total += file.size;
+        }
+    }
+    if (total == 0) {
+        for (const FfxRuntime::File& file : WantedFiles(frame_gen_mode)) {
+            total += file.size;
+        }
     }
     return total;
 }
@@ -74,9 +92,14 @@ std::optional<std::string> Fetch(std::string_view entry, std::string& error,
 
 } // Anonymous namespace
 
-AmdFsr4Panel::AmdFsr4Panel(QWidget* parent) : QWidget(parent) {
+AmdFsr4Panel::AmdFsr4Panel(QWidget* parent, bool frame_gen_mode_)
+    : QWidget(parent), frame_gen_mode{frame_gen_mode_} {
     using namespace GraphicsPanel;
-    RuntimeCard card(this, Tr("AMD FSR 4"), Tr("Supported Vulkan devices on Windows or Linux"),
+    RuntimeCard card(this,
+                     frame_gen_mode ? Tr("AMD FSR Frame Generation") : Tr("AMD FSR 4"),
+                     frame_gen_mode
+                         ? Tr("FSR 4 FG on RX 9000, FSR 3.1 FG on other Vulkan GPUs (Windows)")
+                         : Tr("Supported Vulkan devices on Windows or Linux"),
                      QStringLiteral("graphics-card"));
     status = card.status;
 #if defined(__linux__)
@@ -129,20 +152,28 @@ void AmdFsr4Panel::Refresh() {
                                            static_cast<qsizetype>(FfxRuntime::PORT_LIBRARY.size())),
                          PathText(FfxRuntime::Folder()));
 #else
-    const bool ready = FfxRuntime::FilesPresent();
+    const bool ready = frame_gen_mode ? FfxRuntime::FrameGenFilesPresent()
+                                      : FfxRuntime::FilesPresent();
     const QString version = QString::fromUtf8(FfxRuntime::SDK_VERSION.data(),
                                               static_cast<qsizetype>(FfxRuntime::SDK_VERSION.size()));
     const QString details =
-        Tr("AMD FidelityFX SDK %1. FSR 4 runs only on supported GPUs and drivers; otherwise "
-           "games use FSR 3.1.\nFolder: %2")
-            .arg(version, PathText(FfxRuntime::Folder()));
+        frame_gen_mode
+            ? Tr("AMD FidelityFX SDK %1. Runs FSR 4 Frame Generation on Radeon RX 9000 and "
+                 "FSR 3.1 Frame Generation on other GPUs (AMD / NVIDIA / Intel).\nFolder: %2")
+                  .arg(version, PathText(FfxRuntime::Folder()))
+            : Tr("AMD FidelityFX SDK %1. FSR 4 runs only on supported GPUs and drivers; otherwise "
+                 "games use FSR 3.1.\nFolder: %2")
+                  .arg(version, PathText(FfxRuntime::Folder()));
     download_button->setToolTip(
-        Tr("Download from AMD (%1 MB)").arg((DownloadSize() + (1 << 20) - 1) >> 20));
+        Tr("Download from AMD (%1 MB)").arg((DownloadSize(frame_gen_mode) + (1 << 20) - 1) >> 20));
     download_button->setEnabled(!ready);
 #endif
-    status->SetMessage(ready ? Tr("Installed · FSR 4 runtime available")
-                             : Tr("FSR 4 runtime missing."),
-                       ready ? Tone::Ready : Tone::Warning, details);
+    status->SetMessage(
+        ready ? (frame_gen_mode ? Tr("Installed · AMD FSR Frame Generation runtime available")
+                                : Tr("Installed · FSR 4 runtime available"))
+              : (frame_gen_mode ? Tr("AMD FSR Frame Generation runtime missing.")
+                                : Tr("FSR 4 runtime missing.")),
+        ready ? Tone::Ready : Tone::Warning, details);
 }
 
 void AmdFsr4Panel::Download() {
@@ -171,30 +202,42 @@ void AmdFsr4Panel::Download() {
     }
 
     if (!GraphicsPanel::ConfirmDownload(
-            this, Tr("Download AMD FSR 4"),
-            Tr("Lichii will download amd_fidelityfx_loader_vk.dll and "
-               "amd_fidelityfx_upscaler_vk.dll "
-               "from AMD's FidelityFX SDK %1 release on GitHub into %2.\n\nThese files are AMD's, "
+            this, frame_gen_mode ? Tr("Download AMD FSR Frame Generation") : Tr("Download AMD FSR 4"),
+            Tr("Lichii will download AMD's signed FidelityFX Vulkan DLLs (%1) "
+               "from AMD's FidelityFX SDK %2 release on GitHub into %3.\n\nThese files are AMD's, "
                "under "
                "AMD's licence terms below. Lichii checks AMD's signature before using them.")
-                .arg(QString::fromUtf8(FfxRuntime::SDK_VERSION.data(),
+                .arg(frame_gen_mode
+                         ? QStringLiteral(
+                               "amd_fidelityfx_loader_vk.dll, amd_fidelityfx_upscaler_vk.dll, "
+                               "amd_fidelityfx_framegeneration_vk.dll")
+                         : QStringLiteral(
+                               "amd_fidelityfx_loader_vk.dll, amd_fidelityfx_upscaler_vk.dll"),
+                     QString::fromUtf8(FfxRuntime::SDK_VERSION.data(),
                                        static_cast<qsizetype>(FfxRuntime::SDK_VERSION.size())),
                      PathText(folder)),
             QString::fromStdString(*licence), Tr("Cancel"), Tr("Accept and Download"))) {
         return;
     }
 
-    GraphicsPanel::RuntimeProgress progress(this, Tr("AMD FSR 4"),
-                                            Tr("Downloading AMD's FSR 4 files..."), Tr("Cancel"));
+    GraphicsPanel::RuntimeProgress progress(
+        this, frame_gen_mode ? Tr("AMD FSR Frame Generation") : Tr("AMD FSR 4"),
+        Tr("Downloading AMD FidelityFX files..."), Tr("Cancel"));
     progress.show();
     QApplication::processEvents();
     std::error_code ec;
     std::filesystem::create_directories(folder, ec);
-    const u64 total = DownloadSize();
+    const std::vector<FfxRuntime::File> files = WantedFiles(frame_gen_mode);
+    const u64 total = DownloadSize(frame_gen_mode);
     u64 done = 0;
-    for (const FfxRuntime::File& file : FfxRuntime::FILES) {
+    for (const FfxRuntime::File& file : files) {
+        const std::filesystem::path target = folder / file.name;
+        if (std::filesystem::file_size(target, ec) == file.size && !ec &&
+            FfxRuntime::HasSha256(target, file.sha256) && FfxRuntime::IsSignedByAmd(target)) {
+            continue;
+        }
         const std::optional<std::string> contents = Fetch(file.entry, error, [&](u64 received) {
-            progress.SetValue(static_cast<int>((done + received) * 1000 / total));
+            progress.SetValue(static_cast<int>((done + received) * 1000 / (std::max<u64>)(total, 1)));
             QApplication::processEvents();
             return !progress.WasCanceled();
         });
@@ -219,7 +262,6 @@ void AmdFsr4Panel::Download() {
                              FfxRuntime::SDK_VERSION));
             return;
         }
-        const std::filesystem::path target = folder / file.name;
         std::filesystem::path partial = target;
         partial += L".download";
         {

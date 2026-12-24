@@ -57,10 +57,7 @@ public:
     void NoteGeneratedSubmitTick(u64 tick);
     void DrainFlyHighSubmissions();
 
-    [[nodiscard]] VideoCore::FrameGenStatus CurrentStatus() const {
-        return {.state = state.load(std::memory_order_relaxed),
-                .generated_frames = generated_frames.load(std::memory_order_relaxed)};
-    }
+    [[nodiscard]] VideoCore::FrameGenStatus CurrentStatus() const;
 
 private:
     void Rebuild(const Device& device, VkExtent2D extent, VkFormat format, f32 flow_scale,

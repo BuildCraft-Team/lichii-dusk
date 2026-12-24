@@ -83,6 +83,8 @@ static const std::map<Settings::FrameGenType, QString> frame_gen_type_texts_map 
     {Settings::FrameGenType::NvidiaDlssG,
      QStringLiteral(QT_TRANSLATE_NOOP("MainWindow", "NVIDIA DLSS Frame Generation"))},
     {Settings::FrameGenType::FlyHigh, QStringLiteral(QT_TRANSLATE_NOOP("MainWindow", "FlyHigh"))},
+    {Settings::FrameGenType::AmdFsr,
+     QStringLiteral(QT_TRANSLATE_NOOP("MainWindow", "AMD FSR Frame Generation"))},
 };
 
 static const std::map<Settings::ScalingFilter, QString> scaling_filter_texts_map = {

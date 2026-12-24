@@ -14,6 +14,7 @@
 #include "video_core/fsr.h"
 #include "video_core/renderer_vulkan/vk_compute_pass.h"
 #include "video_core/renderer_vulkan/vk_fsr3_upscaler.h"
+#include "video_core/renderer_vulkan/vk_amd_frame_gen.h"
 #include "video_core/renderer_vulkan/vk_fsr4_upscaler.h"
 #include "video_core/host_shaders/ocarina_dlss_color_comp_spv.h"
 #include "video_core/host_shaders/ocarina_dlss_output_comp_spv.h"
@@ -1095,6 +1096,36 @@ bool OcarinaUpscaler::Record(VkImageView color, VkImageView depth, VkImageView t
         }
     }
     state.output_fsr4 = used_fsr4;
+    if (AmdFrameGen::MotionWanted() && depth_image != VK_NULL_HANDLE) {
+        const VkExtent2D actual_depth_extent =
+            depth_extent.width != 0 && depth_extent.height != 0 ? depth_extent : extent;
+        AmdFrameGen::Prepare(state.scheduler, {
+            .depth = {
+                .image = depth_image,
+                .format = VK_FORMAT_D32_SFLOAT,
+                .extent = actual_depth_extent,
+                .aspect = VK_IMAGE_ASPECT_DEPTH_BIT,
+                .barrier_aspect = VK_IMAGE_ASPECT_DEPTH_BIT,
+            },
+            .motion_vectors = {
+                .image = *resources.motion,
+                .format = MOTION_FORMAT,
+                .extent = extent,
+                .aspect = VK_IMAGE_ASPECT_COLOR_BIT,
+                .barrier_aspect = VK_IMAGE_ASPECT_COLOR_BIT,
+            },
+            .render_size = extent,
+            .motion_vector_scale = {1.0f, 1.0f},
+            .jitter = jitter,
+            .frame_time_ms = 16.67f,
+            .reset = reset,
+            .depth_inverted = false,
+            .depth_infinite = false,
+            .camera_near = 0.1f,
+            .camera_far = 25000.0f,
+            .camera_fov = 2.0f * std::atan(1.0f / projection_y),
+        });
+    }
     // A resize can submit the inputs before recording evaluation, so keep the later tick.
     resources.tick = state.scheduler.CurrentTick();
     if (target) {

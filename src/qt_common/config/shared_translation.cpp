@@ -328,7 +328,11 @@ std::unique_ptr<TranslationMap> InitializeTranslations(QObject* parent) {
               "Optical Flow Interpolation is built in. LSFG requires Lossless.dll in the "
               "user directory's lossless folder."));
     INSERT(Settings, frame_gen_type, tr("Frame Generation Type"),
-           tr("Lichii Optical Flow Frame Generation is built in and runs on any GPU.\nFlyHigh needs a compatible Vulkan driver and a one-time model "
+           tr("Lichii Optical Flow Frame Generation is built in and runs on any GPU.\n"
+              "AMD FSR Frame Generation (Windows only) uses AMD's FidelityFX SDK (FSR 4 Frame "
+              "Generation on Radeon RX 9000, FSR 3.1 Frame Generation on other Vulkan GPUs) with "
+              "the game's depth and motion vectors. Falls back to Lichii Optical Flow when "
+              "unavailable.\nFlyHigh needs a compatible Vulkan driver and a one-time model "
               "download. It falls back to Lichii Optical Flow when unavailable.\nNVIDIA "
               "DLSS Frame Generation (Windows only) needs a GeForce RTX 40 series or newer GPU (3x "
               "and 4x need an RTX 50 series), Hardware-accelerated GPU scheduling on in Windows' "
@@ -352,6 +356,16 @@ std::unique_ptr<TranslationMap> InitializeTranslations(QObject* parent) {
     INSERT(Settings, frame_gen_flyhigh_gpu_priority, tr("GPU Priority (FlyHigh)"),
            tr("Windows only: Lichii's GPU work goes ahead of other programs', so the generated "
               "frames reach the screen in time. Needs no administrator rights."));
+    INSERT(Settings, frame_gen_amd_version, tr("FSR Version (AMD FSR)"),
+           tr("Auto selects ML-accelerated FSR 4 Frame Generation on Radeon RX 9000 GPUs and "
+              "FSR 3.1 Frame Generation on all other GPUs. Choose FSR 3.1 to force classic FSR "
+              "3.1 Frame Generation on RX 9000."));
+    INSERT(Settings, frame_gen_amd_async, tr("Async Compute Workloads (AMD FSR)"),
+           tr("Runs AMD FSR Frame Generation compute passes on a dedicated async compute queue "
+              "for lower latency. Turn off if you see stability issues."));
+    INSERT(Settings, frame_gen_amd_debug, tr("Debug Overlay (AMD FSR)"),
+           tr("Draws AMD FidelityFX diagnostic overlays: tear lines confirm generated frames, "
+              "and the debug view shows motion vectors, depth, and interpolation."));
     INSERT(Settings, frame_gen_dump_flow, tr("Dump Optical Flow"), QString());
 
     // Renderer (Advanced Graphics)
@@ -759,6 +773,20 @@ std::unique_ptr<ComboboxTranslationMap> ComboboxEnumeration(QObject* parent) {
              PAIR(FrameGenType, OpticalFlow, tr("Lichii Optical Flow Frame Generation")),
              PAIR(FrameGenType, NvidiaDlssG, tr("NVIDIA DLSS Frame Generation")),
              PAIR(FrameGenType, FlyHigh, tr("FlyHigh")),
+             PAIR(FrameGenType, AmdFsr, tr("AMD FSR Frame Generation")),
+         }});
+    translations->insert(
+        {Settings::EnumMetadata<Settings::AmdFrameGenVersion>::Index(),
+         {
+             PAIR(AmdFrameGenVersion, Auto, tr("Auto (FSR 4 on RX 9000 / FSR 3.1)")),
+             PAIR(AmdFrameGenVersion, Fsr31, tr("FSR 3.1")),
+         }});
+    translations->insert(
+        {Settings::EnumMetadata<Settings::AmdFrameGenDebug>::Index(),
+         {
+             PAIR(AmdFrameGenDebug, Off, tr("Off")),
+             PAIR(AmdFrameGenDebug, TearLines, tr("Tear lines")),
+             PAIR(AmdFrameGenDebug, DebugView, tr("Motion & depth debug view")),
          }});
     translations->insert({Settings::EnumMetadata<Settings::ScalingFilter>::Index(),
                           {

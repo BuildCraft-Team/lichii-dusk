@@ -18,6 +18,7 @@
 #endif
 #include "video_core/renderer_vulkan/present/frame_gen.h"
 #include "video_core/renderer_vulkan/present/util.h"
+#include "video_core/renderer_vulkan/vk_amd_frame_gen.h"
 #include "video_core/renderer_vulkan/vk_present_manager.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
 #include "video_core/vulkan_common/vk_enum_string_helper.h"
@@ -38,8 +39,9 @@ constexpr auto ACTIVITY_LOG_INTERVAL = std::chrono::seconds(10);
 
 [[nodiscard]] std::string ModeText(Settings::FrameGenType active) {
     const char* type = active == Settings::FrameGenType::OpticalFlow ? "optical flow"
-                       : active == Settings::FrameGenType::FlyHigh  ? "FlyHigh"
-                                                                   : "LSFG";
+                       : active == Settings::FrameGenType::FlyHigh   ? "FlyHigh"
+                       : active == Settings::FrameGenType::AmdFsr    ? "AMD FSR"
+                                                                     : "LSFG";
     const u32 target_rate = Settings::values.frame_gen_target_rate.GetValue();
     if (target_rate != 0) {
         return fmt::format("{} up to {}x towards {} FPS", type, Settings::MAX_FRAME_GEN_MULTIPLIER,
@@ -276,6 +278,16 @@ FrameGen::~FrameGen() {
 #endif
 }
 
+VideoCore::FrameGenStatus FrameGen::CurrentStatus() const {
+    const VideoCore::FrameGenState current_state = state.load(std::memory_order_relaxed);
+    if (current_state == VideoCore::FrameGenState::AmdFrameGen || AmdFrameGen::SwapchainActive()) {
+        return {.state = VideoCore::FrameGenState::AmdFrameGen,
+                .generated_frames = AmdFrameGen::GeneratedFrames()};
+    }
+    return {.state = current_state,
+            .generated_frames = generated_frames.load(std::memory_order_relaxed)};
+}
+
 void FrameGen::Process(const Device& device, Frame* frame, VkFormat format,
                        VkExtent2D guest_extent, bool gate_open,
                        const FrameGenGameInputs& game_inputs, const FrameGenScreen& screen) {
@@ -286,6 +298,19 @@ void FrameGen::Process(const Device& device, Frame* frame, VkFormat format,
     Settings::FrameGenType type = chosen == Settings::FrameGenType::NvidiaDlssG
                                       ? VideoCore::ActiveFrameGenType(chosen, DlssgBlocked())
                                       : chosen;
+    const bool amd_fg_active =
+        frame_gen_enabled && type == Settings::FrameGenType::AmdFsr && AmdFrameGen::SwapchainActive();
+    // Before the window reaches its real size (>= 320x240), AMD's swapchain hasn't been created
+    // yet; stay pending instead of spinning up Optical Flow for one placeholder frame.
+    const bool amd_fg_pending =
+        frame_gen_enabled && type == Settings::FrameGenType::AmdFsr && !amd_fg_active &&
+        AmdFrameGen::UnavailableReason().empty() && (frame->width < 320 || frame->height < 240);
+    if (frame_gen_enabled && type == Settings::FrameGenType::AmdFsr && !amd_fg_active &&
+        !amd_fg_pending) {
+        // Fall back to Optical Flow if AMD's swapchain could not start (missing DLL, no spare
+        // present queue, etc.), matching DLSS-G and FlyHigh fallback behaviour.
+        type = Settings::FrameGenType::OpticalFlow;
+    }
     // Like DLSS-G, FlyHigh gives way to Optical Flow while it can't run here.
     const bool flyhigh_blocked = frame_gen_enabled &&
                                  type == Settings::FrameGenType::FlyHigh &&
@@ -316,11 +341,13 @@ void FrameGen::Process(const Device& device, Frame* frame, VkFormat format,
     const bool use_flyhigh = type == Settings::FrameGenType::FlyHigh;
 
     const bool nvidia_frame_gen = type == Settings::FrameGenType::NvidiaDlssG;
-    if (unavailable || !frame_gen_enabled || nvidia_frame_gen) {
-        if (!frame_gen_enabled) {
+    if (unavailable || !frame_gen_enabled || nvidia_frame_gen || amd_fg_active || amd_fg_pending) {
+        if (!frame_gen_enabled || amd_fg_pending) {
             SetState(VideoCore::FrameGenState::Pending, format, type);
         } else if (nvidia_frame_gen) {
             SetState(VideoCore::FrameGenState::NvidiaFrameGen, format, type);
+        } else if (amd_fg_active) {
+            SetState(VideoCore::FrameGenState::AmdFrameGen, format, type);
         }
         if (chain || optical_flow_chain || HasFlyHigh()) {
             scheduler.Finish();
@@ -502,9 +529,24 @@ void FrameGen::SetState(VideoCore::FrameGenState new_state, VkFormat format,
                      ModeText(Settings::FrameGenType::OpticalFlow), string_VkFormat(format));
             break;
         }
+        if (Settings::values.frame_gen_type.GetValue() == Settings::FrameGenType::AmdFsr) {
+            const std::string reason = AmdFrameGen::UnavailableReason();
+            LOG_INFO(Render_Vulkan,
+                     "Frame generation: AMD FSR frame generation unavailable ({}), using {}, "
+                     "presenting {}",
+                     reason.empty() ? "swapchain not active" : reason,
+                     ModeText(Settings::FrameGenType::OpticalFlow), string_VkFormat(format));
+            break;
+        }
         LOG_INFO(Render_Vulkan, "Frame generation on: {}, presenting {}",
                  ModeText(Settings::values.frame_gen_type.GetValue()), string_VkFormat(format));
         break;
+    case VideoCore::FrameGenState::AmdFrameGen: {
+        const std::string version = AmdFrameGen::ActiveVersion();
+        LOG_INFO(Render_Vulkan, "Frame generation on: AMD FSR {} 2x, presenting {}",
+                 version.empty() ? "unknown" : version, string_VkFormat(format));
+        break;
+    }
 #ifdef EGLANTINE_STREAMLINE
     case VideoCore::FrameGenState::NvidiaFrameGen:
         LOG_INFO(Render_Vulkan,

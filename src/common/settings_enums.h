@@ -173,7 +173,9 @@ ENUM(MeshShaderMode, Automatic, Native, Compute);
 ENUM(GpuLogLevel, Off, Errors, Standard, Verbose, All)
 ENUM(GameListMode, TreeView, GridView, CarouselView);
 ENUM(SpeedMode, Standard, Turbo, Slow);
-ENUM(FrameGenType, Lsfg, OpticalFlow, NvidiaDlssG, FlyHigh);
+ENUM(FrameGenType, Lsfg, OpticalFlow, NvidiaDlssG, FlyHigh, AmdFsr);
+ENUM(AmdFrameGenVersion, Auto, Fsr31);
+ENUM(AmdFrameGenDebug, Off, TearLines, DebugView);
 ENUM(UpdateChannel, Unset, Stable, Nightly);
 
 template <typename Type>

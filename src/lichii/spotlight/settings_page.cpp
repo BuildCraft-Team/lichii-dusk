@@ -3188,6 +3188,24 @@ QString SettingsPage::ClosedSettingLabel(const QComboBox* source, u32 setting_id
             return tr("DLSS FG");
         case Settings::FrameGenType::FlyHigh:
             return tr("FlyHigh");
+        case Settings::FrameGenType::AmdFsr:
+            return tr("AMD FSR");
+        }
+    } else if (setting_id == Settings::values.frame_gen_amd_version.Id()) {
+        switch (static_cast<Settings::AmdFrameGenVersion>(value)) {
+        case Settings::AmdFrameGenVersion::Auto:
+            return tr("Auto");
+        case Settings::AmdFrameGenVersion::Fsr31:
+            return tr("FSR 3.1");
+        }
+    } else if (setting_id == Settings::values.frame_gen_amd_debug.Id()) {
+        switch (static_cast<Settings::AmdFrameGenDebug>(value)) {
+        case Settings::AmdFrameGenDebug::Off:
+            return tr("Off");
+        case Settings::AmdFrameGenDebug::TearLines:
+            return tr("Tear lines");
+        case Settings::AmdFrameGenDebug::DebugView:
+            return tr("Debug view");
         }
     } else if (setting_id == Settings::values.scaling_filter.Id()) {
         switch (static_cast<Settings::ScalingFilter>(value)) {

@@ -4,6 +4,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <algorithm>
+#include <cmath>
 #include <thread>
 
 #include "common/display_hdr.h"
@@ -20,6 +21,7 @@
 #ifdef HAS_LSFG
 #include "video_core/renderer_vulkan/present/lsfg_common.h"
 #endif
+#include "video_core/renderer_vulkan/vk_amd_frame_gen.h"
 #include "video_core/renderer_vulkan/vk_present_manager.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
 #include "video_core/renderer_vulkan/vk_swapchain.h"
@@ -279,6 +281,8 @@ Frame* PresentManager::GetRenderFrame() {
     frame->color_space = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
     frame->present_spacing = {};
     frame->game_frame_presents = 1;
+    frame->amd_frame_gen_id = 0;
+    frame->amd_guest_rect = {};
 #ifdef EGLANTINE_STREAMLINE
     frame->frame_gen = false;
 #endif
@@ -294,6 +298,8 @@ void PresentManager::Present(Frame* frame) {
     }
     if (use_present_thread) {
         scheduler.Record([this, frame](vk::CommandBuffer) {
+            // In command order with AmdFrameGen::Prepare, so this pairs with the frame it prepared.
+            frame->amd_frame_gen_id = AmdFrameGen::TakePreparedFrame();
             std::unique_lock lock{queue_mutex};
             present_queue.push_back(frame);
             frame_cv.notify_one();
@@ -303,6 +309,7 @@ void PresentManager::Present(Frame* frame) {
             VideoCommon::Nx2Profile::Scope scope{VideoCommon::Nx2Profile::Zone::PresentWait};
             scheduler.WaitWorker();
         }
+        frame->amd_frame_gen_id = AmdFrameGen::TakePreparedFrame();
         CopyToSwapchain(frame);
         free_queue.push_back(frame);
     }
@@ -917,7 +924,29 @@ void PresentManager::CopyToSwapchainImpl(Frame* frame, bool& submitted) {
         .generation = swapchain.Generation(),
         .id = host_vsync && swapchain.WaitsForDisplay() ? ++last_present_id : 0,
     };
-    record.accepted = swapchain.Present(render_semaphore, record.id);
+    const AmdFrameGen::PresentTarget amd_target = [&] {
+        VkRect2D rect{{0, 0}, extent};
+        if (frame->amd_guest_rect.extent.width != 0 && frame->amd_guest_rect.extent.height != 0 &&
+            frame->width != 0 && frame->height != 0) {
+            if (frame->width == extent.width && frame->height == extent.height) {
+                rect = frame->amd_guest_rect;
+            } else {
+                const f64 sx = static_cast<f64>(extent.width) / static_cast<f64>(frame->width);
+                const f64 sy = static_cast<f64>(extent.height) / static_cast<f64>(frame->height);
+                rect = VkRect2D{
+                    .offset = {static_cast<s32>(std::lround(frame->amd_guest_rect.offset.x * sx)),
+                               static_cast<s32>(std::lround(frame->amd_guest_rect.offset.y * sy))},
+                    .extent = {static_cast<u32>(std::lround(frame->amd_guest_rect.extent.width * sx)),
+                               static_cast<u32>(std::lround(frame->amd_guest_rect.extent.height * sy))},
+                };
+            }
+        }
+        return AmdFrameGen::PresentTarget{
+            .frame_id = frame->amd_frame_gen_id,
+            .rect = rect,
+        };
+    }();
+    record.accepted = swapchain.Present(render_semaphore, record.id, amd_target);
 #ifdef EGLANTINE_STREAMLINE
     if (frame->frame_gen) {
         Streamline::FrameGenAfterPresent(frame->frame_gen_frame.index);

@@ -263,8 +263,11 @@ void ConfigureGraphics::Setup(const ConfigurationShared::Builder& builder, bool 
         }
 #endif
 #ifndef _WIN32
-        // GPU priority is a Windows scheduling control; elsewhere the engine leaves it alone.
-        if (setting->Id() == Settings::values.frame_gen_flyhigh_gpu_priority.Id()) {
+        // GPU priority and AMD FSR frame generation are Windows-only.
+        if (setting->Id() == Settings::values.frame_gen_flyhigh_gpu_priority.Id() ||
+            setting->Id() == Settings::values.frame_gen_amd_version.Id() ||
+            setting->Id() == Settings::values.frame_gen_amd_async.Id() ||
+            setting->Id() == Settings::values.frame_gen_amd_debug.Id()) {
             continue;
         }
 #endif
@@ -432,13 +435,13 @@ void ConfigureGraphics::Setup(const ConfigurationShared::Builder& builder, bool 
             hold_graphics.emplace(setting->Id(), widget);
         } else if (setting->Id() == Settings::values.frame_gen_type.Id()) {
             frame_gen_type_combobox = widget->combobox;
-#ifdef HAS_FLYHIGH
-            // FlyHigh's library and model status, with a download button, under the type.
             QWidget* group = new QWidget(this);
             QVBoxLayout* group_layout = new QVBoxLayout(group);
             group_layout->setContentsMargins(0, 0, 0, 0);
             group_layout->setSpacing(2);
             group_layout->addWidget(widget);
+#ifdef HAS_FLYHIGH
+            // FlyHigh's library and model status, with a download button, under the type.
             FlyHighPanel* panel = new FlyHighPanel(group);
             group_layout->addWidget(panel);
             const auto update_panel = [panel, combobox = widget->combobox] {
@@ -447,10 +450,20 @@ void ConfigureGraphics::Setup(const ConfigurationShared::Builder& builder, bool 
             };
             update_panel();
             connect(widget->combobox, &QComboBox::currentIndexChanged, panel, update_panel);
-            hold_graphics.emplace(setting->Id(), group);
-#else
-            hold_graphics.emplace(setting->Id(), widget);
 #endif
+#ifdef _WIN32
+            // AMD FidelityFX frame generation DLL status and download button under the type.
+            AmdFsr4Panel* amd_fg_panel = new AmdFsr4Panel(group, true);
+            group_layout->addWidget(amd_fg_panel);
+            const auto update_amd_panel = [amd_fg_panel, combobox = widget->combobox] {
+                amd_fg_panel->setVisible(combobox->currentData().toUInt() ==
+                                         static_cast<u32>(Settings::FrameGenType::AmdFsr));
+            };
+            update_amd_panel();
+            connect(widget->combobox, &QComboBox::currentIndexChanged, amd_fg_panel,
+                    update_amd_panel);
+#endif
+            hold_graphics.emplace(setting->Id(), group);
         } else {
             hold_graphics.emplace(setting->Id(), widget);
         }
@@ -469,16 +482,20 @@ void ConfigureGraphics::Setup(const ConfigurationShared::Builder& builder, bool 
         const auto update_visible = [=] {
             const bool on = frame_gen_checkbox->isChecked();
             const bool flyhigh = chosen(Settings::FrameGenType::FlyHigh);
-            const std::array<std::pair<u32, bool>, 9> shown{{
+            const bool amd_fsr = chosen(Settings::FrameGenType::AmdFsr);
+            const std::array<std::pair<u32, bool>, 12> shown{{
                 {Settings::values.frame_gen_type.Id(), on},
-                {Settings::values.frame_gen_multiplier.Id(), on},
-                {Settings::values.frame_gen_target_rate.Id(), on},
-                {Settings::values.frame_gen_flow_scale_auto.Id(), on && !flyhigh},
-                {Settings::values.frame_gen_flow_scale.Id(), on && !flyhigh},
-                {Settings::values.frame_gen_queue_target.Id(), on},
+                {Settings::values.frame_gen_multiplier.Id(), on && !amd_fsr},
+                {Settings::values.frame_gen_target_rate.Id(), on && !amd_fsr},
+                {Settings::values.frame_gen_flow_scale_auto.Id(), on && !flyhigh && !amd_fsr},
+                {Settings::values.frame_gen_flow_scale.Id(), on && !flyhigh && !amd_fsr},
+                {Settings::values.frame_gen_queue_target.Id(), on && !amd_fsr},
                 {Settings::values.frame_gen_flyhigh_protect_hud.Id(), on && flyhigh},
                 {Settings::values.frame_gen_flyhigh_precise_motion.Id(), on && flyhigh},
                 {Settings::values.frame_gen_flyhigh_gpu_priority.Id(), on && flyhigh},
+                {Settings::values.frame_gen_amd_version.Id(), on && amd_fsr},
+                {Settings::values.frame_gen_amd_async.Id(), on && amd_fsr},
+                {Settings::values.frame_gen_amd_debug.Id(), on && amd_fsr},
             }};
             for (const auto& [id, visible] : shown) {
                 if (const auto it = hold_graphics.find(id); it != hold_graphics.end()) {
@@ -492,6 +509,12 @@ void ConfigureGraphics::Setup(const ConfigurationShared::Builder& builder, bool 
             connect(frame_gen_type_combobox, &QComboBox::currentIndexChanged, this, update_visible);
         }
     }
+#ifndef _WIN32
+    if (frame_gen_type_combobox != nullptr) {
+        frame_gen_type_combobox->removeItem(frame_gen_type_combobox->findData(
+            static_cast<u32>(Settings::FrameGenType::AmdFsr)));
+    }
+#endif
 #ifndef HAS_FLYHIGH
     if (frame_gen_type_combobox != nullptr) {
         frame_gen_type_combobox->removeItem(frame_gen_type_combobox->findData(

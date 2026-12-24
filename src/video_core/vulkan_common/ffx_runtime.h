@@ -23,15 +23,24 @@ namespace Vulkan::FfxRuntime {
 struct Api {
     PfnFfxCreateContext create_context{};
     PfnFfxDestroyContext destroy_context{};
+    PfnFfxConfigure configure{};
     PfnFfxQuery query{};
     PfnFfxDispatch dispatch{};
 };
 
-/// On Windows, loads AMD's runtime after checking every file, or null when a file is missing,
-/// doesn't match or the loader lacks its exports (the log says which). Files that passed are not
-/// checked again this session. On Linux, loads the fsr4-vk port (PortLibrary), or null when it
-/// isn't there or doesn't load; null on other systems. The runtime stays loaded while a returned
+/// On Windows, loads AMD's runtime after checking every upscaler file, or null when a file is
+/// missing, doesn't match or the loader lacks its exports (the log says which). Files that passed
+/// are not checked again this session. On Linux, loads the fsr4-vk port (PortLibrary), or null when
+/// it isn't there or doesn't load; null on other systems. The runtime stays loaded while a returned
 /// pointer lives.
 [[nodiscard]] std::shared_ptr<const Api> Acquire();
+
+/// On Windows, loads AMD's runtime after checking the loader and frame generation DLL (independent
+/// of whether the upscaler DLL is installed). Shares the loaded loader with Acquire() and unloads
+/// the loader plus provider DLLs once the last holder lets go.
+[[nodiscard]] std::shared_ptr<const Api> AcquireFrameGen();
+
+/// Whether AMD's frame generation DLL is currently loaded in the process.
+[[nodiscard]] bool FrameGenerationLoaded();
 
 } // namespace Vulkan::FfxRuntime

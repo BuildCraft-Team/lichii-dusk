@@ -879,6 +879,9 @@ void ConfigurePerGame::BuildSettings() {
     }
 #ifndef _WIN32
     graphics_removed.append(QStringLiteral("frame_gen_flyhigh_gpu_priority"));
+    graphics_removed.append(QStringLiteral("frame_gen_amd_version"));
+    graphics_removed.append(QStringLiteral("frame_gen_amd_async"));
+    graphics_removed.append(QStringLiteral("frame_gen_amd_debug"));
 #endif
     struct TitleSection {
         u64 program_id;
@@ -938,7 +941,13 @@ void ConfigurePerGame::BuildSettings() {
           row(">frame_gen_flyhigh_protect_hud", tr("Keep the HUD still"), tr("FlyHigh only")),
           row(">frame_gen_flyhigh_precise_motion", tr("Precise motion"), tr("FlyHigh only")),
           row(">frame_gen_flyhigh_gpu_priority", tr("GPU priority"),
-              tr("FlyHigh only. Windows only"))},
+              tr("FlyHigh only. Windows only")),
+          row(">frame_gen_amd_version", tr("FSR version"),
+              tr("Auto uses FSR 4 FG on RX 9000 and FSR 3.1 FG on other GPUs")),
+          row(">frame_gen_amd_async", tr("Async compute workloads"),
+              tr("Run AMD FSR frame generation on the async compute queue")),
+          row(">frame_gen_amd_debug", tr("Debug overlay"),
+              tr("Show FidelityFX tear lines or motion/depth visualizer"))},
          frame_rate},
     };
     for (const auto& title_section : title_sections) {

@@ -585,6 +585,33 @@ struct Values {
                                                            false,
                                                            &frame_gen};
 
+    SwitchableSetting<AmdFrameGenVersion> frame_gen_amd_version{linkage,
+                                                                AmdFrameGenVersion::Auto,
+                                                                "frame_gen_amd_version",
+                                                                Category::Renderer,
+                                                                Specialization::Default,
+                                                                true,
+                                                                false,
+                                                                &frame_gen};
+
+    SwitchableSetting<bool> frame_gen_amd_async{linkage,
+                                                false,
+                                                "frame_gen_amd_async",
+                                                Category::Renderer,
+                                                Specialization::Default,
+                                                true,
+                                                false,
+                                                &frame_gen};
+
+    SwitchableSetting<AmdFrameGenDebug> frame_gen_amd_debug{linkage,
+                                                            AmdFrameGenDebug::Off,
+                                                            "frame_gen_amd_debug",
+                                                            Category::Renderer,
+                                                            Specialization::Default,
+                                                            true,
+                                                            true,
+                                                            &frame_gen};
+
     SwitchableSetting<bool> frame_gen_dump_flow{linkage, false, "frame_gen_dump_flow",
                                                 Category::Renderer};
 

@@ -46,6 +46,7 @@
 #include "video_core/renderer_vulkan/blit_image.h"
 #include "video_core/renderer_vulkan/framebuffer_limits.h"
 #include "video_core/renderer_vulkan/maxwell_to_vk.h"
+#include "video_core/renderer_vulkan/vk_amd_frame_gen.h"
 #include "video_core/renderer_vulkan/vk_compute_pass.h"
 #include "video_core/renderer_vulkan/vk_depth_stencil_download.h"
 #include "video_core/renderer_vulkan/vk_ocarina_camera_motion.h"
@@ -2716,21 +2717,67 @@ bool TextureCacheRuntime::UpscaleWithFsr3(Framebuffer* dst_framebuffer, ImageVie
                                           ImageView& motion_vectors, ImageView& depth,
                                           std::array<u32, 2> render_size,
                                           std::array<f32, 2> jitter,
-                                          std::array<f32, 2> motion_scale, bool preserve_native) {
+                                          std::array<f32, 2> motion_scale, bool preserve_native,
+                                          std::array<u32, 2> max_render_size) {
     if (!WantsTemporalUpscaleDepth()) {
         return false;
     }
     const VkExtent2D extent = dst_framebuffer->RenderArea();
-    // A gap in the evaluations (a menu, a movie, a load) starts the history again.
+    // [LICHII-DUSK] ca2c7ef81: smoothed history reset gap (>= 250 ms, 4 smoothed intervals)
+    // and MarkGpu timestamps around the upscaler.
     const auto now = std::chrono::steady_clock::now();
     const f32 frame_time_ms =
         fsr3_last_evaluation
             ? std::chrono::duration<f32, std::milli>(now - *fsr3_last_evaluation).count()
             : 1000.0f / 30.0f;
-    const bool reset = !fsr3_last_evaluation || frame_time_ms > 250.0f;
+    const f32 reset_gap_ms = (std::max)(250.0f, 4.0f * upscale_interval_ms);
+    const bool reset = !fsr3_last_evaluation || frame_time_ms > reset_gap_ms;
+    if (fsr3_last_evaluation && frame_time_ms <= reset_gap_ms) {
+        upscale_interval_ms += (frame_time_ms - upscale_interval_ms) * 0.1f;
+    }
     fsr3_last_evaluation = now;
+    scheduler.MarkGpu(Scheduler::GpuMark::UpscaleBegin);
     if (FrameGenWantsGameInputs() && !frame_gen_inputs.paused.load(std::memory_order_relaxed)) {
         CaptureFrameGenInputs(motion_vectors, depth, render_size, motion_scale, reset);
+    }
+    if (AmdFrameGen::MotionWanted() && depth.range.base.level == 0 &&
+        depth.range.base.layer == 0 && motion_vectors.range.base.level == 0 &&
+        motion_vectors.range.base.layer == 0 && render_size[0] != 0 && render_size[1] != 0) {
+        const Image* const backing_depth = depth.BackingImage();
+        const PixelFormat depth_pixel_fmt =
+            backing_depth ? backing_depth->info.format : depth.format;
+        const VkFormat depth_vk_fmt =
+            MaxwellToVK::SurfaceFormat(device, FormatType::Optimal, false, depth_pixel_fmt).format;
+        const VkFormat motion_vk_fmt =
+            MaxwellToVK::SurfaceFormat(device, FormatType::Optimal, false, motion_vectors.format)
+                .format;
+        const bool reversed_z = IsReversedZDepth(depth_pixel_fmt);
+        AmdFrameGen::Prepare(scheduler, {
+            .depth = {
+                .image = depth.ImageHandle(),
+                .format = depth_vk_fmt,
+                .extent = {(std::max)(depth.size.width, render_size[0]),
+                           (std::max)(depth.size.height, render_size[1])},
+                .aspect = VK_IMAGE_ASPECT_DEPTH_BIT,
+                .barrier_aspect = ImageAspectMask(depth_pixel_fmt),
+            },
+            .motion_vectors = {
+                .image = motion_vectors.ImageHandle(),
+                .format = motion_vk_fmt,
+                .extent = {(std::max)(motion_vectors.size.width, render_size[0]),
+                           (std::max)(motion_vectors.size.height, render_size[1])},
+                .aspect = VK_IMAGE_ASPECT_COLOR_BIT,
+                .barrier_aspect = VK_IMAGE_ASPECT_COLOR_BIT,
+            },
+            .render_size = {render_size[0], render_size[1]},
+            .motion_vector_scale = {motion_scale[0] * static_cast<f32>(render_size[0]),
+                                    motion_scale[1] * static_cast<f32>(render_size[1])},
+            .jitter = jitter,
+            .frame_time_ms = frame_time_ms,
+            .reset = reset,
+            .depth_inverted = reversed_z,
+            .depth_infinite = reversed_z,
+        });
     }
 #ifdef EGLANTINE_STREAMLINE
     if (UpscaleWithDlss(dst_framebuffer, input_color, motion_vectors, depth, render_size, jitter,
@@ -2788,6 +2835,7 @@ bool TextureCacheRuntime::UpscaleWithFsr3(Framebuffer* dst_framebuffer, ImageVie
             .motion_vectors = motion_vectors.Handle(Shader::TextureType::Color2D),
             .render_size = {render_size[0], render_size[1]},
             .upscale_size = extent,
+            .max_render_size = {max_render_size[0], max_render_size[1]},
             .jitter = jitter,
             .motion_vector_scale = {motion_scale[0] * static_cast<f32>(render_size[0]),
                                     motion_scale[1] * static_cast<f32>(render_size[1])},
@@ -2804,6 +2852,7 @@ bool TextureCacheRuntime::UpscaleWithFsr3(Framebuffer* dst_framebuffer, ImageVie
     }
     DrawUpscaledOutput(dst_framebuffer, fsr3_upscaler->OutputView(), fsr3_upscaler->OutputImage(),
                        fsr3_upscaler->PointSampler());
+    scheduler.MarkGpu(Scheduler::GpuMark::UpscaleEnd);
     static bool logged{};
     if (!logged) {
         logged = true;
@@ -3019,9 +3068,13 @@ bool TextureCacheRuntime::TemporalUpscale(Framebuffer* dst_framebuffer, ImageVie
     }
     const bool preserve_native =
         Settings::GetCurrentProgramID() == VideoCommon::ScarletUpscale::ProgramId;
+    // [LICHII-DUSK] Pre-allocate FSR 3.1 at the full host input extent so dynamic resolution
+    // changes never call scheduler.Finish() or drop temporal history.
+    const std::array<u32, 2> max_render_size =
+        whole_input ? render_size : host_extent(input_color).value_or(render_size);
     if (use_history && depth &&
         UpscaleWithFsr3(dst_framebuffer, input_color, motion_vectors, *depth, render_size,
-                        jitter, motion_scale, preserve_native)) {
+                        jitter, motion_scale, preserve_native, max_render_size)) {
         report(UsesNvidiaDlss() ? "NVIDIA DLSS" : "FSR 3.1", "all inputs present");
         return true;
     }

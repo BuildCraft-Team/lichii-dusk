@@ -18,7 +18,7 @@ class PillButton;
 
 class AmdFsr4Panel : public QWidget {
 public:
-    explicit AmdFsr4Panel(QWidget* parent);
+    explicit AmdFsr4Panel(QWidget* parent, bool frame_gen_mode = false);
 
     void Refresh();
 
@@ -28,6 +28,7 @@ protected:
 private:
     void Download();
 
+    bool frame_gen_mode;
     GraphicsPanel::Notice* status;
     Spotlight::PillButton* download_button;
 };

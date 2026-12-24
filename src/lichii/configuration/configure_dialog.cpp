@@ -47,6 +47,7 @@
 #include "core/core.h"
 #include "lichii/configuration/configuration_shared.h"
 #include "lichii/configuration/configure_applets.h"
+#include "lichii/configuration/amd_fsr4_panel.h"
 #include "lichii/configuration/configure_audio.h"
 #include "lichii/configuration/configure_cpu.h"
 #include "lichii/configuration/configure_debug.h"
@@ -756,6 +757,9 @@ void ConfigureDialog::SetupGraphics(int graphics) {
                                  QStringLiteral("gpu_unswizzle_chunk_size")};
 #ifndef _WIN32
     removed_settings.append(QStringLiteral("frame_gen_flyhigh_gpu_priority"));
+    removed_settings.append(QStringLiteral("frame_gen_amd_version"));
+    removed_settings.append(QStringLiteral("frame_gen_amd_async"));
+    removed_settings.append(QStringLiteral("frame_gen_amd_debug"));
 #endif
     settings_page->SetAdvancedSections(
         graphics,
@@ -812,7 +816,17 @@ void ConfigureDialog::SetupGraphics(int graphics) {
                  QStringLiteral("frame_gen_flyhigh_precise_motion|%1|%2")
                      .arg(tr("Precise motion"), tr("FlyHigh only. More GPU time per pair")),
                  QStringLiteral("frame_gen_flyhigh_gpu_priority|%1|%2")
-                     .arg(tr("GPU priority"), tr("FlyHigh only. Windows only"))},
+                     .arg(tr("GPU priority"), tr("FlyHigh only. Windows only")),
+                 QStringLiteral("frame_gen_amd_version|%1|%2")
+                     .arg(tr("FSR version"),
+                          tr("Auto uses FSR 4 FG on RX 9000 and FSR 3.1 FG on other GPUs")),
+                 QStringLiteral("frame_gen_amd_async|%1|%2")
+                     .arg(tr("Async compute workloads"),
+                          tr("Run AMD FSR frame generation on the async compute queue")),
+                 QStringLiteral("frame_gen_amd_debug|%1|%2")
+                     .arg(tr("Debug overlay"),
+                          tr("Show FidelityFX tear lines or motion/depth visualizer")),
+                 QStringLiteral("amd_fsr_fg_runtime")},
                 frame_rate},
             AdvancedSection{
                 {},
@@ -2067,6 +2081,29 @@ void ConfigureDialog::BuildGraphics(int graphics) {
             tr("Replaces the upscaler a game ships with. Only what this PC supports."),
             new ToggleSegments(upscalers));
     }
+#ifdef _WIN32
+    if (auto* fg_enable = SettingsPage::Editor(gfx, values.frame_gen);
+        fg_enable && fg_enable->checkbox) {
+        if (auto* fg_type = SettingsPage::Editor(gfx, values.frame_gen_type);
+            fg_type && fg_type->combobox) {
+            auto* amd_fg_card = new AmdFsr4Panel(nullptr, true);
+            settings_page->AddAdvancedWidget(graphics, QStringLiteral("amd_fsr_fg_runtime"),
+                                             amd_fg_card, tr("AMD FSR Frame Generation runtime"));
+            const auto sync_amd_card = [amd_fg_card, enable = fg_enable->checkbox,
+                                        type = fg_type->combobox] {
+                const bool show = enable->isChecked() &&
+                                  type->currentData().toUInt() ==
+                                      static_cast<u32>(Settings::FrameGenType::AmdFsr);
+                amd_fg_card->setProperty("sourceVisible", show);
+                amd_fg_card->setVisible(show);
+            };
+            sync_amd_card();
+            connect(fg_enable->checkbox, &QCheckBox::toggled, amd_fg_card, sync_amd_card);
+            connect(fg_type->combobox, &QComboBox::currentIndexChanged, amd_fg_card,
+                    sync_amd_card);
+        }
+    }
+#endif
 
 }
 

@@ -41,6 +41,18 @@ bool FilesPresent() {
     return true;
 }
 
+bool FrameGenFilesPresent() {
+    const std::filesystem::path folder = Folder();
+    std::error_code ec;
+    if (std::filesystem::file_size(folder / FILES[0].name, ec) != FILES[0].size || ec) {
+        return false;
+    }
+    if (std::filesystem::file_size(folder / FRAME_GEN_FILE.name, ec) != FRAME_GEN_FILE.size || ec) {
+        return false;
+    }
+    return true;
+}
+
 #ifdef _WIN32
 
 bool IsSignedByAmd(const std::filesystem::path& path) {
@@ -121,8 +133,52 @@ struct Loaded : Api {
     HMODULE module{};
 };
 
+constexpr const wchar_t* PROVIDERS[] = {
+    L"amd_fidelityfx_framegeneration_vk.dll",
+    L"amd_fidelityfx_upscaler_vk.dll",
+};
+
 std::mutex mutex;
 std::weak_ptr<const Loaded> current;
+
+void Unload(const Loaded* loaded) {
+    std::scoped_lock lock{mutex};
+    FreeLibrary(loaded->module);
+    // Unload provider DLLs brought in by the loader so stopping a game and starting another
+    // never inherits stale Vulkan device state inside AMD's frame generation DLL.
+    for (const wchar_t* name : PROVIDERS) {
+        for (int i = 0; i < 8; ++i) {
+            const HMODULE mod = GetModuleHandleW(name);
+            if (!mod || !FreeLibrary(mod)) {
+                break;
+            }
+        }
+    }
+    LOG_INFO(Render_Vulkan, "AMD FidelityFX: runtime unloaded{}",
+             FrameGenerationLoaded() ? " (frame generation DLL still loaded)" : "");
+    delete loaded;
+}
+
+bool VerifyFile(const std::filesystem::path& folder, const File& file, const char* feature,
+                const char* fallback) {
+    const std::filesystem::path path = folder / file.name;
+    std::error_code ec;
+    const char* problem = nullptr;
+    if (!std::filesystem::is_regular_file(path, ec)) {
+        problem = "missing";
+    } else if (std::filesystem::file_size(path, ec) != file.size ||
+               !HasSha256(path, file.sha256)) {
+        problem = "not the pinned AMD FidelityFX SDK file";
+    } else if (!IsSignedByAmd(path)) {
+        problem = "not signed by AMD";
+    }
+    if (problem) {
+        LOG_INFO(Render_Vulkan, "{}: {} is {}; {}", feature, Common::FS::PathToUTF8String(path),
+                 problem, fallback);
+        return false;
+    }
+    return true;
+}
 
 /// Once every file checks out it isn't hashed again this session; a failed check is retried, so
 /// files downloaded after a game ran are used by the next one.
@@ -133,20 +189,7 @@ bool FilesVerified() {
     }
     const std::filesystem::path folder = Folder();
     for (const File& file : FILES) {
-        const std::filesystem::path path = folder / file.name;
-        std::error_code ec;
-        const char* problem = nullptr;
-        if (!std::filesystem::is_regular_file(path, ec)) {
-            problem = "missing";
-        } else if (std::filesystem::file_size(path, ec) != file.size ||
-                   !HasSha256(path, file.sha256)) {
-            problem = "not the pinned AMD FidelityFX SDK file";
-        } else if (!IsSignedByAmd(path)) {
-            problem = "not signed by AMD";
-        }
-        if (problem) {
-            LOG_INFO(Render_Vulkan, "AMD FSR 4: {} is {}; using FSR 3.1",
-                     Common::FS::PathToUTF8String(path), problem);
+        if (!VerifyFile(folder, file, "AMD FSR 4", "using FSR 3.1")) {
             return false;
         }
     }
@@ -154,21 +197,31 @@ bool FilesVerified() {
     return true;
 }
 
-} // Anonymous namespace
+bool FrameGenFilesVerified() {
+    static bool verified = false;
+    if (verified) {
+        return true;
+    }
+    const std::filesystem::path folder = Folder();
+    if (!VerifyFile(folder, FILES[0], "AMD FSR frame generation",
+                    "download the FidelityFX runtime in Graphics settings") ||
+        !VerifyFile(folder, FRAME_GEN_FILE, "AMD FSR frame generation",
+                    "download the FidelityFX runtime in Graphics settings")) {
+        return false;
+    }
+    verified = true;
+    return true;
+}
 
-std::shared_ptr<const Api> Acquire() {
-    std::scoped_lock lock{mutex};
+std::shared_ptr<const Api> LoadSharedLocked() {
     if (auto existing = current.lock()) {
         return existing;
     }
-    if (!FilesVerified()) {
-        return nullptr;
-    }
-    // The loader finds the upscaler next to itself.
+    // The loader finds the upscaler and frame generation providers next to itself.
     const std::wstring loader = (Folder() / FILES[0].name).wstring();
     const HMODULE module = LoadLibraryExW(loader.c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
     if (!module) {
-        LOG_WARNING(Render_Vulkan, "AMD FSR 4: the FidelityFX loader doesn't load (error {})",
+        LOG_WARNING(Render_Vulkan, "AMD FidelityFX: the loader doesn't load (error {})",
                     GetLastError());
         return nullptr;
     }
@@ -178,21 +231,41 @@ std::shared_ptr<const Api> Acquire() {
         reinterpret_cast<PfnFfxCreateContext>(GetProcAddress(module, "ffxCreateContext"));
     loaded->destroy_context =
         reinterpret_cast<PfnFfxDestroyContext>(GetProcAddress(module, "ffxDestroyContext"));
+    loaded->configure = reinterpret_cast<PfnFfxConfigure>(GetProcAddress(module, "ffxConfigure"));
     loaded->query = reinterpret_cast<PfnFfxQuery>(GetProcAddress(module, "ffxQuery"));
     loaded->dispatch = reinterpret_cast<PfnFfxDispatch>(GetProcAddress(module, "ffxDispatch"));
-    if (!loaded->create_context || !loaded->destroy_context || !loaded->query ||
-        !loaded->dispatch) {
-        LOG_WARNING(Render_Vulkan, "AMD FSR 4: the FidelityFX loader lacks its exports");
+    if (!loaded->create_context || !loaded->destroy_context || !loaded->configure ||
+        !loaded->query || !loaded->dispatch) {
+        LOG_WARNING(Render_Vulkan, "AMD FidelityFX: the loader lacks its exports");
         FreeLibrary(module);
         return nullptr;
     }
-    LOG_INFO(Render_Vulkan, "AMD FSR 4: FidelityFX SDK {} runtime loaded", SDK_VERSION);
-    std::shared_ptr<const Loaded> shared{loaded.release(), [](const Loaded* l) {
-                                             FreeLibrary(l->module);
-                                             delete l;
-                                         }};
+    LOG_INFO(Render_Vulkan, "AMD FidelityFX: SDK {} runtime loaded", SDK_VERSION);
+    std::shared_ptr<const Loaded> shared{loaded.release(), [](const Loaded* l) { Unload(l); }};
     current = shared;
     return shared;
+}
+
+} // Anonymous namespace
+
+std::shared_ptr<const Api> Acquire() {
+    std::scoped_lock lock{mutex};
+    if (!FilesVerified()) {
+        return nullptr;
+    }
+    return LoadSharedLocked();
+}
+
+std::shared_ptr<const Api> AcquireFrameGen() {
+    std::scoped_lock lock{mutex};
+    if (!FrameGenFilesVerified()) {
+        return nullptr;
+    }
+    return LoadSharedLocked();
+}
+
+bool FrameGenerationLoaded() {
+    return GetModuleHandleW(PROVIDERS[0]) != nullptr;
 }
 
 #else
@@ -281,6 +354,14 @@ std::shared_ptr<const Api> Acquire() {
 }
 
 #endif
+
+std::shared_ptr<const Api> AcquireFrameGen() {
+    return nullptr;
+}
+
+bool FrameGenerationLoaded() {
+    return false;
+}
 
 #endif
 

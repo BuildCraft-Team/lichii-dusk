@@ -19,6 +19,7 @@
 
 #include "common/common_types.h"
 #include "common/settings_enums.h"
+#include "video_core/renderer_vulkan/vk_amd_frame_gen.h"
 #include "video_core/renderer_vulkan/vk_present_recovery.h"
 #include "video_core/vulkan_common/vulkan_wrapper.h"
 
@@ -95,7 +96,8 @@ public:
     /// Presents the rendered image to the swapchain. A non-zero `present_id` is chained as the
     /// present's id when the swapchain has ids (HasPresentIds). Returns whether the present was
     /// accepted (VK_SUCCESS or VK_SUBOPTIMAL_KHR): only then can its id be waited for.
-    bool Present(VkSemaphore render_semaphore, u64 present_id = 0);
+    bool Present(VkSemaphore render_semaphore, u64 present_id = 0,
+                 const AmdFrameGen::PresentTarget& amd_fg = {});
 
     /// Asks for presents that carry ids and can be waited for. A swapchain made without them is
     /// recreated for it once (NeedsRecreation); nothing is recreated to drop them.
@@ -129,12 +131,12 @@ public:
 
     /// Returns true when the swapchain needs to be recreated.
     bool NeedsRecreation() const {
-        return !swapchain || IsSubOptimal() || NeedsPresentModeUpdate() ||
+        return !IsCreated() || IsSubOptimal() || NeedsPresentModeUpdate() ||
                (present_ids_requested && !present_ids && !present_ids_refused);
     }
 
     bool IsCreated() const {
-        return static_cast<bool>(swapchain);
+        return static_cast<bool>(swapchain) || frame_gen_swapchain != VK_NULL_HANDLE;
     }
 
     /// Returns true when the swapchain is outdated.
@@ -259,6 +261,9 @@ private:
     Scheduler& scheduler;
 
     vk::SwapchainKHR swapchain;
+    /// AMD FSR frame generation's swapchain (null when using the normal swapchain).
+    VkSwapchainKHR frame_gen_swapchain{VK_NULL_HANDLE};
+    u32 frame_gen_failures{};
 
     std::size_t image_count{};
     std::vector<VkImage> images;

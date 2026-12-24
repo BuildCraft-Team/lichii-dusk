@@ -379,6 +379,39 @@ public:
         return present_family;
     }
 
+    /// Spare queues reserved for AMD FSR frame generation's swapchain (Windows).
+    u32 GetFrameGenPresentFamily() const {
+        return frame_gen_present ? frame_gen_present->first : present_family;
+    }
+
+    VkQueue GetFrameGenPresentQueue() const {
+        return frame_gen_queues[0];
+    }
+
+    VkQueue GetFrameGenAcquireQueue() const {
+        return frame_gen_queues[1] ? frame_gen_queues[1] : frame_gen_queues[0];
+    }
+
+    u32 GetFrameGenAsyncComputeFamily() const {
+        return frame_gen_async_compute ? frame_gen_async_compute->first
+                                       : GetFrameGenPresentFamily();
+    }
+
+    VkQueue GetFrameGenAsyncComputeQueue() const {
+        if (frame_gen_async_compute_queue) {
+            return frame_gen_async_compute_queue;
+        }
+        return frame_gen_queues[2] ? frame_gen_queues[2] : frame_gen_queues[0];
+    }
+
+    VkQueue GetFrameGenQueue(size_t index) const {
+        return index < frame_gen_queues.size() ? frame_gen_queues[index] : VK_NULL_HANDLE;
+    }
+
+    bool IsFloat8Supported() const {
+        return extensions.shader_float8;
+    }
+
     /// Returns the current Vulkan API version provided in Vulkan-formatted version numbers.
     u32 ApiVersion() const {
         return properties.properties.apiVersion;
@@ -1515,6 +1548,12 @@ private:
     u32 graphics_family{};       ///< Main graphics queue family index.
     u32 present_family{};        ///< Main present queue family index.
     bool graphics_family_sparse_binding{};
+    /// Spare queue family and first index reserved for AMD FSR frame generation's swapchain.
+    std::optional<std::pair<u32, u32>> frame_gen_present;
+    u32 frame_gen_queue_count{};
+    std::array<VkQueue, 3> frame_gen_queues{};
+    std::optional<std::pair<u32, u32>> frame_gen_async_compute;
+    VkQueue frame_gen_async_compute_queue{};
 
     struct Extensions {
 #define EXTENSION(prefix, macro_name, var_name) bool var_name{};

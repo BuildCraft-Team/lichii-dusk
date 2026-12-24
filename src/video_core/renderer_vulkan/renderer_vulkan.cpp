@@ -425,7 +425,38 @@ void RendererVulkan::Composite(std::span<const Tegra::FramebufferConfig> framebu
     if (const auto mark = scheduler.NextFrameMark(); mark != Scheduler::FrameMark::None) {
         scheduler.MarkFrameEnd(++trace_frame, mark);
     }
+    scheduler.MarkGpu(Scheduler::GpuMark::Present);
+    {
+        static auto last_split_log = std::chrono::steady_clock::now();
+        const auto now_split = std::chrono::steady_clock::now();
+        if (now_split - last_split_log >= std::chrono::seconds{10}) {
+            const double secs =
+                std::chrono::duration<double>(now_split - last_split_log).count();
+            last_split_log = now_split;
+            const auto split = scheduler.TakeGpuSplit();
+            const auto busy_ms = scheduler.GpuBusyMs();
+            scheduler.RequestGpuBusySample();
+            if (split.frames != 0) {
+                LOG_INFO(Render_Vulkan,
+                         "Nx2Summary perf: {:.1f} s, {} frames, GPU ms/frame pre {:.2f} upscale "
+                         "{:.2f} (max {:.2f}) post {:.2f} (total {:.2f} ms, {:.1f} GPU fps, busy {})",
+                         secs, split.frames, split.pre_ms, split.upscale_ms, split.upscale_max_ms,
+                         split.post_ms, split.pre_ms + split.upscale_ms + split.post_ms,
+                         (split.pre_ms + split.upscale_ms + split.post_ms) > 0.0
+                             ? 1000.0 / (split.pre_ms + split.upscale_ms + split.post_ms)
+                             : 0.0,
+                         busy_ms ? fmt::format("{:.2f} ms", *busy_ms) : std::string{"n/a"});
+            }
+        }
+    }
     scheduler.Flush(*frame->render_ready);
+    {
+        const Common::Rectangle<u32>& screen = render_window.GetFramebufferLayout().screen;
+        frame->amd_guest_rect = VkRect2D{
+            .offset = {static_cast<s32>(screen.left), static_cast<s32>(screen.top)},
+            .extent = {screen.GetWidth(), screen.GetHeight()},
+        };
+    }
 #ifdef EGLANTINE_STREAMLINE
     {
         const Streamline::FrameGenFrame ended = Streamline::FrameGenEndFrame();
