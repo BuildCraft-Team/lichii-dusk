@@ -30,6 +30,17 @@ layout(location = 1) uniform uvec2 screen_size;
 // https://github.com/obsproject/obs-studio/pull/1715
 // https://legacy.imagemagick.org/Usage/filter/
 vec4 AreaSampling(sampler2D textureSampler, vec2 texCoords, vec2 source_size, vec2 target_size) {
+    // Exact 2x integer downscale fast path (e.g., 2x 3840x2160 -> 1920x1080): mathematically
+    // identical 2x2 box average with 4 texelFetch calls instead of 9 fetches + nested loops.
+    if (all(lessThan(abs(source_size - target_size * 2.0), vec2(0.5)))) {
+        ivec2 base = ivec2(floor(texCoords.xy * target_size)) * 2;
+        vec4 s00 = texelFetch(textureSampler, base + ivec2(0, 0), 0);
+        vec4 s10 = texelFetch(textureSampler, base + ivec2(1, 0), 0);
+        vec4 s01 = texelFetch(textureSampler, base + ivec2(0, 1), 0);
+        vec4 s11 = texelFetch(textureSampler, base + ivec2(1, 1), 0);
+        return (s00 + s10 + s01 + s11) * 0.25;
+    }
+
     // Determine the sizes of the source and target images.
     vec2 inverted_target_size = vec2(1.0) / target_size;
 

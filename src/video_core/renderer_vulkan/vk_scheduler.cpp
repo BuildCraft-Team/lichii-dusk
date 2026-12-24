@@ -120,8 +120,19 @@ void Scheduler::CommandChunk::ExecuteAll(vk::CommandBuffer cmdbuf) {
 }
 
 bool Scheduler::DeviceSupportsRenderFollower(const Device& device) {
-    return device.GetDriverID() != VK_DRIVER_ID_AMD_PROPRIETARY && !device.IsMoltenVK() &&
-           device.IsHostQueryResetSupported();
+    if (device.IsMoltenVK() || !device.IsHostQueryResetSupported()) {
+        return false;
+    }
+    if (device.GetDriverID() == VK_DRIVER_ID_AMD_PROPRIETARY) {
+        // [LICHII-DUSK] Unlock GPURender follower on AMD Windows (RX 9070 XT / RDNA4) so
+        // GPUBack and GPURender run in parallel. Escape hatch: EDEN_NX2_RENDER_FOLLOWER_AMD=0.
+        static const bool allow_amd = [] {
+            const char* value = std::getenv("EDEN_NX2_RENDER_FOLLOWER_AMD");
+            return value == nullptr || value[0] != '0';
+        }();
+        return allow_amd;
+    }
+    return true;
 }
 
 Scheduler::Scheduler(const Device& device_, StateTracker& state_tracker_)
@@ -412,7 +423,8 @@ void Scheduler::MarkFrameEnd(u64 frame, FrameMark mark) {
 
 std::optional<double> Scheduler::GpuBusyMs() const {
     std::scoped_lock lock{gpu_busy_mutex};
-    if (!gpu_busy || std::chrono::steady_clock::now() - gpu_busy->taken > std::chrono::seconds{3}) {
+    // Nx2Summary polls every 10 seconds, so keep the last sampled frame valid for 15 seconds.
+    if (!gpu_busy || std::chrono::steady_clock::now() - gpu_busy->taken > std::chrono::seconds{15}) {
         return std::nullopt;
     }
     return gpu_busy->ms;
