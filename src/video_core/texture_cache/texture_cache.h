@@ -3765,6 +3765,12 @@ bool TextureCache<P>::TemporalUpscale(const Tegra::Engines::Fermi2D::Surface& ds
         }
         // After the views: creating them may reallocate the framebuffer slots.
         Framebuffer* const dst_framebuffer = &slot_framebuffers[dst_view->first];
+        // The output region is in the output's guest pixels, like the render region.
+        if (rescaled(dst_id)) {
+            for (u32& side : output_region) {
+                side = Settings::values.resolution_info.ScaleUp(side);
+            }
+        }
         const bool upscaled = runtime.TemporalUpscale(
             dst_framebuffer, slot_image_views[dst_view->second], slot_image_views[src_view->second],
             slot_image_views[motion_view->second],
