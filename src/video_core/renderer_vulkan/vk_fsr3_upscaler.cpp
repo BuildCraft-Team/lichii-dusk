@@ -173,7 +173,8 @@ public:
         : Pass(device_, scheduler, descriptor_pool, MakeLayout(kinds, samplers), code) {}
 
     void Dispatch(Scheduler& scheduler_, ComputePassDescriptorQueue& queue,
-                  std::span<const Resource> resources, u32 groups_x, u32 groups_y) {
+                  std::span<const Resource> resources, u32 groups_x, u32 groups_y,
+                  bool post_barrier = true) {
         queue.Acquire(scheduler_, resources.size());
         for (const Resource& resource : resources) {
             if (resource.buffer) {
@@ -183,18 +184,21 @@ public:
             }
         }
         const void* const descriptor_data{queue.UpdateData()};
-        scheduler_.Record([this, descriptor_data, groups_x, groups_y](vk::CommandBuffer cmdbuf) {
+        scheduler_.Record([this, descriptor_data, groups_x, groups_y,
+                           post_barrier](vk::CommandBuffer cmdbuf) {
             const VkDescriptorSet set = descriptor_allocator.Commit();
             device.GetLogical().UpdateDescriptorSet(set, *descriptor_template, descriptor_data);
             cmdbuf.BindPipeline(VK_PIPELINE_BIND_POINT_COMPUTE, *pipeline);
             cmdbuf.BindDescriptorSets(VK_PIPELINE_BIND_POINT_COMPUTE, *layout, 0, set, {});
             cmdbuf.Dispatch(groups_x, groups_y, 1);
-            // The next pass reads what this one wrote (everything stays in GENERAL).
-            cmdbuf.PipelineBarrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                                   VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0,
-                                   MemoryBarrier(VK_ACCESS_SHADER_WRITE_BIT,
-                                                 VK_ACCESS_SHADER_READ_BIT |
-                                                     VK_ACCESS_SHADER_WRITE_BIT));
+            if (post_barrier) {
+                // The next pass reads what this one wrote (everything stays in GENERAL).
+                cmdbuf.PipelineBarrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                                       VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0,
+                                       MemoryBarrier(VK_ACCESS_SHADER_WRITE_BIT,
+                                                     VK_ACCESS_SHADER_READ_BIT |
+                                                         VK_ACCESS_SHADER_WRITE_BIT));
+            }
         });
     }
 
@@ -645,79 +649,127 @@ void Fsr3Upscaler::Upscale(const Inputs& in) {
         std::memcpy(lut_upload->mapped_span.data(), weights.data(), sizeof(weights));
     }
     scheduler.RequestOutsideRenderPassOperationContext();
-    scheduler.Record([initialize, clear_zero, clear_frame_info,
-                      nearest_depth = *previous_nearest_depth.image,
-                      unit = *unit_exposure.image, first, standard_depth = profile != Profile::HdrReversedDepth,
-                      lut = *lanczos_lut.image,
-                      lut_buffer = lut_upload ? lut_upload->buffer : VkBuffer{},
-                      lut_offset = lut_upload ? lut_upload->offset : 0](vk::CommandBuffer cmdbuf) {
-        // The inputs come from the game's draws and dispatches; our images from the last frame.
-        cmdbuf.PipelineBarrier(VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
-                               VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                               0,
-                               MemoryBarrier(VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT |
-                                                 VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT |
-                                                 VK_ACCESS_SHADER_WRITE_BIT |
-                                                 VK_ACCESS_TRANSFER_WRITE_BIT,
-                                             VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT |
-                                                 VK_ACCESS_TRANSFER_WRITE_BIT));
-        if (!initialize.empty()) {
-            std::vector<VkImageMemoryBarrier> barriers;
-            for (const VkImage image : initialize) {
-                barriers.push_back(VkImageMemoryBarrier{
-                    .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
-                    .pNext = nullptr,
-                    .srcAccessMask = 0,
-                    .dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
-                    .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED,
-                    .newLayout = VK_IMAGE_LAYOUT_GENERAL,
-                    .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-                    .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-                    .image = image,
-                    .subresourceRange = ALL_LEVELS,
-                });
+    if (!first) [[likely]] {
+        // Steady-state hot path: zero heap allocations per frame, narrowed srcStageMask (no
+        // ALL_COMMANDS_BIT drain of vertex/geometry/indirect pipelines).
+        const VkImage spd_atomic_img = *spd_atomic.image;
+        const VkImage spd_mips_img = *spd_mips.image;
+        const VkImage accum_clear_img = reset ? *accumulation[p].image : VK_NULL_HANDLE;
+        const VkImage frame_info_clear_img = reset ? *frame_info.image : VK_NULL_HANDLE;
+        const VkImage nearest_depth = *previous_nearest_depth.image;
+        const bool standard_depth = profile != Profile::HdrReversedDepth;
+        scheduler.Record([spd_atomic_img, spd_mips_img, accum_clear_img, frame_info_clear_img,
+                          nearest_depth, standard_depth](vk::CommandBuffer cmdbuf) {
+            cmdbuf.PipelineBarrier(
+                VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT |
+                    VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT |
+                    VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT |
+                    VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
+                VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0,
+                MemoryBarrier(VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT |
+                                  VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT |
+                                  VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT,
+                              VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT |
+                                  VK_ACCESS_TRANSFER_WRITE_BIT));
+            cmdbuf.ClearColorImage(spd_atomic_img, VK_IMAGE_LAYOUT_GENERAL, VkClearColorValue{},
+                                   ALL_LEVELS);
+            cmdbuf.ClearColorImage(spd_mips_img, VK_IMAGE_LAYOUT_GENERAL, VkClearColorValue{},
+                                   ALL_LEVELS);
+            if (accum_clear_img != VK_NULL_HANDLE) {
+                cmdbuf.ClearColorImage(accum_clear_img, VK_IMAGE_LAYOUT_GENERAL,
+                                       VkClearColorValue{}, ALL_LEVELS);
             }
-            cmdbuf.PipelineBarrier(VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
-                                   0, {}, {}, barriers);
-        }
-        if (lut_buffer) {
-            const VkBufferImageCopy copy{
-                .bufferOffset = lut_offset,
-                .bufferRowLength = 0,
-                .bufferImageHeight = 0,
-                .imageSubresource{
-                    .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
-                    .mipLevel = 0,
-                    .baseArrayLayer = 0,
-                    .layerCount = 1,
-                },
-                .imageOffset{0, 0, 0},
-                .imageExtent{128, 1, 1},
-            };
-            cmdbuf.CopyBufferToImage(lut_buffer, lut, VK_IMAGE_LAYOUT_GENERAL, copy);
-        }
-        for (const VkImage image : clear_zero) {
-            cmdbuf.ClearColorImage(image, VK_IMAGE_LAYOUT_GENERAL, VkClearColorValue{}, ALL_LEVELS);
-        }
-        VkClearColorValue depth_clear{};
-        depth_clear.uint32[0] = standard_depth ? 0x3f800000U : 0U;
-        cmdbuf.ClearColorImage(nearest_depth, VK_IMAGE_LAYOUT_GENERAL, depth_clear, ALL_LEVELS);
-        if (first) {
-            VkClearColorValue exposure_clear{};
-            exposure_clear.float32[0] = 1.0f;
-            cmdbuf.ClearColorImage(unit, VK_IMAGE_LAYOUT_GENERAL, exposure_clear, ALL_LEVELS);
-        }
-        for (const VkImage image : clear_frame_info) {
-            VkClearColorValue value{};
-            value.float32[0] = -1.0f;
-            value.float32[1] = 1.0f;
-            cmdbuf.ClearColorImage(image, VK_IMAGE_LAYOUT_GENERAL, value, ALL_LEVELS);
-        }
-        cmdbuf.PipelineBarrier(VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                               0,
-                               MemoryBarrier(VK_ACCESS_TRANSFER_WRITE_BIT,
-                                             VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT));
-    });
+            VkClearColorValue depth_clear{};
+            depth_clear.uint32[0] = standard_depth ? 0x3f800000U : 0U;
+            cmdbuf.ClearColorImage(nearest_depth, VK_IMAGE_LAYOUT_GENERAL, depth_clear, ALL_LEVELS);
+            if (frame_info_clear_img != VK_NULL_HANDLE) {
+                VkClearColorValue value{};
+                value.float32[0] = -1.0f;
+                value.float32[1] = 1.0f;
+                cmdbuf.ClearColorImage(frame_info_clear_img, VK_IMAGE_LAYOUT_GENERAL, value,
+                                       ALL_LEVELS);
+            }
+            cmdbuf.PipelineBarrier(
+                VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0,
+                MemoryBarrier(VK_ACCESS_TRANSFER_WRITE_BIT,
+                              VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT));
+        });
+    } else {
+        scheduler.Record([initialize, clear_zero, clear_frame_info,
+                          nearest_depth = *previous_nearest_depth.image,
+                          unit = *unit_exposure.image, first,
+                          standard_depth = profile != Profile::HdrReversedDepth,
+                          lut = *lanczos_lut.image,
+                          lut_buffer = lut_upload ? lut_upload->buffer : VkBuffer{},
+                          lut_offset = lut_upload ? lut_upload->offset : 0](vk::CommandBuffer cmdbuf) {
+            // The inputs come from the game's draws and dispatches; our images from the last frame.
+            cmdbuf.PipelineBarrier(VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                                   VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                                   0,
+                                   MemoryBarrier(VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT |
+                                                     VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT |
+                                                     VK_ACCESS_SHADER_WRITE_BIT |
+                                                     VK_ACCESS_TRANSFER_WRITE_BIT,
+                                                 VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT |
+                                                     VK_ACCESS_TRANSFER_WRITE_BIT));
+            if (!initialize.empty()) {
+                std::vector<VkImageMemoryBarrier> barriers;
+                for (const VkImage image : initialize) {
+                    barriers.push_back(VkImageMemoryBarrier{
+                        .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+                        .pNext = nullptr,
+                        .srcAccessMask = 0,
+                        .dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+                        .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+                        .newLayout = VK_IMAGE_LAYOUT_GENERAL,
+                        .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                        .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                        .image = image,
+                        .subresourceRange = ALL_LEVELS,
+                    });
+                }
+                cmdbuf.PipelineBarrier(VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                       0, {}, {}, barriers);
+            }
+            if (lut_buffer) {
+                const VkBufferImageCopy copy{
+                    .bufferOffset = lut_offset,
+                    .bufferRowLength = 0,
+                    .bufferImageHeight = 0,
+                    .imageSubresource{
+                        .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
+                        .mipLevel = 0,
+                        .baseArrayLayer = 0,
+                        .layerCount = 1,
+                    },
+                    .imageOffset{0, 0, 0},
+                    .imageExtent{128, 1, 1},
+                };
+                cmdbuf.CopyBufferToImage(lut_buffer, lut, VK_IMAGE_LAYOUT_GENERAL, copy);
+            }
+            for (const VkImage image : clear_zero) {
+                cmdbuf.ClearColorImage(image, VK_IMAGE_LAYOUT_GENERAL, VkClearColorValue{}, ALL_LEVELS);
+            }
+            VkClearColorValue depth_clear{};
+            depth_clear.uint32[0] = standard_depth ? 0x3f800000U : 0U;
+            cmdbuf.ClearColorImage(nearest_depth, VK_IMAGE_LAYOUT_GENERAL, depth_clear, ALL_LEVELS);
+            if (first) {
+                VkClearColorValue exposure_clear{};
+                exposure_clear.float32[0] = 1.0f;
+                cmdbuf.ClearColorImage(unit, VK_IMAGE_LAYOUT_GENERAL, exposure_clear, ALL_LEVELS);
+            }
+            for (const VkImage image : clear_frame_info) {
+                VkClearColorValue value{};
+                value.float32[0] = -1.0f;
+                value.float32[1] = 1.0f;
+                cmdbuf.ClearColorImage(image, VK_IMAGE_LAYOUT_GENERAL, value, ALL_LEVELS);
+            }
+            cmdbuf.PipelineBarrier(VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                                   0,
+                                   MemoryBarrier(VK_ACCESS_TRANSFER_WRITE_BIT,
+                                                 VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT));
+        });
+    }
 
     const auto tex = [](const Texture& texture) { return Resource{.view = *texture.view}; };
     const auto mip = [&](u32 level) {
@@ -773,16 +825,18 @@ void Fsr3Upscaler::Upscale(const Inputs& in) {
                    tex(internal_upscaled[p]), tex(lanczos_lut), tex(farthest_depth_mip1),
                    current_luma, tex(farthest_depth), color, tex(internal_upscaled[q]),
                    tex(output), tex(new_locks), cb_fsr},
-        groups(uw, 8), groups(uh, 8));
+        groups(uw, 8), groups(uh, 8), in.sharpen);
     if (in.sharpen) {
         passes[PassRcas]->Dispatch(
             scheduler, descriptor_queue,
             std::array{exposure, tex(internal_upscaled[q]), tex(output), cb_fsr, cb_rcas},
-            groups(uw, 16), groups(uh, 16));
+            groups(uw, 16), groups(uh, 16), false);
     }
     scheduler.Record([](vk::CommandBuffer cmdbuf) {
         cmdbuf.PipelineBarrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                               VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0,
+                               VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT |
+                                   VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                               0,
                                MemoryBarrier(VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT));
     });
     frame_parity = q;

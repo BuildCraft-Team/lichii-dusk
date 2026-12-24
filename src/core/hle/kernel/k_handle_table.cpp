@@ -7,14 +7,30 @@
 #include "core/hle/kernel/k_process.h"
 #include "core/hle/kernel/kernel.h"
 
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
+
 namespace Kernel {
+
+void KHandleTable::WriterMemoryBarrier() noexcept {
+#ifdef _WIN32
+    ::FlushProcessWriteBuffers();
+#endif
+}
 
 void KHandleTable::Finalize(KernelCore& kernel) {
     // Get the table and clear our record of it.
     u16 saved_table_size = 0;
     {
         KScopedDisableDispatch dd{kernel};
-        KScopedSpinLock lk(m_lock);
+        ScopedWriteLock lk{*this};
 
         std::swap(m_table_size, saved_table_size);
     }
@@ -41,7 +57,7 @@ bool KHandleTable::Remove(KernelCore& kernel, Handle handle) {
     KAutoObject* obj = nullptr;
     {
         KScopedDisableDispatch dd{kernel};
-        KScopedSpinLock lk(m_lock);
+        ScopedWriteLock lk{*this};
 
         if (this->IsValidHandle(handle)) [[likely]] {
             const auto index = handle_pack.index;
@@ -61,7 +77,7 @@ bool KHandleTable::Remove(KernelCore& kernel, Handle handle) {
 
 Result KHandleTable::Add(KernelCore& kernel, Handle* out_handle, KAutoObject* obj) {
     KScopedDisableDispatch dd{kernel};
-    KScopedSpinLock lk(m_lock);
+    ScopedWriteLock lk{*this};
 
     // Never exceed our capacity.
     R_UNLESS(m_count < m_table_size, ResultOutOfHandles);
@@ -98,7 +114,7 @@ KScopedAutoObject<KAutoObject> KHandleTable::GetObjectForIpc(KernelCore& kernel,
 
 Result KHandleTable::Reserve(KernelCore& kernel, Handle* out_handle) {
     KScopedDisableDispatch dd{kernel};
-    KScopedSpinLock lk(m_lock);
+    ScopedWriteLock lk{*this};
 
     // Never exceed our capacity.
     R_UNLESS(m_count < m_table_size, ResultOutOfHandles);
@@ -109,7 +125,7 @@ Result KHandleTable::Reserve(KernelCore& kernel, Handle* out_handle) {
 
 void KHandleTable::Unreserve(KernelCore& kernel, Handle handle) {
     KScopedDisableDispatch dd{kernel};
-    KScopedSpinLock lk(m_lock);
+    ScopedWriteLock lk{*this};
 
     // Unpack the handle.
     const auto handle_pack = HandlePack(handle);
@@ -128,7 +144,7 @@ void KHandleTable::Unreserve(KernelCore& kernel, Handle handle) {
 
 void KHandleTable::Register(KernelCore& kernel, Handle handle, KAutoObject* obj) {
     KScopedDisableDispatch dd{kernel};
-    KScopedSpinLock lk(m_lock);
+    ScopedWriteLock lk{*this};
 
     // Unpack the handle.
     const auto handle_pack = HandlePack(handle);

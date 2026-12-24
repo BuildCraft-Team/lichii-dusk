@@ -29,6 +29,7 @@
 #include "video_core/query_cache/query_base.h"
 #include "video_core/query_cache/query_cache_base.h"
 #include "video_core/query_cache/query_stream.h"
+#include "video_core/query_cache/report_slots.h"
 #include "video_core/query_cache/types.h"
 #include "video_core/rasterizer_interface.h"
 
@@ -414,6 +415,8 @@ void QueryCacheBase<Traits>::CounterReport(GPUVAddr addr, QueryType counter_type
                 [[unlikely]] {
                 VideoCommon::GpuSplit::Get().NoteReportLandedUntracked();
             }
+            // Written or discarded: FlushQueryResults' lean wait stops waiting for it.
+            VideoCommon::ReportSlots::Complete(op_cpu_addr);
         };
         if (True(query_base->flags & QueryFlagBits::IsInvalidated)) {
             if (const u64 trace = QueryTrace::Sample(QueryTrace::Event::Discard)) {
@@ -481,10 +484,12 @@ void QueryCacheBase<Traits>::CounterReport(GPUVAddr addr, QueryType counter_type
                   "the report operation must fit MSVC's std::function storage");
     std::function<void()> operation(operation_body);
     if (is_fence) {
+        VideoCommon::ReportSlots::Issue(cpu_addr);
         VideoCore::g_signaling_query_report_fence = true;
         impl->rasterizer.SignalFence(std::move(operation));
         VideoCore::g_signaling_query_report_fence = false;
     } else {
+        VideoCommon::ReportSlots::Issue(cpu_addr);
         impl->rasterizer.SyncOperation(std::move(operation));
     }
     auto [cont_addr, base] = gen_caching_indexing(cpu_addr);

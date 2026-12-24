@@ -6,6 +6,7 @@
 #include <atomic>
 #include "common/alignment.h"
 #include "common/page_table.h"
+#include "common/settings.h"
 #include "core/arm/exclusive_monitor.h"
 #include "core/core.h"
 #include "core/hle/kernel/k_condition_variable.h"
@@ -22,16 +23,6 @@
 namespace Kernel {
 
 namespace {
-
-bool ReadFromUser(KernelCore& kernel, u32* out, KProcessAddress address) {
-    *out = GetCurrentMemory(kernel).Read32(GetInteger(address));
-    return true;
-}
-
-bool WriteToUser(KernelCore& kernel, KProcessAddress address, u32 val) {
-    GetCurrentMemory(kernel).Write32(GetInteger(address), val);
-    return true;
-}
 
 [[nodiscard]] u32* TryGetPlainMemoryU32(KProcess& process, KProcessAddress addr) noexcept {
     const u64 vaddr = GetInteger(addr) & 0xffffffffffffULL;
@@ -54,9 +45,59 @@ bool WriteToUser(KernelCore& kernel, KProcessAddress address, u32 val) {
     return reinterpret_cast<u32*>(pointer + vaddr);
 }
 
+bool ReadFromUser(KernelCore& kernel, u32* out, KProcessAddress address) {
+    auto& process = GetCurrentProcess(kernel);
+    if (u32* const cell = TryGetPlainMemoryU32(process, address); cell != nullptr) [[likely]] {
+        *out = std::atomic_ref<u32>{*cell}.load(std::memory_order_relaxed);
+        return true;
+    }
+    *out = process.GetMemory().Read32(GetInteger(address));
+    return true;
+}
+
+bool WriteToUser(KernelCore& kernel, KProcessAddress address, u32 val) {
+    auto& process = GetCurrentProcess(kernel);
+    if (u32* const cell = TryGetPlainMemoryU32(process, address); cell != nullptr) [[likely]] {
+        std::atomic_ref<u32>{*cell}.store(val, std::memory_order_release);
+        return true;
+    }
+    process.GetMemory().Write32(GetInteger(address), val);
+    return true;
+}
+
 bool UpdateLockAtomic(KernelCore& kernel, u32* out, KProcessAddress address, u32 if_zero,
                       u32 new_orr_mask) {
-    auto& monitor = GetCurrentProcess(kernel).GetExclusiveMonitor();
+    auto& process = GetCurrentProcess(kernel);
+    const auto cpu_acc = Settings::values.cpu_accuracy.GetValue();
+    const bool ignore_global_monitor =
+        cpu_acc == Settings::CpuAccuracy::Auto ||
+        (cpu_acc == Settings::CpuAccuracy::Unsafe &&
+         Settings::values.cpuopt_unsafe_ignore_global_monitor.GetValue());
+    if (ignore_global_monitor) [[likely]] {
+        if (u32* const cell_ptr = TryGetPlainMemoryU32(process, address); cell_ptr != nullptr)
+            [[likely]] {
+            std::atomic_ref<u32> cell{*cell_ptr};
+            u32 expected = cell.load(std::memory_order_acquire);
+            if (expected != 0 && (expected & new_orr_mask) == new_orr_mask) [[unlikely]] {
+                *out = expected;
+                return true;
+            }
+            while (true) {
+                const u32 value = expected ? (expected | new_orr_mask) : if_zero;
+                if (cell.compare_exchange_weak(expected, value, std::memory_order_acq_rel,
+                                               std::memory_order_relaxed)) [[likely]] {
+                    *out = expected;
+                    return true;
+                }
+                if (expected != 0 && (expected & new_orr_mask) == new_orr_mask) {
+                    *out = expected;
+                    return true;
+                }
+            }
+        }
+    }
+
+    auto& monitor = process.GetExclusiveMonitor();
     const auto current_core = kernel.CurrentPhysicalCoreIndex();
 
     u32 expected{};

@@ -78,6 +78,7 @@
 #include "video_core/renderer_vulkan/vk_descriptor_pool.h"
 #include "video_core/renderer_vulkan/vk_pipeline_cache.h"
 #include "video_core/renderer_vulkan/vk_query_cache.h"
+#include "video_core/query_cache/report_slots.h"
 #include "video_core/renderer_vulkan/vk_rasterizer.h"
 #include "video_core/renderer_vulkan/vk_render_view.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
@@ -5682,6 +5683,19 @@ void RasterizerVulkan::FlushQueryResults(DAddr addr, u64 size) {
     RENDER_LEND(FlushQueryResults(addr, size))
     if (addr == 0 || size == 0 || !query_cache.SemiFlushRegion(addr, size)) {
         return;
+    }
+    // [LICHII-DUSK] Lean report wait (01437cda2): wait only for the 16-byte report slots in this
+    // range instead of draining every queued GPU operation behind them.
+    namespace Slots = VideoCommon::ReportSlots;
+    static const Slots::Mode lean_mode = Slots::ReadMode();
+    if (lean_mode == Slots::Mode::On) {
+        fence_manager.SignalFence([] {});
+        scheduler.FlushDeferred();
+        const DAddr wait_begin = addr >= 12 ? addr - 12 : DAddr{0};
+        if (Slots::WaitSettled(wait_begin, addr + size - wait_begin,
+                               std::chrono::milliseconds{100})) {
+            return;
+        }
     }
     // Below High GPU accuracy a fence runs its own callback at once, so wait for an operation
     // queued behind the pending report writes instead. On the split's back the fence's
