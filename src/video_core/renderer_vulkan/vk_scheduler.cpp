@@ -124,11 +124,11 @@ bool Scheduler::DeviceSupportsRenderFollower(const Device& device) {
         return false;
     }
     if (device.GetDriverID() == VK_DRIVER_ID_AMD_PROPRIETARY) {
-        // [LICHII-DUSK] Unlock GPURender follower on AMD Windows (RX 9070 XT / RDNA4) so
-        // GPUBack and GPURender run in parallel. Escape hatch: EDEN_NX2_RENDER_FOLLOWER_AMD=0.
+        // AMD proprietary hits a 0xbeefdeadb000 GPU page fault under RenderFollower/BufferArena
+        // on the first 3D frame; keep disabled by default unless explicitly opted in for testing.
         static const bool allow_amd = [] {
             const char* value = std::getenv("EDEN_NX2_RENDER_FOLLOWER_AMD");
-            return value == nullptr || value[0] != '0';
+            return value != nullptr && value[0] == '1';
         }();
         return allow_amd;
     }
