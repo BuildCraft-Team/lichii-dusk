@@ -258,12 +258,14 @@ void StateTracker::SetupTables(Tegra::Control::ChannelState& channel_state) {
 
 void StateTracker::ChangeChannel(Tegra::Control::ChannelState& channel_state) {
     flags = &channel_state.payload->maxwell_3d.dirty.flags;
+    ++vertex_input_epoch;
 }
 
 void StateTracker::InvalidateState() {
     flags->set();
     current_topology = INVALID_TOPOLOGY;
     stencil_reset = true;
+    ++vertex_input_epoch;
 }
 
 StateTracker::StateTracker()

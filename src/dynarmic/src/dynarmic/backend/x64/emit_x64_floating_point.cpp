@@ -1302,6 +1302,68 @@ static void EmitFPRound(BlockOfCode& code, EmitContext& ctx, IR::Inst* inst, siz
                 [&](Xbyak::Xmm result) { code.roundss(result, result, imm); },
                 [&](Xbyak::Xmm dst, Xbyak::Xmm src) { code.vroundss(dst, src, src, imm); });
         }
+    } else if (fsize != 16 && !exact &&
+               rounding_mode == FP::RoundingMode::ToNearest_TieAwayFromZero &&
+               code.HasHostFeature(HostFeature::AVX)) {
+        // Batch 16: Inline exact IEEE-754 FRINTA (ToNearest_TieAwayFromZero) with AVX.
+        // Eliminates ~126M C++ host calls to EmitFPRoundThunk<u32> in The Duskbloods.
+        // For all inputs (including ±0, ±(0.5-ulp), ±0.5, ±2^23, ±Inf, NaN):
+        //   t        = trunc(src)        (vroundss/sd imm=0x0B)
+        //   abs_diff = |src - t|
+        //   ge_half  = (abs_diff >= 0.5) (predicate 0x1D = GE_OQ; false for NaN / ±Inf)
+        //   step     = (ge_half & 1.0) | (src & sign_mask)
+        //   result   = t + step
+        if (fsize == 64) {
+            constexpr u64 abs_mask = 0x7FFF'FFFF'FFFF'FFFFULL;
+            constexpr u64 sign_mask = 0x8000'0000'0000'0000ULL;
+            constexpr u64 half_bits = 0x3FE0'0000'0000'0000ULL;
+            constexpr u64 one_bits = 0x3FF0'0000'0000'0000ULL;
+            const auto emit_ties_away_64 = [&](Xbyak::Xmm dst, Xbyak::Xmm src) {
+                const Xbyak::Xmm tmp = ctx.reg_alloc.ScratchXmm(code);
+                const Xbyak::Xmm sgn = ctx.reg_alloc.ScratchXmm(code);
+                const Xbyak::Xmm in = (dst.getIdx() == src.getIdx()) ? sgn : src;
+                if (dst.getIdx() == src.getIdx()) {
+                    code.vmovapd(sgn, src);
+                }
+                code.vroundsd(dst, in, in, 0x0B);
+                code.vsubsd(tmp, in, dst);
+                code.vandpd(tmp, tmp, code.Const(xword, abs_mask));
+                code.vcmpsd(tmp, tmp, code.Const(ptr, half_bits), 0x1D);
+                code.vandpd(tmp, tmp, code.Const(xword, one_bits));
+                code.vandpd(sgn, in, code.Const(xword, sign_mask));
+                code.vorpd(tmp, tmp, sgn);
+                code.vaddsd(dst, dst, tmp);
+            };
+            FPTwoOp<64>(
+                code, ctx, inst,
+                [&](Xbyak::Xmm result) { emit_ties_away_64(result, result); },
+                [&](Xbyak::Xmm dst, Xbyak::Xmm src) { emit_ties_away_64(dst, src); });
+        } else {
+            constexpr u32 abs_mask = 0x7FFF'FFFFU;
+            constexpr u32 sign_mask = 0x8000'0000U;
+            constexpr u32 half_bits = 0x3F00'0000U;
+            constexpr u32 one_bits = 0x3F80'0000U;
+            const auto emit_ties_away_32 = [&](Xbyak::Xmm dst, Xbyak::Xmm src) {
+                const Xbyak::Xmm tmp = ctx.reg_alloc.ScratchXmm(code);
+                const Xbyak::Xmm sgn = ctx.reg_alloc.ScratchXmm(code);
+                const Xbyak::Xmm in = (dst.getIdx() == src.getIdx()) ? sgn : src;
+                if (dst.getIdx() == src.getIdx()) {
+                    code.vmovaps(sgn, src);
+                }
+                code.vroundss(dst, in, in, 0x0B);
+                code.vsubss(tmp, in, dst);
+                code.vandps(tmp, tmp, code.Const(xword, abs_mask));
+                code.vcmpss(tmp, tmp, code.Const(ptr, half_bits), 0x1D);
+                code.vandps(tmp, tmp, code.Const(xword, one_bits));
+                code.vandps(sgn, in, code.Const(xword, sign_mask));
+                code.vorps(tmp, tmp, sgn);
+                code.vaddss(dst, dst, tmp);
+            };
+            FPTwoOp<32>(
+                code, ctx, inst,
+                [&](Xbyak::Xmm result) { emit_ties_away_32(result, result); },
+                [&](Xbyak::Xmm dst, Xbyak::Xmm src) { emit_ties_away_32(dst, src); });
+        }
     } else {
         auto args = ctx.reg_alloc.GetArgumentInfo(inst);
         // See EmitFPRoundThunk

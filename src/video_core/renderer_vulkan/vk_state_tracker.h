@@ -86,6 +86,7 @@ public:
         (*flags) |= invalidation_flags;
         current_topology = INVALID_TOPOLOGY;
         stencil_reset = true;
+        ++vertex_input_epoch;
     }
 
     void InvalidateInputState() {
@@ -96,6 +97,11 @@ public:
             (*flags)[index] = true;
         }
         current_topology = INVALID_TOPOLOGY;
+        ++vertex_input_epoch;
+    }
+
+    [[nodiscard]] u64 VertexInputEpoch() const noexcept {
+        return vertex_input_epoch;
     }
 
     void InvalidateViewports() {
@@ -340,6 +346,7 @@ private:
     StencilProperties front{};
     StencilProperties back{};
     bool stencil_reset = false;
+    u64 vertex_input_epoch{1};
 };
 
 } // namespace Vulkan

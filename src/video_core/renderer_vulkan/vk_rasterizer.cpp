@@ -7464,6 +7464,8 @@ void RasterizerVulkan::UpdateDynamicStates(const GraphicsPipeline* pipeline) {
             pipeline != nullptr ? pipeline : pipeline_cache.CurrentGraphicsPipeline();
         if (gp && gp->HasDynamicVertexInput()) {
             UpdateVertexInput(regs);
+        } else {
+            recorded_input_valid = false;
         }
     }
 }
@@ -8287,6 +8289,33 @@ void RasterizerVulkan::UpdateVertexInput(Tegra::Engines::Maxwell3D::Regs& regs) 
         }
         return;
     }
+    const u64 cur_tick = scheduler.CurrentTick();
+    const u64 cur_epoch = state_tracker.VertexInputEpoch();
+    const bool have_recorded = recorded_input_valid && recorded_input_tick == cur_tick &&
+                               recorded_input_epoch == cur_epoch &&
+                               recorded_input_key.num_attributes == max_attributes &&
+                               recorded_input_key.num_bindings == max_bindings;
+
+    // Batch 16: Fast path when only VertexBuffers changed (new VBO address for next mesh) while
+    // VertexInput (attribute formats, divisors, instancing) stayed clean. Only strides and
+    // repacked bits can affect vkCmdSetVertexInputEXT; if unchanged, skip VertexInputKeyOf,
+    // 400-byte hashing, cache lookup, shared_ptr refcounting, and redundant vkCmdSetVertexInputEXT.
+    if (!dirty[Dirty::VertexInput] && have_recorded && !fast_draw_verify && !verify_vertex_input) {
+        bool binding_changed = false;
+        u32 cur_repacked = 0;
+        for (u32 binding = 0; binding < max_bindings; ++binding) {
+            if (regs.vertex_streams[binding].stride.Value() !=
+                recorded_input_key.strides[binding]) {
+                binding_changed = true;
+                break;
+            }
+            cur_repacked |= (buffer_cache_runtime.IsVertexRepacked(binding) ? 1U : 0U) << binding;
+        }
+        if (!binding_changed && cur_repacked == recorded_input_key.repacked) [[likely]] {
+            return;
+        }
+    }
+
     dirty[Dirty::VertexInput] = false;
     for (size_t index = 0; index < Maxwell::NumVertexAttributes; ++index) {
         dirty[Dirty::VertexAttribute0 + index] = false;
@@ -8298,20 +8327,38 @@ void RasterizerVulkan::UpdateVertexInput(Tegra::Engines::Maxwell3D::Regs& regs) 
     // The state these registers built before, recorded by reference instead of built and copied
     // into the command again (jpkto/Lichii e7581fa9f6): converting every attribute's format and
     // copying both arrays into the command was ~0.5 ms a frame of Mario Kart World's back.
-    const VideoCommon::VertexInputKey key = VertexInputKeyOf(regs, max_attributes, max_bindings);
-    input_strides = key.strides;
-    input_stride_streams = 0;
+    VideoCommon::VertexInputKey key{
+        .num_attributes = max_attributes,
+        .num_bindings = max_bindings,
+    };
+    u32 stride_streams = 0;
     for (u32 index = 0; index < max_attributes; ++index) {
         const Maxwell::VertexAttribute attribute{regs.vertex_attrib_format[index]};
+        key.attributes[index] = attribute.hex;
         const u32 binding{attribute.buffer};
         if (!attribute.constant && binding < max_bindings) {
-            input_stride_streams |= 1U << binding;
+            stride_streams |= 1U << binding;
         }
     }
-    if (RenderVerifyEvery() != 0) {
-        recorded_input_key = key;
-        recorded_input_tick = scheduler.CurrentTick();
+    for (u32 binding = 0; binding < max_bindings; ++binding) {
+        const auto& stream{regs.vertex_streams[binding]};
+        key.strides[binding] = stream.stride.Value();
+        key.divisors[binding] = stream.frequency;
+        key.instanced |= (regs.vertex_stream_instances.IsInstancingEnabled(binding) ? 1U : 0U)
+                         << binding;
+        key.repacked |= (buffer_cache_runtime.IsVertexRepacked(binding) ? 1U : 0U) << binding;
     }
+    input_strides = key.strides;
+    input_stride_streams = stride_streams;
+
+    // Deduplicate identical vertex input state even when the guest rewrote identical attributes.
+    if (have_recorded && recorded_input_key == key && !fast_draw_verify && !verify_vertex_input) {
+        return;
+    }
+    recorded_input_key = key;
+    recorded_input_tick = cur_tick;
+    recorded_input_epoch = cur_epoch;
+    recorded_input_valid = true;
     const u64 hash = key.Hash();
     std::shared_ptr<const VertexInputState> state = vertex_input_cache.Find(key, hash);
     if (!state) {

@@ -554,6 +554,9 @@ void QueryCacheBase<Traits>::AddPayloadSync(DAddr address, u64 value, u64 size) 
 
 template <typename Traits>
 void QueryCacheBase<Traits>::UnregisterPending() {
+    if (impl->pending_unregister.empty()) {
+        return;
+    }
     const auto gen_caching_indexing = [](VAddr cur_addr) {
         return std::make_pair<u64, u32>(cur_addr >> Core::DEVICE_PAGEBITS,
                                         static_cast<u32>(cur_addr & Core::DEVICE_PAGEMASK));
@@ -562,9 +565,7 @@ void QueryCacheBase<Traits>::UnregisterPending() {
     // builds new ones: the queries leave the cache under its lock, then each streamer frees its
     // batch under its own lock once, instead of a streamer lock per query inside the cache's.
     auto& freed = impl->unregister_scratch;
-    for (auto& ids : freed) {
-        ids.clear();
-    }
+    u32 freed_mask = 0;
     {
         std::scoped_lock lock(cache_mutex);
         for (QueryLocation loc : impl->pending_unregister) {
@@ -584,14 +585,19 @@ void QueryCacheBase<Traits>::UnregisterPending() {
                     }
                 }
             }
+            const u32 bit = 1U << streamer_id;
+            if ((freed_mask & bit) == 0) {
+                freed[streamer_id].clear();
+                freed_mask |= bit;
+            }
             freed[streamer_id].push_back(query_id);
         }
     }
     impl->pending_unregister.clear();
-    for (size_t streamer_id = 0; streamer_id < freed.size(); ++streamer_id) {
-        if (!freed[streamer_id].empty()) {
-            impl->streamers[streamer_id]->FreeMany(freed[streamer_id]);
-        }
+    while (freed_mask != 0) {
+        const size_t streamer_id = static_cast<size_t>(std::countr_zero(freed_mask));
+        freed_mask &= freed_mask - 1;
+        impl->streamers[streamer_id]->FreeMany(freed[streamer_id]);
     }
 }
 
