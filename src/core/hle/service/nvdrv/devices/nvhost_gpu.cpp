@@ -490,28 +490,34 @@ NvResult nvhost_gpu::SubmitGPFIFOImpl(IoctlSubmitGpfifo& params, Tegra::CommandL
             // Before the copy: a suspension during it must count as one after it.
             entries.snapshot_suspensions =
                 channel_state->payload->dma_pusher.suspensions.load(std::memory_order_acquire);
+            const u32 list_count = static_cast<u32>(entries.command_lists.size());
             size_t words = 0;
             for (const auto& entry : entries.command_lists) {
                 words += entry.size;
             }
             entries.submitted_words.resize(words);
-            entries.submitted_offsets.reserve(entries.command_lists.size());
+            entries.submitted_offsets.resize(list_count);
+            u32* const offsets_ptr = entries.submitted_offsets.data();
+            auto* const words_ptr = entries.submitted_words.data();
             size_t offset = 0;
-            for (u32 i = 0; i < entries.command_lists.size(); ++i) {
+            for (u32 i = 0; i < list_count; ++i) {
                 const auto& entry = entries.command_lists[i];
-                entries.submitted_offsets.push_back(static_cast<u32>(offset));
+                offsets_ptr[i] = static_cast<u32>(offset);
+                const u32 entry_words = static_cast<u32>(entry.size);
+                if (entry_words == 0) [[unlikely]] {
+                    continue;
+                }
                 // GMMU maps run on the GPU thread (GPU::MapInOrder): an entry on addresses a
                 // queued map changes would copy as zeros (Pokopia's first lists). DmaPusher::Push
                 // copies it after the map instead.
-                const u64 bytes = static_cast<u64>(entry.size) * sizeof(u32);
-                if (system.GPU().IsMapPending(entry.addr, bytes)) {
+                const u64 bytes = static_cast<u64>(entry_words) * sizeof(u32);
+                if (gpu.IsMapPending(entry.addr, bytes)) {
                     entries.deferred_entries.push_back(i);
                 } else {
                     channel_state->memory_manager->ReadBlockUnsafe(
-                        entry.addr, entries.submitted_words.data() + offset,
-                        entry.size * sizeof(u32));
+                        entry.addr, words_ptr + offset, bytes);
                 }
-                offset += entry.size;
+                offset += entry_words;
             }
         }
     }
@@ -581,31 +587,16 @@ NvResult nvhost_gpu::SubmitGPFIFOImpl(IoctlSubmitGpfifo& params, Tegra::CommandL
     if (sync_wait) {
         lock.unlock();
         auto& syncpoints = system.Host1x().GetSyncpointManager();
-        if (!syncpoints.IsReadyGuest(wait_fence.id, wait_fence.value)) {
-            struct Wake {
-                std::mutex mutex;
-                std::condition_variable cv;
-                bool done{};
-            };
-            auto wake = std::make_shared<Wake>();
-            syncpoints.RegisterGuestAction(wait_fence.id, wait_fence.value, [wake] {
-                {
-                    std::scoped_lock lk{wake->mutex};
-                    wake->done = true;
-                }
-                wake->cv.notify_all();
-            });
-            const auto deadline =
-                std::chrono::steady_clock::now() + std::chrono::milliseconds{2000};
-            std::unique_lock lk{wake->mutex};
-            while (!wake->done && system.IsPoweredOn()) {
-                const auto now = std::chrono::steady_clock::now();
-                if (now >= deadline) {
-                    break;
-                }
-                wake->cv.wait_for(
-                    lk, std::min(std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now),
-                                 std::chrono::milliseconds{50}));
+        // Wait directly on the syncpoint manager without allocating a callback/mutex per submit.
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{2};
+        while (!syncpoints.IsReadyGuest(wait_fence.id, wait_fence.value) &&
+               system.IsPoweredOn()) {
+            const auto now = std::chrono::steady_clock::now();
+            if (now >= deadline ||
+                syncpoints.WaitGuestUntil(
+                    wait_fence.id, wait_fence.value,
+                    (std::min)(deadline, now + std::chrono::milliseconds{50}))) {
+                break;
             }
         }
         static std::atomic<u32> timeouts{};

@@ -2803,17 +2803,22 @@ bool TextureCache<P>::SamplesRenderTarget(std::span<const ImageViewInOut> views)
     if (rt_active_mask == 0) {
         return false;
     }
+    const u64 bloom = rt_image_bloom;
     const bool depth_active = (rt_active_mask & (1u << NUM_RT)) != 0;
+    const u32 color_mask = rt_active_mask & ((1u << NUM_RT) - 1u);
     for (const auto& view : views) {
         if (!view.id) {
             continue;
         }
         const ImageId image_id = slot_image_views[view.id].image_id;
+        if (((bloom >> (image_id.index & 63U)) & 1ULL) == 0) [[likely]] {
+            continue;
+        }
         if (depth_active && image_id == rt_depth_image_id) {
             return true;
         }
-        for (size_t i = 0; i < NUM_RT; ++i) {
-            if ((rt_active_mask & (1u << i)) != 0 && image_id == rt_image_id[i]) {
+        for (u32 m = color_mask; m != 0; m &= m - 1) {
+            if (image_id == rt_image_id[std::countr_zero(m)]) {
                 return true;
             }
         }
@@ -3190,6 +3195,7 @@ void TextureCache<P>::UpdateRenderTargets(bool is_clear, u32 clear_layers, u32 b
     }
 
     rt_active_mask = 0;
+    rt_image_bloom = 0;
     has_a2b10g10r10_color_rt = false;
     rt_image_id = {};
     for (size_t i = 0; i < rt_image_id.size(); ++i) {
@@ -3197,6 +3203,7 @@ void TextureCache<P>::UpdateRenderTargets(bool is_clear, u32 clear_layers, u32 b
             rt_active_mask |= 1u << i;
             const auto& view_obj = slot_image_views[view];
             rt_image_id[i] = view_obj.image_id;
+            rt_image_bloom |= 1ULL << (view_obj.image_id.index & 63U);
             has_a2b10g10r10_color_rt |=
                 view_obj.format == VideoCore::Surface::PixelFormat::A2B10G10R10_UNORM;
         }
@@ -3204,6 +3211,7 @@ void TextureCache<P>::UpdateRenderTargets(bool is_clear, u32 clear_layers, u32 b
     if (depth_buffer_id) {
         rt_active_mask |= (1u << NUM_RT);
         rt_depth_image_id = slot_image_views[depth_buffer_id].image_id;
+        rt_image_bloom |= 1ULL << (rt_depth_image_id.index & 63U);
     } else {
         rt_depth_image_id = ImageId{};
     }

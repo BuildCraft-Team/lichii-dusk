@@ -109,6 +109,24 @@ void SyncpointManager::WaitGuest(u32 syncpoint_id, u32 expected_value) {
     Wait(syncpoints_guest[syncpoint_id], wait_guest_cv, wait_guest_waiters, expected_value);
 }
 
+bool SyncpointManager::WaitGuestUntil(u32 syncpoint_id, u32 expected_value,
+                                      std::chrono::steady_clock::time_point deadline) {
+    std::atomic<u32>& syncpoint = syncpoints_guest[syncpoint_id];
+    const auto pred = [&]() {
+        return syncpoint.load(std::memory_order_acquire) >= expected_value;
+    };
+    if (pred()) {
+        return true;
+    }
+    std::unique_lock lk(guard);
+    if (pred()) {
+        return true;
+    }
+    ++wait_guest_waiters;
+    SCOPE_EXIT { --wait_guest_waiters; };
+    return wait_guest_cv.wait_until(lk, deadline, pred);
+}
+
 void SyncpointManager::WaitHost(u32 syncpoint_id, u32 expected_value) {
     Wait(syncpoints_host[syncpoint_id], wait_host_cv, wait_host_waiters, expected_value);
 }

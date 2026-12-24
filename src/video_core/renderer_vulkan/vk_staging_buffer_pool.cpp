@@ -118,6 +118,7 @@ StagingBufferPool::StagingBufferPool(const Device& device_, MemoryAllocator& mem
         stream_ci.usage |= VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
     }
     stream_buffer = memory_allocator.CreateBuffer(stream_ci, MemoryUsage::Stream);
+    stream_buffer_handle = *stream_buffer;
     if (device.NamesObjects()) {
         stream_buffer.SetObjectNameEXT("Stream Buffer");
     }
@@ -149,7 +150,7 @@ bool StagingBufferPool::IsFree(u64 tick) const noexcept {
     return clock->IsFree(tick, [this](u64 real) { return scheduler.IsFree(real); });
 }
 
-StagingBufferRef StagingBufferPool::Request(size_t size, MemoryUsage usage, bool deferred) {
+StagingBufferRef StagingBufferPool::RequestSlow(size_t size, MemoryUsage usage, bool deferred) {
     const auto lock = LockSharedPool();
     if (!deferred && usage == MemoryUsage::Upload && size <= stream_ring.RegionSize()) {
         return GetStreamBuffer(size);

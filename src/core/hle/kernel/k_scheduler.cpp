@@ -132,7 +132,7 @@ void KScheduler::RescheduleCurrentCore(KernelCore& kernel) {
 
     GetCurrentThread(kernel).EnableDispatch(kernel);
 
-    if (m_state.needs_scheduling.load()) {
+    if (m_state.needs_scheduling.load(std::memory_order_acquire)) {
         // Disable interrupts, and then check again if rescheduling is needed.
         // KScopedInterruptDisable intr_disable;
 
@@ -142,7 +142,7 @@ void KScheduler::RescheduleCurrentCore(KernelCore& kernel) {
 
 void KScheduler::RescheduleCurrentCoreImpl(KernelCore& kernel) {
     // Check that scheduling is needed.
-    if (m_state.needs_scheduling.load()) [[likely]] {
+    if (m_state.needs_scheduling.load(std::memory_order_acquire)) [[likely]] {
         GetCurrentThread(kernel).DisableDispatch(kernel);
         Schedule(kernel);
         GetCurrentThread(kernel).EnableDispatch(kernel);
@@ -204,7 +204,7 @@ u64 KScheduler::UpdateHighestPriorityThread(KernelCore& kernel, KThread* highest
         }
 
         m_state.highest_priority_thread = highest_thread;
-        m_state.needs_scheduling = true;
+        m_state.needs_scheduling.store(true, std::memory_order_release);
         return (1ULL << m_core_id);
     } else {
         return 0;
@@ -218,6 +218,7 @@ u64 KScheduler::UpdateHighestPriorityThreadsImpl(KernelCore& kernel) {
     ClearSchedulerUpdateNeeded(kernel);
 
     u64 cores_needing_scheduling = 0, idle_cores = 0;
+    bool any_pinned = false;
     KThread* top_threads[Core::Hardware::NUM_CPU_CORES];
     auto& priority_queue = GetPriorityQueue(kernel);
 
@@ -231,6 +232,7 @@ u64 KScheduler::UpdateHighestPriorityThreadsImpl(KernelCore& kernel) {
                 // Check that there's a pinned thread other than the current top thread.
                 if (KThread* pinned = parent->GetPinnedThread(static_cast<s32>(core_id));
                     pinned != nullptr && pinned != top_thread) {
+                    any_pinned = true;
                     // We need to prefer threads with kernel waiters to the pinned thread.
                     if (top_thread->GetNumKernelWaiters() ==
                         0 /* && top_thread != parent->GetExceptionThread() */) {
@@ -252,8 +254,13 @@ u64 KScheduler::UpdateHighestPriorityThreadsImpl(KernelCore& kernel) {
     }
 
     // Idle cores are bad. We're going to try to migrate threads to each idle core in turn.
+    // O(1) short-circuit: when no core has >= 2 runnable threads, no unassigned threads exist,
+    // and no core had a pinned thread override, zero migrations are mathematically possible.
     // [LICHII-DUSK] Prefer migrating onto higher-indexed worker cores (5 -> 0) before Core 0 so
     // higher-priority multi-core threads do not steal Core 0 from Core-0-bound main render threads.
+    if (idle_cores != 0 &&
+        (priority_queue.GetMultiRunnableMask() != 0 || priority_queue.GetUnassignedCount() != 0 ||
+         any_pinned)) {
     while (idle_cores != 0) {
         const s32 core_id = static_cast<s32>(63 - std::countl_zero(idle_cores));
 
@@ -315,6 +322,7 @@ u64 KScheduler::UpdateHighestPriorityThreadsImpl(KernelCore& kernel) {
         }
 
         idle_cores &= ~(1ULL << core_id);
+    }
     }
 
     // HACK: any waiting dummy threads can wake up now.

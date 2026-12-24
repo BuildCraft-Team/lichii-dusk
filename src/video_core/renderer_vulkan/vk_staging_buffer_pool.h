@@ -46,7 +46,32 @@ public:
                                u32 stream_divisor = 1, bool unshared = false);
     ~StagingBufferPool();
 
-    StagingBufferRef Request(size_t size, MemoryUsage usage, bool deferred = false);
+    [[nodiscard]]
+#if defined(__clang__) || defined(__GNUC__)
+    [[gnu::always_inline]] inline
+#elif defined(_MSC_VER)
+    __forceinline
+#endif
+    StagingBufferRef Request(size_t size, MemoryUsage usage, bool deferred = false) {
+        if (!shared_pool && !deferred && usage == MemoryUsage::Upload) [[likely]] {
+            size_t offset = 0;
+            u64 epoch = 0;
+            if (stream_ring.TryAllocateFast(size, offset, epoch)) [[likely]] {
+                return StagingBufferRef{
+                    .buffer = stream_buffer_handle,
+                    .device_address = stream_buffer_address,
+                    .offset = static_cast<VkDeviceSize>(offset),
+                    .mapped_span = stream_pointer.subspan(offset, size),
+                    .usage{},
+                    .log2_level{},
+                    .index{},
+                    .stream_epoch0 = epoch,
+                    .stream_epoch1 = epoch,
+                };
+            }
+        }
+        return RequestSlow(size, usage, deferred);
+    }
     void FreeDeferred(StagingBufferRef& ref) noexcept;
 
     [[nodiscard]] VkBuffer StreamBuf() const noexcept {
@@ -108,6 +133,7 @@ private:
     using StagingBuffers = StagingBufferEntries<StagingBuffer>;
     using StagingBuffersCache = std::array<StagingBuffers, NUM_LEVELS>;
 
+    StagingBufferRef RequestSlow(size_t size, MemoryUsage usage, bool deferred = false);
     StagingBufferRef GetStreamBuffer(size_t size);
 
     /// Calls `f` with a predicate saying whether the GPU is past a stream buffer region's tick.
@@ -145,6 +171,7 @@ private:
     mutable std::mutex pool_mutex;
 
     vk::Buffer stream_buffer;
+    VkBuffer stream_buffer_handle{};
     VkDeviceAddress stream_buffer_address{};
     std::span<u8> stream_pointer;
     VkDeviceSize stream_buffer_size;

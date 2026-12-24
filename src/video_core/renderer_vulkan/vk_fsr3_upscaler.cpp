@@ -605,49 +605,6 @@ void Fsr3Upscaler::Upscale(const Inputs& in) {
     // scratch (previous nearest depth, the SPD counter and mips) always.
     const size_t p = frame_parity;
     const size_t q = p ^ 1;
-    std::vector<VkImage> clear_zero{*previous_nearest_depth.image, *spd_atomic.image,
-                                    *spd_mips.image};
-    std::vector<VkImage> clear_frame_info;
-    if (reset) {
-        clear_zero.push_back(*accumulation[p].image);
-        clear_frame_info.push_back(*frame_info.image);
-    }
-    std::vector<VkImage> initialize;
-    if (first) {
-        for (const auto* textures : {&accumulation, &luma, &luma_history, &internal_upscaled}) {
-            for (const Texture& texture : *textures) {
-                initialize.push_back(*texture.image);
-            }
-        }
-        for (const Texture* texture :
-             {&farthest_depth, &shading_change, &new_locks, &spd_mips, &farthest_depth_mip1,
-              &dilated_motion_vectors, &dilated_depth, &previous_nearest_depth,
-              &dilated_reactive_masks, &frame_info, &spd_atomic, &lanczos_lut, &default_reactive,
-               &unit_exposure, &output}) {
-            initialize.push_back(*texture->image);
-        }
-        clear_zero = initialize;
-        std::erase(clear_zero, *lanczos_lut.image);
-        std::erase(clear_zero, *frame_info.image);
-        clear_frame_info = {*frame_info.image};
-    }
-    std::erase(clear_zero, *previous_nearest_depth.image);
-    std::erase(clear_zero, *unit_exposure.image);
-    std::optional<StagingBufferRef> lut_upload;
-    if (first) {
-        // FSR's Lanczos-2 table (fsr3upscalerCreate).
-        std::array<s16, 128> weights{};
-        for (size_t i = 0; i < weights.size(); ++i) {
-            const f32 x = 2.0f * static_cast<f32>(i) / static_cast<f32>(weights.size() - 1);
-            const f32 pi_x = std::numbers::pi_v<f32> * x;
-            const f32 y = std::abs(x) < FLT_EPSILON
-                              ? 1.0f
-                              : (std::sin(pi_x) / pi_x) * (std::sin(0.5f * pi_x) / (0.5f * pi_x));
-            weights[i] = static_cast<s16>(std::round(y * 32767.0f));
-        }
-        lut_upload = staging_buffer_pool.Request(sizeof(weights), MemoryUsage::Upload);
-        std::memcpy(lut_upload->mapped_span.data(), weights.data(), sizeof(weights));
-    }
     scheduler.RequestOutsideRenderPassOperationContext();
     if (!first) [[likely]] {
         // Steady-state hot path: zero heap allocations per frame, narrowed srcStageMask (no
@@ -695,13 +652,44 @@ void Fsr3Upscaler::Upscale(const Inputs& in) {
                               VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT));
         });
     } else {
+        std::vector<VkImage> initialize;
+        for (const auto* textures : {&accumulation, &luma, &luma_history, &internal_upscaled}) {
+            for (const Texture& texture : *textures) {
+                initialize.push_back(*texture.image);
+            }
+        }
+        for (const Texture* texture :
+             {&farthest_depth, &shading_change, &new_locks, &spd_mips, &farthest_depth_mip1,
+              &dilated_motion_vectors, &dilated_depth, &previous_nearest_depth,
+              &dilated_reactive_masks, &frame_info, &spd_atomic, &lanczos_lut, &default_reactive,
+              &unit_exposure, &output}) {
+            initialize.push_back(*texture->image);
+        }
+        std::vector<VkImage> clear_zero = initialize;
+        std::erase(clear_zero, *lanczos_lut.image);
+        std::erase(clear_zero, *frame_info.image);
+        std::erase(clear_zero, *previous_nearest_depth.image);
+        std::erase(clear_zero, *unit_exposure.image);
+        std::vector<VkImage> clear_frame_info{*frame_info.image};
+        // FSR's Lanczos-2 table (fsr3upscalerCreate).
+        std::array<s16, 128> weights{};
+        for (size_t i = 0; i < weights.size(); ++i) {
+            const f32 x = 2.0f * static_cast<f32>(i) / static_cast<f32>(weights.size() - 1);
+            const f32 pi_x = std::numbers::pi_v<f32> * x;
+            const f32 y = std::abs(x) < FLT_EPSILON
+                              ? 1.0f
+                              : (std::sin(pi_x) / pi_x) * (std::sin(0.5f * pi_x) / (0.5f * pi_x));
+            weights[i] = static_cast<s16>(std::round(y * 32767.0f));
+        }
+        const StagingBufferRef lut_upload =
+            staging_buffer_pool.Request(sizeof(weights), MemoryUsage::Upload);
+        std::memcpy(lut_upload.mapped_span.data(), weights.data(), sizeof(weights));
         scheduler.Record([initialize, clear_zero, clear_frame_info,
                           nearest_depth = *previous_nearest_depth.image,
                           unit = *unit_exposure.image, first,
                           standard_depth = profile != Profile::HdrReversedDepth,
-                          lut = *lanczos_lut.image,
-                          lut_buffer = lut_upload ? lut_upload->buffer : VkBuffer{},
-                          lut_offset = lut_upload ? lut_upload->offset : 0](vk::CommandBuffer cmdbuf) {
+                          lut = *lanczos_lut.image, lut_buffer = lut_upload.buffer,
+                          lut_offset = lut_upload.offset](vk::CommandBuffer cmdbuf) {
             // The inputs come from the game's draws and dispatches; our images from the last frame.
             cmdbuf.PipelineBarrier(VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
                                    VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
