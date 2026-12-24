@@ -4275,8 +4275,8 @@ void RasterizerVulkan::ClearImpl(Maxwell& regs, u32 layer_count) {
                                   !can_defer_clear && regs.zpass_pixel_count_enable);
     UpdateViewportsState(regs);
 
-    // The guest's RT slot is not the framebuffer's attachment index: a slot with no view is left
-    // out of the attachments, so clearing the guest index would hit another slot's target.
+    // The framebuffer packs its views, but the subpass lists colour attachments by guest slot, with
+    // unused slots in between: in-pass clears name the guest slot.
     const std::optional<u32> color_attachment = framebuffer->ColorAttachment(regs.clear_surface.RT);
     if (use_color && color_attachment && framebuffer->HasAspectColorBit(regs.clear_surface.RT)) {
         const auto format = VideoCore::Surface::PixelFormatFromRenderTargetFormat(
@@ -4301,11 +4301,11 @@ void RasterizerVulkan::ClearImpl(Maxwell& regs, u32 layer_count) {
                 // per slot of the render pass key.
                 scheduler.DeferColorClear(framebuffer, regs.clear_surface.RT, clear_value);
             } else {
-                scheduler.Record([attachment_index = *color_attachment, clear_value,
+                scheduler.Record([color_slot = u32(regs.clear_surface.RT), clear_value,
                                   clear_rect](vk::CommandBuffer cmdbuf) {
                     const VkClearAttachment attachment{
                         .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
-                        .colorAttachment = attachment_index,
+                        .colorAttachment = color_slot,
                         .clearValue = clear_value,
                     };
                     cmdbuf.ClearAttachments(attachment, clear_rect);
