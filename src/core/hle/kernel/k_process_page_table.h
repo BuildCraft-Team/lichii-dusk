@@ -11,12 +11,19 @@
 
 namespace Kernel {
 
+class KProcess;
+
+void NotifyProcessRoRangeRegistered(KProcess* process, u64 addr, u64 size);
+void NotifyProcessRoRangeInvalidated(KProcess* process, u64 addr, u64 size);
+
 class KProcessPageTable {
 private:
     KPageTable m_page_table;
+    KProcess* m_owner_process{};
 
 public:
-    KProcessPageTable(KernelCore& kernel) : m_page_table(kernel) {}
+    KProcessPageTable(KernelCore& kernel, KProcess* owner_process = nullptr)
+        : m_page_table(kernel), m_owner_process(owner_process) {}
 
     Result Initialize(Svc::CreateProcessFlag as_type, bool enable_aslr, bool enable_das_merge,
                       bool from_back, KMemoryManager::Pool pool, KProcessAddress code_address,
@@ -50,12 +57,22 @@ public:
     }
 
     Result SetMemoryPermission(KProcessAddress addr, size_t size, Svc::MemoryPermission perm) {
+        NotifyProcessRoRangeInvalidated(m_owner_process, GetInteger(addr), size);
         R_RETURN(m_page_table.SetMemoryPermission(addr, size, perm));
     }
 
     Result SetProcessMemoryPermission(KProcessAddress addr, size_t size,
                                       Svc::MemoryPermission perm) {
-        R_RETURN(m_page_table.SetProcessMemoryPermission(addr, size, perm));
+        const bool is_immutable_ro = (perm == Svc::MemoryPermission::Read ||
+                                      perm == Svc::MemoryPermission::ReadExecute);
+        if (!is_immutable_ro) {
+            NotifyProcessRoRangeInvalidated(m_owner_process, GetInteger(addr), size);
+        }
+        R_TRY(m_page_table.SetProcessMemoryPermission(addr, size, perm));
+        if (is_immutable_ro) {
+            NotifyProcessRoRangeRegistered(m_owner_process, GetInteger(addr), size);
+        }
+        R_SUCCEED();
     }
 
     Result SetMemoryAttribute(KProcessAddress addr, size_t size, KMemoryAttribute mask,
@@ -93,14 +110,18 @@ public:
     }
 
     Result UnmapMemory(KProcessAddress dst_address, KProcessAddress src_address, size_t size) {
+        NotifyProcessRoRangeInvalidated(m_owner_process, GetInteger(dst_address), size);
         R_RETURN(m_page_table.UnmapMemory(dst_address, src_address, size));
     }
 
     Result MapCodeMemory(KProcessAddress dst_address, KProcessAddress src_address, size_t size) {
+        NotifyProcessRoRangeInvalidated(m_owner_process, GetInteger(dst_address), size);
         R_RETURN(m_page_table.MapCodeMemory(dst_address, src_address, size));
     }
 
     Result UnmapCodeMemory(KProcessAddress dst_address, KProcessAddress src_address, size_t size) {
+        NotifyProcessRoRangeInvalidated(m_owner_process, GetInteger(dst_address), size);
+        NotifyProcessRoRangeInvalidated(m_owner_process, GetInteger(src_address), size);
         R_RETURN(m_page_table.UnmapCodeMemory(dst_address, src_address, size));
     }
 
@@ -140,6 +161,8 @@ public:
     }
 
     Result UnmapPageGroup(KProcessAddress address, const KPageGroup& pg, KMemoryState state) {
+        NotifyProcessRoRangeInvalidated(m_owner_process, GetInteger(address),
+                                        pg.GetNumPages() * PageSize);
         R_RETURN(m_page_table.UnmapPageGroup(address, pg, state));
     }
 
@@ -159,6 +182,7 @@ public:
     }
 
     Result UnmapPages(KProcessAddress addr, size_t num_pages, KMemoryState state) {
+        NotifyProcessRoRangeInvalidated(m_owner_process, GetInteger(addr), num_pages * PageSize);
         R_RETURN(m_page_table.UnmapPages(addr, num_pages, state));
     }
 
@@ -184,6 +208,7 @@ public:
     }
 
     Result WriteDebugMemory(KProcessAddress dst_address, KProcessAddress src_address, size_t size) {
+        NotifyProcessRoRangeInvalidated(m_owner_process, GetInteger(dst_address), size);
         R_RETURN(m_page_table.WriteDebugMemory(dst_address, src_address, size));
     }
 
@@ -348,6 +373,7 @@ public:
 
     Result UnmapProcessMemory(KProcessAddress dst_address, size_t size,
                               KProcessPageTable& src_page_table, KProcessAddress src_address) {
+        NotifyProcessRoRangeInvalidated(m_owner_process, GetInteger(dst_address), size);
         R_RETURN(m_page_table.UnmapProcessMemory(dst_address, size, src_page_table.m_page_table,
                                                  src_address));
     }

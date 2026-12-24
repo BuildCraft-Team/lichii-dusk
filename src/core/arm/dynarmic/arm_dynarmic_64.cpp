@@ -97,7 +97,16 @@ DynarmicCallbacks64::DynarmicCallbacks64(ArmDynarmic64& parent, Kernel::KProcess
     : m_parent{parent}, m_memory(process->GetMemory())
     , m_process(process), m_debugger_enabled{parent.m_system.DebuggerEnabled()}
     , m_check_memory_access{m_debugger_enabled || !Settings::values.cpuopt_ignore_memory_aborts.GetValue()}
+    , m_allow_ro_const_fold{!m_debugger_enabled &&
+                            Settings::values.cpu_accuracy.GetValue() != Settings::CpuAccuracy::Paranoid}
 {}
+
+bool DynarmicCallbacks64::IsReadOnlyMemory(Dynarmic::A64::VAddr vaddr) {
+    if (!m_allow_ro_const_fold || m_process == nullptr) [[unlikely]] {
+        return false;
+    }
+    return m_process->IsReadOnlyCodeAddress(vaddr);
+}
 
 u64 DynarmicCallbacks64::MemoryRead(u64 vaddr, size_t size) {
     CheckMemoryAccess(vaddr, size, Kernel::DebugWatchpointType::Read);
@@ -464,6 +473,29 @@ void DynarmicCallbacks64::FastSvc1D(void* cb) {
 
 void DynarmicCallbacks64::CallSVC(u32 svc) {
     m_noop_yield_streak = 0;
+    if (!m_debugger_enabled && !Kernel::Nx2ThreadStats::g_enabled) [[likely]] {
+        static const bool fast_svc = [] {
+            const char* v = std::getenv("EDEN_NX2_FAST_SVC");
+            return (v == nullptr || v[0] != '0') && std::getenv("EDEN_NX2_SVC_TRACE") == nullptr;
+        }();
+        if (fast_svc) [[likely]] {
+            if (svc == 0x10) { // GetCurrentProcessorNumber
+                auto& kernel = m_parent.m_system.Kernel();
+                m_parent.m_jit->ClearExclusiveState();
+                Kernel::GetCurrentThread(kernel).SetEnteredKernel();
+                m_parent.m_jit->RegistersData()[0] =
+                    static_cast<u32>(Kernel::GetCurrentCoreId(kernel));
+                return;
+            }
+            if (svc == 0x1E) { // GetSystemTick
+                auto& kernel = m_parent.m_system.Kernel();
+                m_parent.m_jit->ClearExclusiveState();
+                Kernel::GetCurrentThread(kernel).SetEnteredKernel();
+                m_parent.m_jit->RegistersData()[0] = m_parent.m_system.CoreTiming().GetClockTicks();
+                return;
+            }
+        }
+    }
     m_parent.m_svc = svc;
     m_parent.m_jit->HaltExecution(SupervisorCall);
 }

@@ -138,6 +138,16 @@ private:
 
     std::atomic<u16> m_num_running_threads{};
 
+    struct AtomicRoRange {
+        std::atomic<u64> begin{0};
+        std::atomic<u64> end{0};
+    };
+    static constexpr size_t MaxRoRanges = 32;
+    KSpinLock m_ro_ranges_write_lock{};
+    std::atomic<u32> m_ro_ranges_seq{0};
+    std::atomic<u32> m_ro_ranges_count{0};
+    std::array<AtomicRoRange, MaxRoRanges> m_ro_ranges{};
+
     bool m_is_signaled : 1 = false;
     bool m_is_initialized : 1 = false;
     bool m_is_application : 1 = false;
@@ -567,6 +577,39 @@ public:
     Core::ArmInterface* GetArmInterface(size_t core_index) const {
         return m_arm_interfaces[core_index].get();
     }
+
+    /// Lock-free query for strictly immutable non-writable code/rodata segments (.text / .rodata).
+    /// Safe to call from JIT compile threads without locks.
+    [[nodiscard]] bool IsReadOnlyCodeAddress(u64 vaddr) const noexcept {
+        for (;;) {
+            const u32 seq1 = m_ro_ranges_seq.load(std::memory_order_acquire);
+            if ((seq1 & 1U) != 0) [[unlikely]] {
+                continue;
+            }
+            const u32 count = m_ro_ranges_count.load(std::memory_order_relaxed);
+            bool found = false;
+            for (u32 i = 0; i < count; ++i) {
+                const u64 begin = m_ro_ranges[i].begin.load(std::memory_order_relaxed);
+                if (vaddr < begin) {
+                    break;
+                }
+                const u64 end = m_ro_ranges[i].end.load(std::memory_order_relaxed);
+                if (vaddr < end) {
+                    found = true;
+                    break;
+                }
+            }
+            std::atomic_thread_fence(std::memory_order_acquire);
+            const u32 seq2 = m_ro_ranges_seq.load(std::memory_order_relaxed);
+            if (seq1 == seq2) [[likely]] {
+                return found;
+            }
+        }
+    }
+
+    void RegisterReadOnlyCodeRange(u64 addr, u64 size) noexcept;
+    bool InvalidateReadOnlyCodeRange(u64 addr, u64 size) noexcept;
+    void ClearReadOnlyCodeRanges() noexcept;
 
 public:
     // Attempts to insert a watchpoint into a free slot. Returns false if none are available.

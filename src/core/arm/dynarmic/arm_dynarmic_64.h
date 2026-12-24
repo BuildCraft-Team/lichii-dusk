@@ -47,6 +47,7 @@ class DynarmicCallbacks64 : public Dynarmic::A64::UserCallbacks {
 public:
     explicit DynarmicCallbacks64(ArmDynarmic64& parent, Kernel::KProcess* process);
 
+    bool IsReadOnlyMemory(Dynarmic::A64::VAddr vaddr) override;
     u64 MemoryRead(u64 vaddr, size_t size) override;
     Dynarmic::A64::Vector MemoryRead128(u64 vaddr) override;
     std::optional<u32> MemoryReadCode(u64 vaddr) override;
@@ -100,6 +101,7 @@ public:
     bool m_plugin_hooks_looked_up{};
     const bool m_debugger_enabled{};
     const bool m_check_memory_access{};
+    const bool m_allow_ro_const_fold{};
     static constexpr u64 MinimumRunCycles = 10000U;
 };
 

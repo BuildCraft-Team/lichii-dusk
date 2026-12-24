@@ -146,6 +146,10 @@ struct Memory::Impl {
         }
 #endif
         if (current_page_table->fastmem_arena) {
+            {
+                std::scoped_lock flk{fastmem_protect_mutex};
+                ClearFastmemRoRangeLocked(GetInteger(base), size, true);
+            }
             host_buffer->Map(GetInteger(base), GetInteger(target) - DramMemoryMap::Base, size, perms, separate_heap);
         }
     }
@@ -173,6 +177,10 @@ struct Memory::Impl {
 
         write_area_generation.fetch_add(1, std::memory_order_release);
         if (current_page_table->fastmem_arena) {
+            {
+                std::scoped_lock flk{fastmem_protect_mutex};
+                ClearFastmemRoRangeLocked(GetInteger(base), size, true);
+            }
             host_buffer->Unmap(GetInteger(base), size, separate_heap);
         }
     }
@@ -209,6 +217,10 @@ struct Memory::Impl {
             switch (page_type) {
             case Common::PageType::RasterizerCachedMemory:
                 if (protect_bytes > 0) {
+                    {
+                        std::scoped_lock flk{fastmem_protect_mutex};
+                        ClearFastmemRoRangeLocked(protect_begin, protect_bytes, true);
+                    }
                     host_buffer->Protect(protect_begin, protect_bytes, perms);
                     protect_bytes = 0;
                 }
@@ -221,6 +233,10 @@ struct Memory::Impl {
         }
 
         if (protect_bytes > 0) {
+            {
+                std::scoped_lock flk{fastmem_protect_mutex};
+                ClearFastmemRoRangeLocked(protect_begin, protect_bytes, true);
+            }
             host_buffer->Protect(protect_begin, protect_bytes, perms);
         }
     }
@@ -541,6 +557,10 @@ struct Memory::Impl {
         if (current_page_table->fastmem_arena) {
             const auto perm{debug ? Common::MemoryPermission{}
                                   : Common::MemoryPermission::ReadWrite};
+            {
+                std::scoped_lock flk{fastmem_protect_mutex};
+                ClearFastmemRoRangeLocked(vaddr, size, true);
+            }
             host_buffer->Protect(vaddr, size, perm);
         }
 
@@ -628,28 +648,187 @@ struct Memory::Impl {
             });
         } else
 #endif
+        const u64 first_page = vaddr >> LICHII_PAGEBITS;
+        const u64 page_end = ((vaddr + size - 1) >> LICHII_PAGEBITS) + 1;
+        const u64 num_pages = page_end - first_page;
+
         if (current_page_table->fastmem_arena) {
-            Common::MemoryPermission perm{};
-            // EDEN_NX2_NO_REACTIVE=1 drops the read traps on Switch 2 programs. Opt-in: without
-            // them a CPU read of GPU-written memory can see stale data.
-            static const bool nx2_no_reactive = [] {
-                const char* value = std::getenv("EDEN_NX2_NO_REACTIVE");
-                return value != nullptr && value[0] == '1';
+            static const bool sticky_ro_env = [] {
+                const char* value = std::getenv("EDEN_NX2_STICKY_RO");
+                return value == nullptr || value[0] != '0';
             }();
-            const bool reactive_flushing =
-                Settings::ReactiveFlushing() &&
-                !((nx2_no_reactive || SelectiveReadTrapsEnabled()) &&
-                  Settings::CurrentProgramIsSwitch2());
-            if (!reactive_flushing || !cached) {
-                perm |= Common::MemoryPermission::Read;
-            }
-            if (!cached) {
-                perm |= Common::MemoryPermission::Write;
-                host_buffer->Protect(vaddr, size, perm);
-            } else if (perm != Common::MemoryPermission{} && ReadTrapsEnabled()) {
-                ProtectCachedRegion(vaddr, size, perm);
+            const bool use_sticky_ro =
+                sticky_ro_env && SelectiveReadTrapsEnabled() && ReadTrapsEnabled();
+            if (use_sticky_ro) [[likely]] {
+                if (cached) {
+                    const bool all_host_ro = num_pages == 1
+                                                 ? IsHostRoSinglePage(first_page)
+                                                 : AllHostRoLockFree(first_page, page_end);
+                    if (!all_host_ro) {
+                        const bool has_armed =
+                            armed_read_trap_count.load(std::memory_order_acquire) != 0;
+                        std::unique_lock rlk{read_trap_mutex, std::defer_lock};
+                        if (has_armed) {
+                            rlk.lock();
+                        }
+                        std::scoped_lock flk{fastmem_protect_mutex};
+                        u64 run_begin = 0;
+                        u64 run_pages = 0;
+                        const auto flush_ro_run = [&] {
+                            if (run_pages > 0) {
+                                host_buffer->Protect(run_begin << LICHII_PAGEBITS,
+                                                     run_pages << LICHII_PAGEBITS,
+                                                     Common::MemoryPermission::Read);
+                                SetHostRoRangeLocked(run_begin, run_begin + run_pages, has_armed);
+                                run_pages = 0;
+                            }
+                        };
+                        for (u64 page = first_page; page < page_end; ++page) {
+                            const bool is_armed = has_armed && IsPageArmedUnderLock(page);
+                            if (is_armed) {
+                                flush_ro_run();
+                                continue;
+                            }
+                            const size_t l1 = static_cast<size_t>(page >> FastmemRoL1Shift);
+                            bool already_ro = false;
+                            if (l1 < FastmemRoL1Count) {
+                                if (const FastmemRoL2* const l2 =
+                                        fastmem_ro_l1[l1].load(std::memory_order_relaxed)) {
+                                    const size_t w = static_cast<size_t>((page >> 6) & 1023);
+                                    already_ro = (l2->words[w].host_ro.load(
+                                                      std::memory_order_relaxed) &
+                                                  (u64{1} << (page & 63))) != 0;
+                                }
+                            }
+                            if (already_ro) {
+                                flush_ro_run();
+                            } else {
+                                if (run_pages == 0) {
+                                    run_begin = page;
+                                }
+                                ++run_pages;
+                            }
+                        }
+                        flush_ro_run();
+                    }
+                } else {
+                    const bool skip_uncache =
+                        num_pages == 1 ? CanSkipUncacheStickyRoSinglePage(first_page)
+                                       : AllStickyUnarmedRoLockFree(first_page, page_end);
+                    if (!skip_uncache) {
+                        const bool has_armed =
+                            armed_read_trap_count.load(std::memory_order_acquire) != 0;
+                        std::unique_lock rlk{read_trap_mutex, std::defer_lock};
+                        if (has_armed) {
+                            rlk.lock();
+                        }
+                        std::scoped_lock flk{fastmem_protect_mutex};
+                        u64 run_begin = 0;
+                        u64 run_pages = 0;
+                        const auto flush_rw_run = [&] {
+                            if (run_pages > 0) {
+                                host_buffer->Protect(run_begin << LICHII_PAGEBITS,
+                                                     run_pages << LICHII_PAGEBITS,
+                                                     Common::MemoryPermission::ReadWrite);
+                                run_pages = 0;
+                            }
+                        };
+                        for (u64 page = first_page; page < page_end; ++page) {
+                            const size_t l1 = static_cast<size_t>(page >> FastmemRoL1Shift);
+                            const bool is_armed = has_armed && IsPageArmedUnderLock(page);
+                            bool keep_sticky_ro = false;
+                            if (l1 < FastmemRoL1Count && !is_armed) [[likely]] {
+                                FastmemRoL2* const l2 = GetOrAllocFastmemRoL2(l1);
+                                const size_t w = static_cast<size_t>((page >> 6) & 1023);
+                                const u64 bit = u64{1} << (page & 63);
+                                auto& word = l2->words[w];
+                                const u64 ro = word.host_ro.load(std::memory_order_relaxed);
+                                const u64 s1 = word.seen_1.load(std::memory_order_relaxed);
+                                if ((ro & bit) != 0 && (s1 & bit) != 0) {
+                                    if ((word.sticky_unarmed_ro.load(std::memory_order_relaxed) &
+                                         bit) == 0) {
+                                        word.sticky_unarmed_ro.fetch_or(bit,
+                                                                        std::memory_order_release);
+                                    }
+                                    keep_sticky_ro = true;
+                                } else {
+                                    // Advance 2-bit hysteresis: 00 -> 01 -> 10 (sticky after 2 uncaches)
+                                    const u64 s0 = word.seen_0.load(std::memory_order_relaxed);
+                                    if ((s1 & bit) == 0) {
+                                        if ((s0 & bit) == 0) {
+                                            word.seen_0.store(s0 | bit, std::memory_order_relaxed);
+                                        } else {
+                                            word.seen_0.store(s0 & ~bit, std::memory_order_relaxed);
+                                            word.seen_1.store(s1 | bit, std::memory_order_release);
+                                        }
+                                    }
+                                    if ((word.sticky_unarmed_ro.load(std::memory_order_relaxed) &
+                                         bit) != 0) {
+                                        word.sticky_unarmed_ro.fetch_and(~bit,
+                                                                         std::memory_order_release);
+                                    }
+                                    if ((ro & bit) != 0) {
+                                        word.host_ro.store(ro & ~bit, std::memory_order_release);
+                                    }
+                                }
+                            } else if (l1 < FastmemRoL1Count) {
+                                if (FastmemRoL2* const l2 =
+                                        fastmem_ro_l1[l1].load(std::memory_order_relaxed)) {
+                                    const size_t w = static_cast<size_t>((page >> 6) & 1023);
+                                    const u64 bit = u64{1} << (page & 63);
+                                    auto& word = l2->words[w];
+                                    if ((word.sticky_unarmed_ro.load(std::memory_order_relaxed) &
+                                         bit) != 0) {
+                                        word.sticky_unarmed_ro.fetch_and(~bit,
+                                                                         std::memory_order_release);
+                                    }
+                                    const u64 ro = word.host_ro.load(std::memory_order_relaxed);
+                                    if ((ro & bit) != 0) {
+                                        word.host_ro.store(ro & ~bit, std::memory_order_release);
+                                    }
+                                }
+                            }
+                            if (keep_sticky_ro) {
+                                flush_rw_run();
+                            } else {
+                                if (run_pages == 0) {
+                                    run_begin = page;
+                                }
+                                ++run_pages;
+                            }
+                        }
+                        flush_rw_run();
+                    }
+                }
             } else {
-                host_buffer->Protect(vaddr, size, perm);
+                Common::MemoryPermission perm{};
+                static const bool nx2_no_reactive = [] {
+                    const char* value = std::getenv("EDEN_NX2_NO_REACTIVE");
+                    return value != nullptr && value[0] == '1';
+                }();
+                const bool reactive_flushing =
+                    Settings::ReactiveFlushing() &&
+                    !((nx2_no_reactive || SelectiveReadTrapsEnabled()) &&
+                      Settings::CurrentProgramIsSwitch2());
+                if (!reactive_flushing || !cached) {
+                    perm |= Common::MemoryPermission::Read;
+                }
+                if (!cached) {
+                    perm |= Common::MemoryPermission::Write;
+                    {
+                        std::scoped_lock flk{fastmem_protect_mutex};
+                        ClearFastmemRoRangeLocked(vaddr, size, false);
+                    }
+                    host_buffer->Protect(vaddr, size, perm);
+                } else if (perm != Common::MemoryPermission{} && ReadTrapsEnabled()) {
+                    ProtectCachedRegion(vaddr, size, perm);
+                } else {
+                    {
+                        std::scoped_lock flk{fastmem_protect_mutex};
+                        ClearFastmemRoRangeLocked(vaddr, size, false);
+                    }
+                    host_buffer->Protect(vaddr, size, perm);
+                }
             }
         }
 
@@ -658,8 +837,7 @@ struct Memory::Impl {
         // granularity of CPU pages, hence why we iterate on a CPU page basis (note: GPU page size
         // is different). This assumes the specified GPU address region is contiguous as well.
 
-        const u64 num_pages = ((vaddr + size - 1) >> LICHII_PAGEBITS) - (vaddr >> LICHII_PAGEBITS) + 1;
-        current_page_table->entries.CommitRegion(vaddr >> LICHII_PAGEBITS, (vaddr >> LICHII_PAGEBITS) + num_pages);
+        current_page_table->entries.CommitRegion(first_page, page_end);
         for (u64 i = 0; i < num_pages; ++i, vaddr += LICHII_PAGESIZE) {
             auto& entry = current_page_table->entries.GetUnchecked(vaddr >> LICHII_PAGEBITS);
             const Common::PageType page_type = entry.Type();
@@ -957,7 +1135,10 @@ struct Memory::Impl {
             armed_read_trap_count.fetch_add(added_pages, std::memory_order_release);
             // Reads that hit a cached read area must not skip the flush of a new trap.
             read_trap_generation.fetch_add(1, std::memory_order_release);
+            std::scoped_lock flk{fastmem_protect_mutex};
             for (const auto& [begin, end] : armed_read_trap_protect_runs) {
+                ClearFastmemRoRangeLocked(begin << LICHII_PAGEBITS, (end - begin) << LICHII_PAGEBITS,
+                                          false);
                 host_buffer->Protect(begin << LICHII_PAGEBITS, (end - begin) << LICHII_PAGEBITS,
                                      Common::MemoryPermission{});
             }
@@ -1098,8 +1279,12 @@ struct Memory::Impl {
             const u64 b = (std::max)(it->first, page_begin);
             const u64 e = (std::min)(it->second, page_end);
             // Still cached (this read came through the rasterizer path): writes stay trapped.
-            host_buffer->Protect(b << LICHII_PAGEBITS, (e - b) << LICHII_PAGEBITS,
-                                 Common::MemoryPermission::Read);
+            {
+                std::scoped_lock flk{fastmem_protect_mutex};
+                host_buffer->Protect(b << LICHII_PAGEBITS, (e - b) << LICHII_PAGEBITS,
+                                     Common::MemoryPermission::Read);
+                SetHostRoRangeLocked(b, e, false);
+            }
             removed_pages += static_cast<size_t>(e - b);
             if (it->first < page_begin && it->second > page_end) {
                 const u64 tail_end = it->second;
@@ -1728,10 +1913,202 @@ struct Memory::Impl {
     std::mutex sw_trap_alloc_mutex;
     std::atomic<u64> write_area_generation{};
     std::atomic<u64> map_generation{1};
+    bool IsPageArmedUnderLock(u64 page) const noexcept {
+        const auto it = std::lower_bound(
+            armed_read_traps.begin(), armed_read_traps.end(), page,
+            [](const std::pair<u64, u64>& iv, u64 p) { return iv.second <= p; });
+        return it != armed_read_traps.end() && it->first <= page;
+    }
+
+    static constexpr size_t FastmemRoL1Shift = 16; // 65,536 pages = 256 MiB per L2 block
+    static constexpr size_t FastmemRoL1Count = 2048; // 512 GiB (covers 39-bit Switch VA space)
+    struct FastmemRoL2 {
+        struct Word {
+            std::atomic<u64> sticky_unarmed_ro{}; // Invariant: subset of (host_ro & seen_1 & ~armed)
+            std::atomic<u64> host_ro{};
+            std::atomic<u64> seen_0{};
+            std::atomic<u64> seen_1{};
+        };
+        std::array<Word, 1024> words{};
+    };
+
+    FastmemRoL2* GetOrAllocFastmemRoL2(size_t l1) {
+        if (FastmemRoL2* l2 = fastmem_ro_l1[l1].load(std::memory_order_acquire)) {
+            return l2;
+        }
+        std::scoped_lock lk{fastmem_ro_alloc_mutex};
+        if (FastmemRoL2* l2 = fastmem_ro_l1[l1].load(std::memory_order_relaxed)) {
+            return l2;
+        }
+        fastmem_ro_l2_storage.push_back(std::make_unique<FastmemRoL2>());
+        FastmemRoL2* l2 = fastmem_ro_l2_storage.back().get();
+        fastmem_ro_l1[l1].store(l2, std::memory_order_release);
+        return l2;
+    }
+
+    void ClearFastmemRoRangeLocked(u64 vaddr, u64 size, bool clear_seen) {
+        if (size == 0) {
+            return;
+        }
+        u64 page = vaddr >> LICHII_PAGEBITS;
+        const u64 page_end = ((vaddr + size - 1) >> LICHII_PAGEBITS) + 1;
+        while (page < page_end) {
+            const size_t l1 = static_cast<size_t>(page >> FastmemRoL1Shift);
+            if (l1 >= FastmemRoL1Count) [[unlikely]] {
+                break;
+            }
+            FastmemRoL2* const l2 = fastmem_ro_l1[l1].load(std::memory_order_relaxed);
+            if (!l2) {
+                page = (static_cast<u64>(l1) + 1) << FastmemRoL1Shift;
+                continue;
+            }
+            const size_t w = static_cast<size_t>((page >> 6) & 1023);
+            const u64 bit_start = page & 63;
+            const u64 bit_count = (std::min<u64>)(64 - bit_start, page_end - page);
+            const u64 mask =
+                bit_count == 64 ? ~u64{0} : (((u64{1} << bit_count) - 1) << bit_start);
+            auto& word = l2->words[w];
+            if ((word.sticky_unarmed_ro.load(std::memory_order_relaxed) & mask) != 0) {
+                word.sticky_unarmed_ro.fetch_and(~mask, std::memory_order_release);
+            }
+            const u64 cur_ro = word.host_ro.load(std::memory_order_relaxed);
+            if ((cur_ro & mask) != 0) {
+                word.host_ro.store(cur_ro & ~mask, std::memory_order_release);
+            }
+            if (clear_seen) {
+                const u64 s0 = word.seen_0.load(std::memory_order_relaxed);
+                if ((s0 & mask) != 0) {
+                    word.seen_0.store(s0 & ~mask, std::memory_order_relaxed);
+                }
+                const u64 s1 = word.seen_1.load(std::memory_order_relaxed);
+                if ((s1 & mask) != 0) {
+                    word.seen_1.store(s1 & ~mask, std::memory_order_release);
+                }
+            }
+            page += bit_count;
+        }
+    }
+
+    void SetHostRoRangeLocked(u64 first_page, u64 page_end, bool has_armed_lock) {
+        u64 page = first_page;
+        while (page < page_end) {
+            const size_t l1 = static_cast<size_t>(page >> FastmemRoL1Shift);
+            if (l1 >= FastmemRoL1Count) [[unlikely]] {
+                break;
+            }
+            FastmemRoL2* const l2 = GetOrAllocFastmemRoL2(l1);
+            const size_t w = static_cast<size_t>((page >> 6) & 1023);
+            const u64 bit_start = page & 63;
+            const u64 bit_count = (std::min<u64>)(64 - bit_start, page_end - page);
+            const u64 mask =
+                bit_count == 64 ? ~u64{0} : (((u64{1} << bit_count) - 1) << bit_start);
+            auto& word = l2->words[w];
+            const u64 cur = word.host_ro.load(std::memory_order_relaxed);
+            word.host_ro.store(cur | mask, std::memory_order_release);
+            const u64 s1 = word.seen_1.load(std::memory_order_relaxed);
+            u64 new_sticky_bits = mask & s1;
+            if (new_sticky_bits != 0 && has_armed_lock) {
+                for (u64 i = 0; i < bit_count; ++i) {
+                    const u64 b = u64{1} << (bit_start + i);
+                    if ((new_sticky_bits & b) != 0 && IsPageArmedUnderLock(page + i)) {
+                        new_sticky_bits &= ~b;
+                    }
+                }
+            }
+            if (new_sticky_bits != 0) {
+                if ((word.sticky_unarmed_ro.load(std::memory_order_relaxed) & new_sticky_bits) !=
+                    new_sticky_bits) {
+                    word.sticky_unarmed_ro.fetch_or(new_sticky_bits, std::memory_order_release);
+                }
+            }
+            page += bit_count;
+        }
+    }
+
+    bool IsHostRoSinglePage(u64 page) const noexcept {
+        const size_t l1 = static_cast<size_t>(page >> FastmemRoL1Shift);
+        if (l1 >= FastmemRoL1Count) [[unlikely]] {
+            return false;
+        }
+        const FastmemRoL2* const l2 = fastmem_ro_l1[l1].load(std::memory_order_acquire);
+        if (!l2) [[unlikely]] {
+            return false;
+        }
+        const size_t w = static_cast<size_t>((page >> 6) & 1023);
+        return (l2->words[w].host_ro.load(std::memory_order_acquire) & (u64{1} << (page & 63))) !=
+               0;
+    }
+
+    bool CanSkipUncacheStickyRoSinglePage(u64 page) const noexcept {
+        const size_t l1 = static_cast<size_t>(page >> FastmemRoL1Shift);
+        if (l1 >= FastmemRoL1Count) [[unlikely]] {
+            return false;
+        }
+        const FastmemRoL2* const ro_l2 = fastmem_ro_l1[l1].load(std::memory_order_acquire);
+        if (!ro_l2) [[unlikely]] {
+            return false;
+        }
+        const size_t w = static_cast<size_t>((page >> 6) & 1023);
+        return (ro_l2->words[w].sticky_unarmed_ro.load(std::memory_order_acquire) &
+                (u64{1} << (page & 63))) != 0;
+    }
+
+    bool AllHostRoLockFree(u64 first_page, u64 page_end) const noexcept {
+        u64 page = first_page;
+        while (page < page_end) {
+            const size_t l1 = static_cast<size_t>(page >> FastmemRoL1Shift);
+            if (l1 >= FastmemRoL1Count) [[unlikely]] {
+                return false;
+            }
+            const FastmemRoL2* const l2 = fastmem_ro_l1[l1].load(std::memory_order_acquire);
+            if (!l2) {
+                return false;
+            }
+            const size_t w = static_cast<size_t>((page >> 6) & 1023);
+            const u64 bit_start = page & 63;
+            const u64 bit_count = (std::min<u64>)(64 - bit_start, page_end - page);
+            const u64 mask =
+                bit_count == 64 ? ~u64{0} : (((u64{1} << bit_count) - 1) << bit_start);
+            if ((l2->words[w].host_ro.load(std::memory_order_acquire) & mask) != mask) {
+                return false;
+            }
+            page += bit_count;
+        }
+        return true;
+    }
+
+    bool AllStickyUnarmedRoLockFree(u64 first_page, u64 page_end) const noexcept {
+        u64 page = first_page;
+        while (page < page_end) {
+            const size_t l1 = static_cast<size_t>(page >> FastmemRoL1Shift);
+            if (l1 >= FastmemRoL1Count) [[unlikely]] {
+                return false;
+            }
+            const FastmemRoL2* const l2 = fastmem_ro_l1[l1].load(std::memory_order_acquire);
+            if (!l2) {
+                return false;
+            }
+            const size_t w = static_cast<size_t>((page >> 6) & 1023);
+            const u64 bit_start = page & 63;
+            const u64 bit_count = (std::min<u64>)(64 - bit_start, page_end - page);
+            const u64 mask =
+                bit_count == 64 ? ~u64{0} : (((u64{1} << bit_count) - 1) << bit_start);
+            if ((l2->words[w].sticky_unarmed_ro.load(std::memory_order_acquire) & mask) != mask) {
+                return false;
+            }
+            page += bit_count;
+        }
+        return true;
+    }
+
     std::vector<std::pair<u64, u64>> armed_read_traps;
     std::vector<std::pair<u64, u64>> armed_read_trap_protect_runs;
     std::atomic<size_t> armed_read_trap_count{};
     mutable std::mutex read_trap_mutex;
+    std::array<std::atomic<FastmemRoL2*>, FastmemRoL1Count> fastmem_ro_l1{};
+    std::vector<std::unique_ptr<FastmemRoL2>> fastmem_ro_l2_storage;
+    std::mutex fastmem_ro_alloc_mutex;
+    std::mutex fastmem_protect_mutex;
     std::span<Core::GPUDirtyMemoryManager> gpu_dirty_managers;
     std::mutex sys_core_guard;
 #ifdef __ANDROID__
