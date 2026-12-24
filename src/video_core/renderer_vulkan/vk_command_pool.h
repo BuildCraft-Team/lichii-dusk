@@ -5,7 +5,6 @@
 #include <cstddef>
 #include <vector>
 
-#include "video_core/renderer_vulkan/vk_resource_pool.h"
 #include "video_core/vulkan_common/vulkan_wrapper.h"
 
 namespace Vulkan {
@@ -13,20 +12,24 @@ namespace Vulkan {
 class Device;
 class MasterSemaphore;
 
-class CommandPool final : public ResourcePool {
+class CommandPool final {
 public:
     explicit CommandPool(MasterSemaphore& master_semaphore_, const Device& device_);
-    ~CommandPool() override;
-
-    void Allocate(size_t begin, size_t end) override;
+    ~CommandPool();
 
     VkCommandBuffer Commit();
 
 private:
     struct Pool;
 
+    void AllocatePool();
+
+    MasterSemaphore& master_semaphore;
     const Device& device;
+    PFN_vkResetCommandPool reset_command_pool{};
     std::vector<Pool> pools;
+    size_t current_pool_index{};
+    size_t next_cmdbuf_index{};
 };
 
 } // namespace Vulkan

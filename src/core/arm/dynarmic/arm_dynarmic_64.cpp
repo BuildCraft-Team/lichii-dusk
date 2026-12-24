@@ -777,6 +777,9 @@ void ArmDynarmic64::MakeJit(Common::PageTable* page_table, std::size_t address_s
         if (Settings::values.cpuopt_unsafe_inaccurate_nan) {
             config.optimizations |= Dynarmic::OptimizationFlag::Unsafe_InaccurateNaN;
         }
+        if (Settings::values.cpuopt_unsafe_ignore_standard_fpcr) {
+            config.optimizations |= Dynarmic::OptimizationFlag::Unsafe_IgnoreStandardFPCRValue;
+        }
         if (Settings::values.cpuopt_unsafe_fastmem_check) {
             config.fastmem_address_space_bits = 64;
         }
@@ -785,12 +788,43 @@ void ArmDynarmic64::MakeJit(Common::PageTable* page_table, std::size_t address_s
         }
         break;
     // Safe optimisations
-    case Settings::CpuAccuracy::Auto:
+    case Settings::CpuAccuracy::Auto: {
         config.unsafe_optimizations = true;
         config.optimizations |= Dynarmic::OptimizationFlag::Unsafe_UnfuseFMA;
         config.fastmem_address_space_bits = 64;
         config.optimizations |= Dynarmic::OptimizationFlag::Unsafe_IgnoreGlobalMonitor;
+        // Batch 15: IR-PGO on The Duskbloods (90.5B profiled hits) showed >2.5B JIT exits into
+        // slow C++ FP fallbacks (EmitRSqrtEstimate<32>, EmitRecipEstimate<32>, NaNHandler<32>,
+        // FP::FPProcessException) because Auto left ReducedErrorFP / InaccurateNaN /
+        // IgnoreStandardFPCRValue off even when the cpuopt_unsafe_* settings are enabled.
+        // Enabling them emits 1-cycle AVX/AVX-512/FMA3 host ops directly in the JIT.
+        static const bool dusk_fast_fp = [] {
+            const char* v = std::getenv("EDEN_NX2_DUSK_FAST_FP");
+            return v == nullptr || v[0] != '0';
+        }();
+        const u64 program_id = m_cb->m_process ? m_cb->m_process->GetProgramId()
+                                               : m_system.GetApplicationProcessProgramID();
+        if (dusk_fast_fp && program_id == 0x0400D1D02399A000ULL) {
+            if (Settings::values.cpuopt_unsafe_reduce_fp_error) {
+                config.optimizations |= Dynarmic::OptimizationFlag::Unsafe_ReducedErrorFP;
+            }
+            if (Settings::values.cpuopt_unsafe_inaccurate_nan) {
+                config.optimizations |= Dynarmic::OptimizationFlag::Unsafe_InaccurateNaN;
+            }
+            if (Settings::values.cpuopt_unsafe_ignore_standard_fpcr) {
+                config.optimizations |= Dynarmic::OptimizationFlag::Unsafe_IgnoreStandardFPCRValue;
+            }
+            if (m_core_index == 0) {
+                LOG_INFO(Core_ARM,
+                         "Batch 15 Duskbloods Fast FP active on Auto "
+                         "(ReducedErrorFP={}, InaccurateNaN={}, IgnoreStandardFPCR={})",
+                         Settings::values.cpuopt_unsafe_reduce_fp_error.GetValue(),
+                         Settings::values.cpuopt_unsafe_inaccurate_nan.GetValue(),
+                         Settings::values.cpuopt_unsafe_ignore_standard_fpcr.GetValue());
+            }
+        }
         break;
+    }
     // Paranoia mode for debugging optimizations
     case Settings::CpuAccuracy::Paranoid:
         config.unsafe_optimizations = false;

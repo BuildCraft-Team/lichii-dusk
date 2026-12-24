@@ -346,6 +346,34 @@ inline size_t SmallTlbIndex(u64 small_page) noexcept {
     return static_cast<size_t>((small_page * TlbFibMul) >> 54);
 }
 
+// Batch 15: L1 + 64-entry direct-mapped thread-local caches for MaxContinuousRange (~372M calls)
+// and GetMemoryLayoutSize (~326M calls) keyed by (owner_id, map_serial), eliminating
+// CurrentSnapshot() + std::upper_bound binary searches on steady-state GPU memory bindings.
+struct RunCacheEntry {
+    u64 owner_id{};
+    u64 serial{};
+    GPUVAddr begin{};
+    GPUVAddr end{};
+};
+
+struct KindCacheEntry {
+    u64 owner_id{};
+    u64 serial{};
+    s64 begin{};
+    s64 end{};
+    bool valid{};
+};
+
+constexpr size_t RangeCacheEntries = 64;
+thread_local RunCacheEntry g_last_run{};
+thread_local std::array<RunCacheEntry, RangeCacheEntries> g_run_cache{};
+thread_local KindCacheEntry g_last_kind{};
+thread_local std::array<KindCacheEntry, RangeCacheEntries> g_kind_cache{};
+
+inline size_t RangeCacheIndex(u64 addr) noexcept {
+    return static_cast<size_t>(((addr >> 20) * TlbFibMul) >> 58);
+}
+
 } // Anonymous namespace
 
 std::optional<DAddr> MemoryManager::GpuToCpuAddress(GPUVAddr gpu_addr) const {
@@ -1084,12 +1112,33 @@ size_t MemoryManager::MaxContinuousRange(GPUVAddr gpu_addr, size_t size) const {
     // Ocarina's Kokiri village: answer from the runs kept at map time instead of walking pages.
     size_t result = 0;
     if (IsWithinGPUAddressRange(gpu_addr) && size <= address_space_size - gpu_addr) {
-        const auto& runs = CurrentSnapshot().runs;
-        const auto it = std::upper_bound(
-            runs.begin(), runs.end(), gpu_addr,
-            [](GPUVAddr address, const MappingSnapshot::Run& run) { return address < run.begin; });
-        if (it != runs.begin() && gpu_addr < std::prev(it)->end) {
-            result = (std::min<size_t>)(size, std::prev(it)->end - gpu_addr);
+        const u64 owner_id = unique_identifier + 1;
+        const u64 serial = map_serial.load(std::memory_order_acquire);
+        if (g_last_run.owner_id == owner_id && g_last_run.serial == serial &&
+            gpu_addr >= g_last_run.begin && gpu_addr < g_last_run.end) [[likely]] {
+            result = (std::min<size_t>)(size, g_last_run.end - gpu_addr);
+        } else {
+            RunCacheEntry& slot = g_run_cache[RangeCacheIndex(gpu_addr)];
+            if (slot.owner_id == owner_id && slot.serial == serial && gpu_addr >= slot.begin &&
+                gpu_addr < slot.end) [[likely]] {
+                g_last_run = slot;
+                result = (std::min<size_t>)(size, slot.end - gpu_addr);
+            } else {
+                const auto& runs = CurrentSnapshot().runs;
+                const auto it = std::upper_bound(
+                    runs.begin(), runs.end(), gpu_addr,
+                    [](GPUVAddr address, const MappingSnapshot::Run& run) {
+                        return address < run.begin;
+                    });
+                if (it != runs.begin() && gpu_addr < std::prev(it)->end) {
+                    const auto& run = *std::prev(it);
+                    result = (std::min<size_t>)(size, run.end - gpu_addr);
+                    if (map_serial.load(std::memory_order_acquire) == serial) [[likely]] {
+                        slot = RunCacheEntry{owner_id, serial, run.begin, run.end};
+                        g_last_run = slot;
+                    }
+                }
+            }
         }
     }
     if (VideoCommon::Nx2Perf::Verify()) {
@@ -1238,13 +1287,38 @@ size_t MemoryManager::GetMemoryLayoutSize(GPUVAddr gpu_addr,
     // RangeMap::GetContinuousSizeFrom on the snapshot's copy of the kind map, without its lock.
     size_t result = 0;
     const s64 address = static_cast<s64>(gpu_addr);
-    const auto& kinds = CurrentSnapshot().kinds;
-    auto it = std::upper_bound(kinds.begin(), kinds.end(), address,
-                               [](s64 key, const auto& range) { return key < range.first; });
-    if (address >= 0 && it != kinds.begin() && std::prev(it)->second != PTEKind::INVALID) {
-        result = it == kinds.end()
-                     ? static_cast<size_t>((std::numeric_limits<s64>::max)() - address)
-                     : static_cast<size_t>(it->first - address);
+    if (address >= 0) [[likely]] {
+        const u64 owner_id = unique_identifier + 1;
+        const u64 serial = map_serial.load(std::memory_order_acquire);
+        if (g_last_kind.owner_id == owner_id && g_last_kind.serial == serial &&
+            address >= g_last_kind.begin && address < g_last_kind.end) [[likely]] {
+            result = g_last_kind.valid ? static_cast<size_t>(g_last_kind.end - address) : 0;
+        } else {
+            KindCacheEntry& slot = g_kind_cache[RangeCacheIndex(gpu_addr)];
+            if (slot.owner_id == owner_id && slot.serial == serial && address >= slot.begin &&
+                address < slot.end) [[likely]] {
+                g_last_kind = slot;
+                result = slot.valid ? static_cast<size_t>(slot.end - address) : 0;
+            } else {
+                const auto& kinds = CurrentSnapshot().kinds;
+                auto it = std::upper_bound(
+                    kinds.begin(), kinds.end(), address,
+                    [](s64 key, const auto& range) { return key < range.first; });
+                if (it != kinds.begin()) {
+                    const auto prev = std::prev(it);
+                    const s64 seg_end =
+                        it == kinds.end() ? (std::numeric_limits<s64>::max)() : it->first;
+                    const bool valid = prev->second != PTEKind::INVALID;
+                    if (valid) {
+                        result = static_cast<size_t>(seg_end - address);
+                    }
+                    if (map_serial.load(std::memory_order_acquire) == serial) [[likely]] {
+                        slot = KindCacheEntry{owner_id, serial, prev->first, seg_end, valid};
+                        g_last_kind = slot;
+                    }
+                }
+            }
+        }
     }
     if (VideoCommon::Nx2Perf::Verify()) {
         const size_t expected = GetMemoryLayoutSizeUncached(gpu_addr);
