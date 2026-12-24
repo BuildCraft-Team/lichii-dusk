@@ -167,6 +167,9 @@ struct ImageBase {
     u64 load_tick = 0;
     /// frame_tick + 1 of the first frame a render pass other than a clear wrote it, or 0.
     u64 first_written_frame = 0;
+    /// Last MarkModification frame tick and steady-clock timestamp (EDEN_NX2_READBACK_STATS=1).
+    u64 modified_frame_tick = 0;
+    u64 modified_time_ns = 0;
     bool xenoblade_gob_view = false;
     /// Levels whose every layer a shader last wrote through a storage view. Any other GPU write
     /// (render pass, clear, copy, alias copy) and an upload from guest memory clear them.
@@ -255,6 +258,32 @@ void NoteStorageWrite(ImageBase& image, u32 levels_before, const SubresourceRang
                                                      bool small_readbacks) noexcept {
     return small_readbacks && image.guest_size_bytes <= 0x1000 &&
            (image.modification_tick != download_tick || image.load_tick >= download_tick);
+}
+
+/// Whether a GPU-written image left unflushed elsewhere on a disarmed 4 KiB page keeps the page's
+/// read trap armed: any small (<= 4 KiB) non-sparse GPU-modified image on Switch 2, even before
+/// its first CPU read sets `forced_flushed`. Reading slot 0 of a newly allocated 4-slot exposure
+/// ring otherwise disarms the shared page and leaves slots 1-3 untrapped, never setting
+/// `forced_flushed`, never queuing async downloads, and permanently reading stale pool bytes until
+/// the ring is replaced.
+[[nodiscard]] inline bool KeepsSharedPageReadTrap(const ImageBase& image,
+                                                  bool small_readbacks) noexcept {
+    return small_readbacks && True(image.flags & ImageFlagBits::GpuModified) &&
+           False(image.flags & ImageFlagBits::Sparse) && image.guest_size_bytes <= 0x1000;
+}
+
+/// Whether a GPU write to `image` should ensure its read trap is armed. Beyond the first write
+/// since a flush (`newly_modified`), small (<= 4 KiB) Switch 2 images also check the tracker so an
+/// already-GpuModified slot whose shared page was disarmed cannot stay permanently untrapped
+/// (ReadTrapTracker deduplicates already-armed pages).
+[[nodiscard]] inline bool ShouldRearmOnModification(const ImageBase& image, bool newly_modified,
+                                                    bool small_readbacks,
+                                                    bool trap_nodedup) noexcept {
+    if (True(image.flags & ImageFlagBits::Sparse)) {
+        return false;
+    }
+    return newly_modified || (small_readbacks && image.guest_size_bytes <= 0x1000) ||
+           (trap_nodedup && image.guest_size_bytes <= 0x10000);
 }
 
 /// Sets an image's modification tick and raises its aliases' newest_alias_tick to it.

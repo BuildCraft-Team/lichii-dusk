@@ -379,6 +379,7 @@ void LogPerfSummary(Scheduler& scheduler, const VideoCore::DlssStatus& dlss, u64
                  ? static_cast<double>(readback_wait_ns) / 1e6 / static_cast<double>(readback_waits)
                  : 0.0,
              readback_timeouts, readback_fallbacks);
+    Perf::FlushReadbackStats(std::chrono::duration<double>(now - start).count());
     intervals.clear();
     generated_frames = 0;
     dlss_evaluations = dlss.evaluations;

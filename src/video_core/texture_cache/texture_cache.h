@@ -3090,13 +3090,32 @@ std::optional<VideoCore::RasterizerDownloadArea> TextureCache<P>::GetFlushArea(D
                                                                                bool* pending_left) {
     VideoCommon::GpuSplit::RenderOwned("TextureCache::GetFlushArea");
     std::optional<VideoCore::RasterizerDownloadArea> area{};
+    const bool small_readbacks = SmallReadbacks();
+    const bool readback_stats = Nx2Perf::ReadbackStats();
+    bool saw_small_clean = false;
     ForEachImageInRegion(cpu_addr, size, [&](ImageId, ImageBase& image) {
         if (False(image.flags & ImageFlagBits::GpuModified)) {
+            if (readback_stats && image.guest_size_bytes <= 0x1000) {
+                saw_small_clean = true;
+            }
             return;
         }
         // With EDEN_NX2_READBACK_WAIT, ReadbackLanding counted it, once per read.
         if (!Nx2Perf::ReadbackWait() && AwaitsReadbackLanding(image)) {
             NoteReadBeforeLanding(cpu_addr, size, image);
+        }
+        if (readback_stats && image.guest_size_bytes <= 0x1000) {
+            Nx2Perf::g_rb_cpu_reads_hit.fetch_add(1, std::memory_order_relaxed);
+            if (image.modified_time_ns != 0) {
+                const u64 now_ns = Nx2Perf::ReadbackNowNs();
+                const u64 age_us = now_ns > image.modified_time_ns
+                                       ? (now_ns - image.modified_time_ns) / 1000
+                                       : 0;
+                const u64 age_frames =
+                    frame_tick >= image.modified_frame_tick ? frame_tick - image.modified_frame_tick
+                                                            : 0;
+                Nx2Perf::NoteReadbackAge(age_frames, age_us);
+            }
         }
         if (!area) {
             area.emplace();
@@ -3106,7 +3125,6 @@ std::optional<VideoCore::RasterizerDownloadArea> TextureCache<P>::GetFlushArea(D
         }
         area->start_address = (std::min)(area->start_address, image.cpu_addr);
         area->end_address = (std::max)(area->end_address, image.cpu_addr_end);
-        const bool small_readbacks = SmallReadbacks();
         for (auto image_view_id : image.image_view_ids) {
             auto& image_view = slot_image_views[image_view_id];
             image_view.flags |= ImageViewFlagBits::PreemtiveDownload;
@@ -3114,6 +3132,9 @@ std::optional<VideoCore::RasterizerDownloadArea> TextureCache<P>::GetFlushArea(D
         area->preemtive &= !CpuReadDownloads(image, small_readbacks);
         image.info.forced_flushed = true;
     });
+    if (readback_stats && saw_small_clean && !area) {
+        Nx2Perf::g_rb_cpu_reads_clean.fetch_add(1, std::memory_order_relaxed);
+    }
     // Write-backs still on the GPU: DownloadMemory lands them.
     for (const AsyncOverlapDownload& download : async_overlap_downloads) {
         if (download.cancelled || download.cpu_addr + download.size <= cpu_addr ||
@@ -3143,12 +3164,22 @@ std::optional<VideoCore::RasterizerDownloadArea> TextureCache<P>::GetFlushArea(D
         const DAddr page_begin = Common::AlignDown(cpu_addr, Core::DEVICE_PAGESIZE);
         const DAddr page_end = Common::AlignUp(cpu_addr + size, Core::DEVICE_PAGESIZE);
         ForgetReadTraps(page_begin, page_end - page_begin);
-        const DAddr flushed_begin = area ? area->start_address : cpu_addr;
-        const DAddr flushed_end = area ? area->end_address : cpu_addr + size;
+        const DAddr flushed_begin = (area && !area->preemtive) ? area->start_address : cpu_addr;
+        const DAddr flushed_end = (area && !area->preemtive) ? area->end_address : cpu_addr + size;
+        const bool keep_unflushed = Nx2Perf::KeepUnflushedSharedTrap();
         ForEachImageInRegion(page_begin, page_end - page_begin, [&](ImageId, ImageBase& image) {
+            const bool keep_trap = keep_unflushed ? KeepsSharedPageReadTrap(image, small_readbacks)
+                                                  : AwaitsReadbackLanding(image);
             if ((image.cpu_addr < flushed_end && flushed_begin < image.cpu_addr_end) ||
-                !AwaitsReadbackLanding(image) || !IsDownloadable(image)) {
+                !keep_trap || !IsDownloadable(image)) {
                 return false;
+            }
+            if (readback_stats) {
+                if (image.info.forced_flushed) {
+                    Nx2Perf::g_rb_rearms_awaiting.fetch_add(1, std::memory_order_relaxed);
+                } else {
+                    Nx2Perf::g_rb_rearms_unflushed.fetch_add(1, std::memory_order_relaxed);
+                }
             }
             if (Nx2Perf::ReadbackEarlyLog()) {
                 static std::atomic<u64> kept{};
@@ -3156,9 +3187,10 @@ std::optional<VideoCore::RasterizerDownloadArea> TextureCache<P>::GetFlushArea(D
                     n < 32 || (n & 1023) == 0) {
                     LOG_INFO(HW_GPU,
                              "Read trap kept: CPU read [{:#x}, +{}) disarmed the page of "
-                             "GPU-written image {:#x} ({}x{}, {} B) (#{})",
+                             "GPU-written image {:#x} ({}x{}, {} B, forced_flushed={}) (#{})",
                              cpu_addr, size, image.cpu_addr, image.info.size.width,
-                             image.info.size.height, image.guest_size_bytes, n);
+                             image.info.size.height, image.guest_size_bytes,
+                             image.info.forced_flushed, n);
                 }
             }
             *pending_left = true;
@@ -3988,6 +4020,9 @@ void TextureCache<P>::PopAsyncFlushes() {
                 std::span<u8> download_span =
                     download_buffer.mapped_span.subspan(download_buffer.offset);
                 if (SkipStaleReadbackWriteBack(image, download_info.tick, SmallReadbacks())) {
+                    if (Nx2Perf::ReadbackStats()) {
+                        Nx2Perf::g_rb_async_skipped_stale.fetch_add(1, std::memory_order_relaxed);
+                    }
                     continue;
                 }
                 // Newer data written meanwhile stays: a write-back queued after this flush was
@@ -4002,6 +4037,20 @@ void TextureCache<P>::PopAsyncFlushes() {
                     // read then downloads nothing.
                     if (AsyncReadbackLands(image, download_info.tick, SmallReadbacks())) {
                         image.flags &= ~ImageFlagBits::GpuModified;
+                        if (Nx2Perf::ReadbackStats()) {
+                            Nx2Perf::g_rb_async_landed.fetch_add(1, std::memory_order_relaxed);
+                            if (image.modified_time_ns != 0) {
+                                const u64 now_ns = Nx2Perf::ReadbackNowNs();
+                                const u64 age_us = now_ns > image.modified_time_ns
+                                                       ? (now_ns - image.modified_time_ns) / 1000
+                                                       : 0;
+                                const u64 age_frames =
+                                    frame_tick >= image.modified_frame_tick
+                                        ? frame_tick - image.modified_frame_tick
+                                        : 0;
+                                Nx2Perf::NoteReadbackAge(age_frames, age_us);
+                            }
+                        }
                     }
                 }
             } else {
@@ -7013,8 +7062,14 @@ void TextureCache<P>::MarkModification(ImageBase& image) noexcept {
     image.flags |= ImageFlagBits::GpuModified;
     image.storage_written_levels = 0;
     SetModificationTick(slot_images, image, ++modification_tick);
-    if ((newly_modified || (TrapNoDedup() && image.guest_size_bytes <= 0x10000)) &&
-        False(image.flags & ImageFlagBits::Sparse)) {
+    if (Nx2Perf::ReadbackStats() && image.guest_size_bytes <= 0x1000) {
+        image.modified_frame_tick = frame_tick;
+        image.modified_time_ns = Nx2Perf::ReadbackNowNs();
+        Nx2Perf::g_rb_small_writes.fetch_add(1, std::memory_order_relaxed);
+    }
+    if (ShouldRearmOnModification(image, newly_modified,
+                                  SmallReadbacks() && Nx2Perf::KeepUnflushedSharedTrap(),
+                                  TrapNoDedup())) {
         ArmReadTraps(image.cpu_addr, image.guest_size_bytes);
     }
     if (image.overlapping_images.empty() ||
@@ -7204,6 +7259,9 @@ void TextureCache<P>::PrepareImage(ImageId image_id, bool is_modification, bool 
                        download.object_id == image_id;
             })) {
             uncommitted_downloads.emplace_back(PendingDownload{true, 0, image_id});
+            if (Nx2Perf::ReadbackStats()) {
+                Nx2Perf::g_rb_async_queued.fetch_add(1, std::memory_order_relaxed);
+            }
             // The fence manager skips the texture cache while this is unset
             // (MayHaveAsyncFlushWork). Without it this download waited for an unrelated one to be
             // committed, so the CPU read of the slot always came first and drained the host GPU
