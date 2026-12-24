@@ -32,6 +32,11 @@ public:
 
     virtual bool IsSignaled(KernelCore& kernel) const = 0;
 
+    /// Returns 1 if signaled, 0 if unsignaled, or -1 if checking requires the scheduler lock.
+    virtual int TryIsSignaledLockless() const noexcept {
+        return -1;
+    }
+
     std::vector<KThread*> GetWaitingThreadsForDebugging(KernelCore& kernel) const;
 
     void LinkNode(ThreadListNode* node_) {

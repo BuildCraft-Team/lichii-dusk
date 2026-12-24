@@ -18,7 +18,7 @@ KReadableEvent::KReadableEvent(KernelCore& kernel) : KSynchronizationObject{kern
 KReadableEvent::~KReadableEvent() = default;
 
 void KReadableEvent::Initialize(KernelCore& kernel, KEvent* parent) {
-    m_is_signaled = false;
+    m_is_signaled.store(false, std::memory_order_relaxed);
     m_parent = parent;
     if (m_parent != nullptr) {
         m_parent->Open(kernel);
@@ -27,7 +27,7 @@ void KReadableEvent::Initialize(KernelCore& kernel, KEvent* parent) {
 
 bool KReadableEvent::IsSignaled(KernelCore& kernel) const {
     ASSERT(KScheduler::IsSchedulerLockedByCurrentThread(kernel));
-    return m_is_signaled;
+    return m_is_signaled.load(std::memory_order_relaxed);
 }
 
 void KReadableEvent::Destroy(KernelCore& kernel) {
@@ -41,9 +41,12 @@ void KReadableEvent::Destroy(KernelCore& kernel) {
 }
 
 Result KReadableEvent::Signal(KernelCore& kernel) {
+    if (m_is_signaled.load(std::memory_order_acquire)) {
+        R_SUCCEED();
+    }
     KScopedSchedulerLock lk{kernel};
-    if (!m_is_signaled) {
-        m_is_signaled = true;
+    if (!m_is_signaled.load(std::memory_order_relaxed)) {
+        m_is_signaled.store(true, std::memory_order_release);
         this->NotifyAvailable(kernel);
     }
     R_SUCCEED();
@@ -55,11 +58,14 @@ Result KReadableEvent::Clear(KernelCore& kernel) {
 }
 
 Result KReadableEvent::Reset(KernelCore& kernel) {
+    if (!m_is_signaled.load(std::memory_order_acquire)) {
+        R_THROW(ResultInvalidState);
+    }
     KScopedSchedulerLock lk{kernel};
 
-    R_UNLESS(m_is_signaled, ResultInvalidState);
+    R_UNLESS(m_is_signaled.load(std::memory_order_relaxed), ResultInvalidState);
 
-    m_is_signaled = false;
+    m_is_signaled.store(false, std::memory_order_release);
     R_SUCCEED();
 }
 

@@ -349,16 +349,18 @@ void DynarmicCallbacks64::ExceptionRaised(u64 pc, Dynarmic::A64::Exception excep
 template <u32 PauseMode>
 void DynarmicCallbacks64::FastSvc0B(void* cb) {
     auto& self = *static_cast<DynarmicCallbacks64*>(cb);
-    u64* const regs = self.m_parent.m_jit->RegistersData();
+    u64* const regs = self.m_regs_data;
     const s64 ns = static_cast<s64>(regs[0]);
     Kernel::KThread* const cur_thread = self.m_current_thread;
     Kernel::KScheduler* const cur_sched = self.m_current_scheduler;
     if (ns <= 0 && cur_thread != nullptr && cur_sched != nullptr) [[likely]] {
         // Repeated yields are a no-op until the process schedule generation advances.
-        const auto* const process = cur_thread->GetOwnerProcess();
+        const auto* const process = self.m_process ? self.m_process : cur_thread->GetOwnerProcess();
         if (process != nullptr &&
             cur_thread->GetYieldScheduleCount() == process->GetScheduledCount()) [[likely]] {
-            cur_thread->SetEnteredKernel();
+            if (!cur_thread->HasEnteredKernel()) [[unlikely]] {
+                cur_thread->SetEnteredKernel();
+            }
 #if defined(_M_X64) || defined(__x86_64__)
             if constexpr (PauseMode == 1) {
                 _mm_pause();
@@ -405,7 +407,7 @@ void DynarmicCallbacks64::FastSvc0B(void* cb) {
 void DynarmicCallbacks64::FastSvc1A(void* cb) {
     auto& self = *static_cast<DynarmicCallbacks64*>(cb);
     self.m_noop_yield_streak = 0;
-    u64* const regs = self.m_parent.m_jit->RegistersData();
+    u64* const regs = self.m_regs_data;
     const Kernel::Handle handle = static_cast<Kernel::Handle>(regs[0]);
     const u64 addr = regs[1];
     Kernel::KThread* const cur_thread = self.m_current_thread;
@@ -414,7 +416,9 @@ void DynarmicCallbacks64::FastSvc1A(void* cb) {
         u32 fast_tag{};
         if (TryReadPlainMemoryU32(*self.m_process, addr, fast_tag) &&
             fast_tag != (handle | Kernel::Svc::HandleWaitMask)) [[likely]] {
-            cur_thread->SetEnteredKernel();
+            if (!cur_thread->HasEnteredKernel()) [[unlikely]] {
+                cur_thread->SetEnteredKernel();
+            }
             regs[0] = ResultSuccess.raw;
             return;
         }
@@ -427,7 +431,7 @@ void DynarmicCallbacks64::FastSvc1B(void* cb) {
     auto& self = *static_cast<DynarmicCallbacks64*>(cb);
     self.m_noop_yield_streak = 0;
     auto& kernel = self.m_parent.m_system.Kernel();
-    u64* const regs = self.m_parent.m_jit->RegistersData();
+    u64* const regs = self.m_regs_data;
     const u64 addr = regs[0];
     Kernel::KThread* const cur_thread = self.m_current_thread;
     Kernel::KScheduler* const cur_sched = self.m_current_scheduler;
@@ -436,7 +440,9 @@ void DynarmicCallbacks64::FastSvc1B(void* cb) {
     if (cur_thread != nullptr && cur_sched != nullptr &&
         Kernel::KConditionVariable::SignalToAddressInJit(kernel, cur_thread, cur_sched, addr,
                                                          result, needs_resched)) [[likely]] {
-        cur_thread->SetEnteredKernel();
+        if (!cur_thread->HasEnteredKernel()) [[unlikely]] {
+            cur_thread->SetEnteredKernel();
+        }
         regs[0] = result.raw;
         if (needs_resched) [[unlikely]] {
             self.m_parent.m_jit->HaltExecution(BreakLoop);
@@ -451,7 +457,7 @@ void DynarmicCallbacks64::FastSvc1D(void* cb) {
     auto& self = *static_cast<DynarmicCallbacks64*>(cb);
     self.m_noop_yield_streak = 0;
     auto& kernel = self.m_parent.m_system.Kernel();
-    u64* const regs = self.m_parent.m_jit->RegistersData();
+    u64* const regs = self.m_regs_data;
     const u64 cv_key = regs[0];
     const s32 count = static_cast<s32>(regs[1]);
     Kernel::KThread* const cur_thread = self.m_current_thread;
@@ -460,7 +466,9 @@ void DynarmicCallbacks64::FastSvc1D(void* cb) {
     if (cur_thread != nullptr && cur_sched != nullptr &&
         self.m_process->SignalConditionVariableInJit(kernel, cur_thread, cur_sched, cv_key, count,
                                                      needs_resched)) [[likely]] {
-        cur_thread->SetEnteredKernel();
+        if (!cur_thread->HasEnteredKernel()) [[unlikely]] {
+            cur_thread->SetEnteredKernel();
+        }
         regs[0] = ResultSuccess.raw;
         if (needs_resched) [[unlikely]] {
             self.m_parent.m_jit->HaltExecution(BreakLoop);
@@ -482,16 +490,21 @@ void DynarmicCallbacks64::CallSVC(u32 svc) {
             if (svc == 0x10) { // GetCurrentProcessorNumber
                 auto& kernel = m_parent.m_system.Kernel();
                 m_parent.m_jit->ClearExclusiveState();
-                Kernel::GetCurrentThread(kernel).SetEnteredKernel();
-                m_parent.m_jit->RegistersData()[0] =
-                    static_cast<u32>(Kernel::GetCurrentCoreId(kernel));
+                auto& cur = Kernel::GetCurrentThread(kernel);
+                if (!cur.HasEnteredKernel()) [[unlikely]] {
+                    cur.SetEnteredKernel();
+                }
+                m_regs_data[0] = static_cast<u32>(Kernel::GetCurrentCoreId(kernel));
                 return;
             }
             if (svc == 0x1E) { // GetSystemTick
                 auto& kernel = m_parent.m_system.Kernel();
                 m_parent.m_jit->ClearExclusiveState();
-                Kernel::GetCurrentThread(kernel).SetEnteredKernel();
-                m_parent.m_jit->RegistersData()[0] = m_parent.m_system.CoreTiming().GetClockTicks();
+                auto& cur = Kernel::GetCurrentThread(kernel);
+                if (!cur.HasEnteredKernel()) [[unlikely]] {
+                    cur.SetEnteredKernel();
+                }
+                m_regs_data[0] = m_parent.m_system.CoreTiming().GetClockTicks();
                 return;
             }
         }
@@ -666,8 +679,11 @@ void ArmDynarmic64::MakeJit(Common::PageTable* page_table, std::size_t address_s
                 }();
                 if (fast_svc && m_system.IsMulticore() &&
                     !Kernel::Nx2ThreadStats::g_enabled) {
+                    // Batch 17: Worker cores (1..5) default to 1x _mm_pause() on spin-yield
+                    // (FastSvc0B was hit >1.2B times) so spinning workers release SMT execution
+                    // units & L1/L2 to GPUBack/VulkanWorker/Core 0; Core 0 stays at 0 pause.
                     const char* pause_env = std::getenv("EDEN_NX2_DUSK_YIELD_PAUSE");
-                    u32 pause_mode = 0U;
+                    u32 pause_mode = (m_core_index == 0) ? 0U : 1U;
                     if (pause_env != nullptr) {
                         const long val = std::strtol(pause_env, nullptr, 10);
                         if (val <= 0) {
@@ -893,6 +909,7 @@ void ArmDynarmic64::MakeJit(Common::PageTable* page_table, std::size_t address_s
 #endif
     m_shared_code_cache = config.shared_code_cache;
     m_jit.emplace(config);
+    m_cb->m_regs_data = m_jit->RegistersData();
     m_jit->SetTpidrroEl0(m_cb->m_tpidrro_el0);
     m_jit->SetTpidrEl0(m_cb->m_tpidr_el0);
 }

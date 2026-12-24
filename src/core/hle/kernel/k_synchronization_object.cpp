@@ -75,11 +75,32 @@ void KSynchronizationObject::Finalize(KernelCore& kernel) {
 Result KSynchronizationObject::Wait(KernelCore& kernel, s32* out_index,
                                     KSynchronizationObject** objects, const s32 num_objects,
                                     s64 timeout) {
-    // Allocate space on stack for thread nodes.
-    std::array<ThreadListNode, Svc::ArgumentHandleCountMax> thread_nodes;
-
     // Prepare for wait.
     KThread* thread = GetCurrentThreadPointer(kernel);
+
+    // Batch 17: Lock-free fast path for already-signaled KReadableEvent(s) and timeout==0 polls.
+    // Preserves lowest-index-first Switch semantics while avoiding KScopedSchedulerLock spinlock
+    // contention across guest cores and GPU syncpoint notifications.
+    if (num_objects > 0 && !thread->IsTerminationRequested()) [[likely]] {
+        bool all_lockless = true;
+        for (s32 i = 0; i < num_objects; ++i) {
+            const int state = objects[i]->TryIsSignaledLockless();
+            if (state > 0) {
+                *out_index = i;
+                R_SUCCEED();
+            }
+            if (state < 0) {
+                all_lockless = false;
+                break;
+            }
+        }
+        if (all_lockless && timeout == 0) {
+            R_THROW(ResultTimedOut);
+        }
+    }
+
+    // Allocate space on stack for thread nodes.
+    std::array<ThreadListNode, Svc::ArgumentHandleCountMax> thread_nodes;
     KHardwareTimer* timer{};
     ThreadQueueImplForKSynchronizationObjectWait wait_queue(kernel, objects, thread_nodes.data(),
                                                             num_objects);

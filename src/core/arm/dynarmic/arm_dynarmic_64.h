@@ -94,6 +94,7 @@ public:
     Kernel::KProcess* m_process{};
     Kernel::KThread* m_current_thread{};
     Kernel::KScheduler* m_current_scheduler{};
+    u64* m_regs_data{};
     u32 m_noop_yield_streak{};
     std::shared_ptr<WindowTrace::Session> m_window_trace;
     // EDEN_NX2_PLUGIN instruction hooks of this process (null: none); looked up at the first fetch

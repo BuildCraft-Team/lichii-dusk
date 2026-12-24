@@ -5,6 +5,8 @@
 
 #pragma once
 
+#include <atomic>
+
 #include "core/hle/kernel/k_auto_object.h"
 #include "core/hle/kernel/k_synchronization_object.h"
 #include "core/hle/kernel/slab_helpers.h"
@@ -31,11 +33,14 @@ public:
     Result Signal(KernelCore& kernel);
     Result Clear(KernelCore& kernel);
     bool IsSignaled(KernelCore& kernel) const override;
+    int TryIsSignaledLockless() const noexcept override {
+        return m_is_signaled.load(std::memory_order_acquire) ? 1 : 0;
+    }
     void Destroy(KernelCore& kernel) override;
     Result Reset(KernelCore& kernel);
 
 private:
-    bool m_is_signaled{};
+    std::atomic<bool> m_is_signaled{false};
     KEvent* m_parent{};
 };
 
