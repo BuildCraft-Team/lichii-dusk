@@ -85,6 +85,26 @@ int main(int argc, char** argv) {
         self.assertEqual(self.run_probe(self.bin / "lichii", "EDEN_STREAMLINE_DIR"), "/trusted")
         self.assertEqual(self.run_probe(self.bin / "lichii", "EDEN_NX2_PLUGIN"), "unset")
 
+    def test_duskbloods_tuning_keeps_the_defaults_in_the_code(self):
+        # In-place updates keep the player's nx2_switches.txt, so these must be right in the binary:
+        # a built-in or shipped value would override the defaults in the code.
+        tuning = ("EDEN_NX2_DUSK_FRONT_SPINS", "EDEN_NX2_SHORT_BACK_SPIN", "EDEN_NX2_FENCE_FLUSH_US",
+                  "EDEN_NX2_READBACK_EAGER_SUBMIT", "EDEN_NX2_FLUSH_DRAWS",
+                  "EDEN_NX2_DUSK_YIELD_PAUSE")
+        sidecar = self.bin / "nx2_switches.txt"
+        for shipped in (False, True):
+            if shipped:
+                shutil.copy2(ROOT / "dist/nx2_switches.txt", sidecar)
+            self.assertEqual(self.run_probe(self.bin / "lichii", "EDEN_NX2_SPLIT"), "2")
+            self.assertEqual(self.run_probe(self.bin / "lichii", "EDEN_NX2_FRAMES_AHEAD"), "2")
+            for name in tuning:
+                with self.subTest(name=name, shipped=shipped):
+                    self.assertEqual(self.run_probe(self.bin / "lichii", name), "unset")
+        sidecar.write_text("".join(f"{name}=7\n" for name in tuning))
+        for name in tuning:
+            with self.subTest(name=name, player_file=True):
+                self.assertEqual(self.run_probe(self.bin / "lichii", name), "7")
+
     def test_invalid_config_base_does_not_search_cwd(self):
         cwd_config = self.root / "lichii"
         cwd_config.mkdir()
