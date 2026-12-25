@@ -122,13 +122,11 @@ constexpr std::pair<const char*, const char*> DuskBuiltinSwitches[] = {
     // (NoteStoredWrite); FRAMES_AHEAD bounds how far the game runs ahead. =1 (with
     // EDEN_NX2_SYNC_SUBMIT_LAG=N) in nx2_switches.txt brings the wait back.
     {"EDEN_NX2_SYNC_SUBMIT", "0"},
-    // Trim excessive GPU front/back busy-wait spins and batch Vulkan submissions to free physical
-    // CPU cores for saturated guest threads and keep UniformKeep / FastDeltaDraw ticks alive longer.
-    {"EDEN_NX2_DUSK_FRONT_SPINS", "64"},
-    {"EDEN_NX2_SHORT_BACK_SPIN", "1"},
-    {"EDEN_NX2_FENCE_FLUSH_US", "2000"},
-    {"EDEN_NX2_READBACK_EAGER_SUBMIT", "0"},
-    {"EDEN_NX2_FLUSH_DRAWS", "384"},
+    // Not here on purpose: DUSK_FRONT_SPINS, SHORT_BACK_SPIN, FENCE_FLUSH_US, READBACK_EAGER_SUBMIT
+    // and FLUSH_DRAWS keep the defaults in the code (16384 spins, off, 500 us, on, 128 draws), as in
+    // v4.5. v4.6.1 built in 64, on, 2000 us, off and 384, which delayed command submission and
+    // doubled read-trap re-arms in The Duskbloods (DUSK_FRONT_SPINS applies to The Duskbloods;
+    // the other four apply to every title).
 };
 
 static void LoadNx2Switches(const char* argv0) {
