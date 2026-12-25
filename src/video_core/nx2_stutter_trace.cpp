@@ -21,6 +21,7 @@
 #endif
 
 #include "common/logging.h"
+#include "common/thread.h"
 #include "video_core/nx2_profile.h"
 #include "video_core/nx2_stutter_trace.h"
 
@@ -490,10 +491,10 @@ void OnPresent() {
         }
         // jit: guest code compiled on any core during the frame, summed over the cores.
         LOG_INFO(HW_GPU, "Nx2Stutter frame={} ms={:.1f} cause={}{} other={:.1f} busy={} "
-                         "builds=gfx:{},compute:{} {}",
+                         "builds=gfx:{},compute:{} {} parked={:#x}",
                  state.frames, interval_ms, frame.cause, fields, frame.other_ms,
                  busy.empty() ? "none" : busy, graphics_builds, compute_builds,
-                 JitText(frame_jit));
+                 JitText(frame_jit), Common::ParkedProcessors());
     }
     if (interval_ms > state.detail_ms) {
         std::string longest;

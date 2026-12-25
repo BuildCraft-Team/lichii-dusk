@@ -20,6 +20,18 @@ struct LogicalProcessor {
     u32 core;
     /// Higher is faster. Equal on every processor of a CPU that is not hybrid.
     u8 efficiency_class;
+    /// Last-level cache domain (e.g. an AMD Zen CCD). Equal when shared or unknown.
+    u32 cache_domain = 0;
+};
+
+/// Which physical cores the GPU threads get.
+enum class GpuCorePlacement : u8 {
+    /// The second and third core.
+    AfterFirst,
+    /// The last two cores. Windows core parking (also in the Best Performance power mode) parks
+    /// from the last core down. With the second and third core reserved, a lightly loaded 6-core
+    /// CPU had cores 3-5 parked, which left all six guest cores on core 0's logical processors.
+    Last,
 };
 
 /// Threads that are busy most of a Switch 2 frame: six guest cores, the GPU front and back, the
@@ -59,9 +71,13 @@ struct GpuThreadPinning {
 
 /// The split GPU thread's front and back each get a whole physical performance core, so no SMT
 /// sibling shares it, and the guest cores get the remaining performance cores. Core 0 takes most
-/// interrupts, so the GPU threads get the next two. On a CPU of CoresForGpuBackCorePinning cores
-/// with SMT, only the back gets a core (the second one), and front and guest get the rest.
-[[nodiscard]] GpuThreadPinning PlanGpuThreadPinning(std::span<const LogicalProcessor> processors);
+/// interrupts, so the GPU threads never get it: `placement` picks the two they do get. Last stays
+/// within core 0's last-level cache when that has MinCoresForGpuThreadPinning cores or more. On a
+/// CPU of CoresForGpuBackCorePinning cores with SMT, only the back gets a core (the second one),
+/// and front and guest get the rest.
+[[nodiscard]] GpuThreadPinning PlanGpuThreadPinning(
+    std::span<const LogicalProcessor> processors,
+    GpuCorePlacement placement = GpuCorePlacement::AfterFirst);
 
 /// Smart 6-core (i5-12400F / 6..7 P-core) pinning plan: dedicates P1 (avoiding P0 OS interrupts)
 /// to CPUCore_0 (the serial main-thread critical path) so no SMT sibling shares its L2/ROB, while

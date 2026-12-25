@@ -8,7 +8,8 @@
 
 namespace Common {
 
-GpuThreadPinning PlanGpuThreadPinning(std::span<const LogicalProcessor> processors) {
+GpuThreadPinning PlanGpuThreadPinning(std::span<const LogicalProcessor> processors,
+                                      GpuCorePlacement placement) {
     GpuThreadPinning plan;
     if (processors.empty()) {
         return plan;
@@ -51,8 +52,23 @@ GpuThreadPinning PlanGpuThreadPinning(std::span<const LogicalProcessor> processo
     if (cores.size() < MinCoresForGpuThreadPinning) {
         return plan;
     }
-    const u32 front_core = cores[1];
-    const u32 back_core = cores[2];
+    u32 front_core = cores[1];
+    u32 back_core = cores[2];
+    if (placement == GpuCorePlacement::Last) {
+        const u32 domain =
+            std::ranges::find(processors, cores[0], &LogicalProcessor::core)->cache_domain;
+        std::vector<u32> same_cache;
+        for (const u32 core : cores) {
+            if (std::ranges::find(processors, core, &LogicalProcessor::core)->cache_domain ==
+                domain) {
+                same_cache.push_back(core);
+            }
+        }
+        const std::vector<u32>& from =
+            same_cache.size() >= MinCoresForGpuThreadPinning ? same_cache : cores;
+        front_core = from[from.size() - 2];
+        back_core = from[from.size() - 1];
+    }
     for (const LogicalProcessor& processor : processors) {
         if (processor.efficiency_class != fastest) {
             continue;

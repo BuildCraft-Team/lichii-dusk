@@ -230,6 +230,10 @@ enum class PinnedRole : u32 { GpuFront, GpuBack, GuestCore };
 /// performance cores, with EDEN_HYBRID_CORES=0 (Windows), and on other hosts.
 void PinCurrentThread(PinnedRole role);
 
+/// The logical processors Windows has parked now, as a bit mask of the first 64 (diagnostics). 0 on
+/// other hosts.
+u64 ParkedProcessors();
+
 enum class SmartPinRole : u32 {
     GuestCore0,
     GuestCore1,
