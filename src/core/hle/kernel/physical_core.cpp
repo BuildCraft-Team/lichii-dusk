@@ -7,6 +7,7 @@
 #include <chrono>
 #include <cstdlib>
 #include <thread>
+#include "common/atomic_wait.h"
 #include "common/cpu_features.h"
 #include "common/logging.h"
 #include "common/scope_exit.h"
@@ -395,7 +396,8 @@ void PhysicalCore::Idle(KernelCore& kernel) {
                                                       std::memory_order_seq_cst,
                                                       std::memory_order_acquire)) {
             while (m_interrupt_state.load(std::memory_order_acquire) == InterruptSleeping) {
-                m_interrupt_state.wait(InterruptSleeping, std::memory_order_relaxed);
+                Common::AtomicWait(m_interrupt_state, InterruptSleeping,
+                                   std::memory_order_relaxed);
             }
         }
     };
@@ -518,7 +520,7 @@ void PhysicalCore::Interrupt() {
 
     // Only the first interrupter observing Sleeping wakes WaitOnAddress (zero redundant wakes).
     if (prev == InterruptSleeping) [[unlikely]] {
-        m_interrupt_state.notify_one();
+        Common::AtomicNotifyOne(m_interrupt_state);
     }
 
     // Signal the running ARM interface if one is active.
