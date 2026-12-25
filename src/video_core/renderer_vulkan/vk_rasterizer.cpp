@@ -2360,7 +2360,7 @@ void RasterizerVulkan::PrepareDraw(bool is_indexed, Func&& draw_func, bool is_in
         if (recorded) {
             scheduler.RequestRenderpass(texture_cache.GetFramebuffer());
             if (pipeline->WritesStorage()) {
-                scheduler.NoteRenderPassStores();
+                scheduler.NoteRenderPassStores(pipeline->Stores());
             }
         }
     }
@@ -3651,7 +3651,7 @@ void RasterizerVulkan::CaptureIndirectTrace() {
     slot->tick = scheduler.CurrentTick();
     slot->pending = true;
     scheduler.RequestRenderpass(texture_cache.GetFramebuffer());
-    scheduler.NoteRenderPassStores();
+    scheduler.NoteRenderPassStores(ShaderStores::Any());
 }
 
 void RasterizerVulkan::CollectIndirectTrace() {

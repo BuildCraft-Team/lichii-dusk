@@ -28,6 +28,7 @@
 #include "video_core/renderer_vulkan/fixed_pipeline_state.h"
 #include "video_core/renderer_vulkan/pipeline_build.h"
 #include "video_core/renderer_vulkan/pipeline_helper.h"
+#include "video_core/renderer_vulkan/render_pass_stores.h"
 #include "video_core/renderer_vulkan/vk_buffer_cache.h"
 #include "video_core/renderer_vulkan/vk_descriptor_buffer.h"
 #include "video_core/renderer_vulkan/vk_descriptor_pool.h"
@@ -446,6 +447,10 @@ public:
         return writes_storage;
     }
 
+    [[nodiscard]] const ShaderStores& Stores() const noexcept {
+        return shader_stores;
+    }
+
     /// Writes storage images or image buffers (their images are marked modified when resolved).
     [[nodiscard]] bool WritesImages() const noexcept {
         return writes_images;
@@ -719,6 +724,7 @@ private:
     bool on_far_plane{};
     u32 color_output_mask{};
     bool writes_storage{};
+    ShaderStores shader_stores{};
     /// Every texture is sampled with a handle read from a constant buffer: ConfigureImpl can
     /// resolve them from texture_memo.
     bool texture_memo_eligible{};
