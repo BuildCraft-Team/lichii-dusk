@@ -30,7 +30,9 @@
 [Mr-Tb](https://github.com/Mr-Tb)(Founder) - [NKrN2](https://github.com/NKrN2) - [Nameless](https://github.com/Nameless-p1q8)
 
 
-> **🤝 Online multiplayer is live on Discord (direct build support coming soon):** You can already play online with other players through the **[Discord server](https://discord.gg/gVYjtxh6m3)**. We've teamed up and are working closely with their team so our standalone builds work with it directly in upcoming updates — join the server for online matches, beta test builds, and updates.
+> **🤝 Want to play online?** Join the **[Discord server](https://discord.gg/gVYjtxh6m3)** and follow the online setup steps there.
+
+> **🛠️ Having a problem?** Check **[Troubleshooting](#troubleshooting)** first.
 
 **A fork of [zortos293/Lichii](https://github.com/zortos293/Lichii) (nx2), tuned to run *The Duskbloods Network Test* (`0400D1D02399A000`) on Windows** through the [playDB-CNT](https://github.com/sikoGD/playDB-CNT) launcher.
 
