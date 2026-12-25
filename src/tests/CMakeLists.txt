@@ -5,6 +5,7 @@
 
 add_executable(tests
     common/addon_config.cpp
+    common/atomic_wait.cpp
     common/thread_worker.cpp
     video_core/vulkan_overlay_filter.cpp
     video_core/vulkan_pipeline_cache_save_oom.cpp

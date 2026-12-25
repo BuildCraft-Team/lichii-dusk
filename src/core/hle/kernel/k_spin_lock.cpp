@@ -2,6 +2,7 @@
 
 #include <algorithm>
 
+#include "common/atomic_wait.h"
 #include "core/hle/kernel/k_spin_lock.h"
 
 #if defined(_M_X64) || defined(_M_IX86) || defined(__x86_64__) || defined(__i386__)
@@ -46,12 +47,12 @@ LICHII_COLD_NO_INLINE void KSpinLock::LockSlow() {
     // Mark the lock contended and sleep until it is released; taken this way it stays marked,
     // so its Unlock wakes the next sleeper.
     while (m_state.exchange(2, std::memory_order_acquire) != 0) {
-        m_state.wait(2, std::memory_order_relaxed);
+        Common::AtomicWait(m_state, 2, std::memory_order_relaxed);
     }
 }
 
 LICHII_COLD_NO_INLINE void KSpinLock::UnlockSlow() {
-    m_state.notify_one();
+    Common::AtomicNotifyOne(m_state);
 }
 
 } // namespace Kernel

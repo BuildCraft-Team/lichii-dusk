@@ -16,6 +16,7 @@
 #include <array>
 
 #include "common/assert.h"
+#include "common/atomic_wait.h"
 #include "common/bit_util.h"
 #include "common/common_funcs.h"
 #include "common/common_types.h"
@@ -1560,7 +1561,8 @@ namespace Kernel {
                                                              std::memory_order_seq_cst,
                                                              std::memory_order_acquire)) {
                 while (m_dummy_thread_state.load(std::memory_order_acquire) == DummySleeping) {
-                    m_dummy_thread_state.wait(DummySleeping, std::memory_order_relaxed);
+                    Common::AtomicWait(m_dummy_thread_state, DummySleeping,
+                                       std::memory_order_relaxed);
                 }
                 return;
             }
@@ -1568,7 +1570,7 @@ namespace Kernel {
                 return;
             }
             // expected == DummySleeping (only possible on spurious loop): wait until cleared.
-            m_dummy_thread_state.wait(DummySleeping, std::memory_order_relaxed);
+            Common::AtomicWait(m_dummy_thread_state, DummySleeping, std::memory_order_relaxed);
         }
     }
 
@@ -1593,7 +1595,7 @@ namespace Kernel {
     }
 
     void KThread::DummyThreadNotifyWake() noexcept {
-        m_dummy_thread_state.notify_one();
+        Common::AtomicNotifyOne(m_dummy_thread_state);
         m_dummy_thread_wakers.fetch_sub(1, std::memory_order_release);
     }
 

@@ -8,6 +8,7 @@
 #include <cstdint>
 
 #include "common/assert.h"
+#include "common/atomic_wait.h"
 
 #if defined(_MSC_VER)
 #include <intrin.h>
@@ -114,7 +115,7 @@ public:
         }
         owner.store(0, std::memory_order_relaxed);
         if (state.exchange(0, std::memory_order_release) == 2) [[unlikely]] {
-            state.notify_one();
+            AtomicNotifyOne(state);
         }
     }
 
@@ -176,7 +177,7 @@ private:
         // 2: held with (possible) sleepers; taken this way it stays marked, so its unlock wakes
         // the next sleeper.
         while (state.exchange(2, std::memory_order_acquire) != 0) {
-            state.wait(2, std::memory_order_relaxed);
+            AtomicWait(state, 2, std::memory_order_relaxed);
         }
         return true;
     }

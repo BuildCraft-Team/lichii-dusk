@@ -28,6 +28,7 @@ add_library(
     assert.cpp
     assert.h
     atomic_ops.h
+    atomic_wait.h
     bit_field.h
     bit_util.h
     bounded_threadsafe_queue.h
@@ -195,6 +196,11 @@ if(WIN32)
         windows/timer_resolution.cpp
         windows/timer_resolution.h)
     target_link_libraries(common PRIVATE dxgi ntdll)
+    if (NOT MSVC)
+        # WaitOnAddress (atomic_wait.cpp)
+        target_sources(common PRIVATE atomic_wait.cpp)
+        target_link_libraries(common PRIVATE synchronization)
+    endif()
 endif()
 
 if(NOT WIN32)
