@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <mutex>
 #include <cstdlib>
@@ -458,6 +459,87 @@ inline std::atomic<std::uint64_t> g_reads_before_landing{};
         return value != nullptr && value[0] == '1';
     }();
     return enabled;
+}
+/// EDEN_NX2_KEEP_UNFLUSHED_TRAP (default on; =0: pre-fix behaviour): keep a disarmed 4 KiB page's
+/// read trap armed when any small (<= 4 KiB) GPU-modified image remains on it, even before its
+/// first read sets `forced_flushed`, and re-check the trap tracker on small-image GPU writes.
+[[nodiscard]] inline bool KeepUnflushedSharedTrap() {
+    static const bool enabled = [] {
+        const char* const value = std::getenv("EDEN_NX2_KEEP_UNFLUSHED_TRAP");
+        return value == nullptr || value[0] != '0';
+    }();
+    return enabled;
+}
+/// EDEN_NX2_READBACK_STATS=1 (diagnostic, off by default): log compact small-texture readback
+/// counters and write-to-readback age every 10 s alongside Nx2Summary perf.
+[[nodiscard]] inline bool ReadbackStats() {
+    static const bool enabled = [] {
+        const char* const value = std::getenv("EDEN_NX2_READBACK_STATS");
+        return value != nullptr && value[0] == '1';
+    }();
+    return enabled;
+}
+inline std::atomic<std::uint64_t> g_rb_small_writes{};
+inline std::atomic<std::uint64_t> g_rb_async_queued{};
+inline std::atomic<std::uint64_t> g_rb_async_landed{};
+inline std::atomic<std::uint64_t> g_rb_async_skipped_stale{};
+inline std::atomic<std::uint64_t> g_rb_cpu_reads_hit{};
+inline std::atomic<std::uint64_t> g_rb_cpu_reads_clean{};
+inline std::atomic<std::uint64_t> g_rb_rearms_unflushed{};
+inline std::atomic<std::uint64_t> g_rb_rearms_awaiting{};
+inline std::atomic<std::uint64_t> g_rb_age_samples{};
+inline std::atomic<std::uint64_t> g_rb_age_frames_sum{};
+inline std::atomic<std::uint64_t> g_rb_age_frames_max{};
+inline std::atomic<std::uint64_t> g_rb_age_us_sum{};
+inline std::atomic<std::uint64_t> g_rb_age_us_max{};
+
+[[nodiscard]] inline std::uint64_t ReadbackNowNs() noexcept {
+    return static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                          std::chrono::steady_clock::now().time_since_epoch())
+                                          .count());
+}
+
+inline void NoteReadbackAge(std::uint64_t age_frames, std::uint64_t age_us) noexcept {
+    g_rb_age_samples.fetch_add(1, std::memory_order_relaxed);
+    g_rb_age_frames_sum.fetch_add(age_frames, std::memory_order_relaxed);
+    std::uint64_t cur_f = g_rb_age_frames_max.load(std::memory_order_relaxed);
+    while (age_frames > cur_f &&
+           !g_rb_age_frames_max.compare_exchange_weak(cur_f, age_frames,
+                                                      std::memory_order_relaxed)) {}
+    g_rb_age_us_sum.fetch_add(age_us, std::memory_order_relaxed);
+    std::uint64_t cur_us = g_rb_age_us_max.load(std::memory_order_relaxed);
+    while (age_us > cur_us &&
+           !g_rb_age_us_max.compare_exchange_weak(cur_us, age_us, std::memory_order_relaxed)) {}
+}
+
+inline void FlushReadbackStats(double seconds) {
+    if (!ReadbackStats()) {
+        return;
+    }
+    const auto small_writes = g_rb_small_writes.exchange(0, std::memory_order_relaxed);
+    const auto async_queued = g_rb_async_queued.exchange(0, std::memory_order_relaxed);
+    const auto async_landed = g_rb_async_landed.exchange(0, std::memory_order_relaxed);
+    const auto async_stale = g_rb_async_skipped_stale.exchange(0, std::memory_order_relaxed);
+    const auto cpu_hit = g_rb_cpu_reads_hit.exchange(0, std::memory_order_relaxed);
+    const auto cpu_clean = g_rb_cpu_reads_clean.exchange(0, std::memory_order_relaxed);
+    const auto rearm_unflushed = g_rb_rearms_unflushed.exchange(0, std::memory_order_relaxed);
+    const auto rearm_awaiting = g_rb_rearms_awaiting.exchange(0, std::memory_order_relaxed);
+    const auto age_n = g_rb_age_samples.exchange(0, std::memory_order_relaxed);
+    const auto age_f_sum = g_rb_age_frames_sum.exchange(0, std::memory_order_relaxed);
+    const auto age_f_max = g_rb_age_frames_max.exchange(0, std::memory_order_relaxed);
+    const auto age_us_sum = g_rb_age_us_sum.exchange(0, std::memory_order_relaxed);
+    const auto age_us_max = g_rb_age_us_max.exchange(0, std::memory_order_relaxed);
+    const double avg_f = age_n != 0 ? static_cast<double>(age_f_sum) / static_cast<double>(age_n)
+                                    : 0.0;
+    const double avg_ms =
+        age_n != 0 ? static_cast<double>(age_us_sum) / 1000.0 / static_cast<double>(age_n) : 0.0;
+    LOG_INFO(Render_Vulkan,
+             "Nx2ReadbackStats ({:.1f} s): small_writes={} async(queued={} landed={} stale={}) "
+             "cpu_reads(hit={} clean={}) rearms(unflushed={} awaiting={}) "
+             "age(n={} frames avg {:.2f} max {} ms avg {:.2f} max {:.2f})",
+             seconds, small_writes, async_queued, async_landed, async_stale, cpu_hit, cpu_clean,
+             rearm_unflushed, rearm_awaiting, age_n, avg_f, age_f_max, avg_ms,
+             static_cast<double>(age_us_max) / 1000.0);
 }
 /// EDEN_NX2_READBACK_WAIT (default on; =0: v4.5 test 6): a guest read of small read-back images
 /// whose current contents are all in fence downloads already committed waits (no cache lock, at

@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include <algorithm>
+#include <array>
 
 #include <catch2/catch_test_macros.hpp>
 
@@ -223,4 +224,60 @@ TEST_CASE("A small readback image's stale async download is not written back",
     CHECK(VideoCommon::SkipStaleReadbackWriteBack(image, staged, true));
     image.load_tick = staged - 1;
     CHECK_FALSE(VideoCommon::SkipStaleReadbackWriteBack(image, staged, true));
+}
+
+TEST_CASE("Unflushed sibling slots on a shared 4 KiB page keep the read trap armed",
+          "[video_core][texture_cache]") {
+    Common::SlotVector<ImageBase> images;
+    ImageInfo exposure = Info();
+    exposure.format = PixelFormat::R32G32_FLOAT;
+    exposure.size = {8, 1, 1};
+    // Four 512 B exposure-ring slots sharing one 4 KiB page, as allocated on a new scene.
+    std::array<ImageId, 4> ring{};
+    for (size_t i = 0; i < ring.size(); ++i) {
+        const DAddr addr = 0x10000 + i * 0x200;
+        ring[i] = images.insert(exposure, addr, addr);
+        REQUIRE(images[ring[i]].guest_size_bytes <= 0x1000);
+        images[ring[i]].flags = ImageFlagBits::GpuModified;
+        images[ring[i]].info.forced_flushed = false;
+    }
+    // Slot 0 traps first and is flushed; slots 1-3 still have forced_flushed == false.
+    images[ring[0]].flags &= ~ImageFlagBits::GpuModified;
+    images[ring[0]].info.forced_flushed = true;
+
+    for (size_t i = 1; i < ring.size(); ++i) {
+        CHECK(VideoCommon::KeepsSharedPageReadTrap(images[ring[i]], true));
+        CHECK_FALSE(VideoCommon::KeepsSharedPageReadTrap(images[ring[i]], false));
+    }
+    CHECK_FALSE(VideoCommon::KeepsSharedPageReadTrap(images[ring[0]], true));
+
+    // Large render targets (> 4 KiB) and sparse images are excluded so their pages do not re-trap.
+    const ImageId large = images.insert(Info(), 0x20000, 0x20000);
+    REQUIRE(images[large].guest_size_bytes > 0x1000);
+    images[large].flags = ImageFlagBits::GpuModified;
+    CHECK_FALSE(VideoCommon::KeepsSharedPageReadTrap(images[large], true));
+
+    images[ring[1]].flags |= ImageFlagBits::Sparse;
+    CHECK_FALSE(VideoCommon::KeepsSharedPageReadTrap(images[ring[1]], true));
+}
+
+TEST_CASE("Small Switch 2 images re-check read traps even when already GpuModified",
+          "[video_core][texture_cache]") {
+    Common::SlotVector<ImageBase> images;
+    ImageInfo exposure = Info();
+    exposure.format = PixelFormat::R32G32_FLOAT;
+    exposure.size = {8, 1, 1};
+    const ImageId small = images.insert(exposure, 0x10000, 0x10000);
+    const ImageId large = images.insert(Info(), 0x20000, 0x20000);
+    images[small].flags = ImageFlagBits::GpuModified;
+    images[large].flags = ImageFlagBits::GpuModified;
+
+    // Repeated GPU writes to an already-GpuModified small image still re-arm if forgotten.
+    CHECK(VideoCommon::ShouldRearmOnModification(images[small], false, true, false));
+    CHECK_FALSE(VideoCommon::ShouldRearmOnModification(images[small], false, false, false));
+    CHECK_FALSE(VideoCommon::ShouldRearmOnModification(images[large], false, true, false));
+    CHECK(VideoCommon::ShouldRearmOnModification(images[large], true, true, false));
+
+    images[small].flags |= ImageFlagBits::Sparse;
+    CHECK_FALSE(VideoCommon::ShouldRearmOnModification(images[small], true, true, false));
 }
