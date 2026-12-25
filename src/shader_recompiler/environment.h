@@ -131,6 +131,12 @@ public:
 
     [[nodiscard]] virtual bool IsTexturePixelFormatInteger(u32 raw_handle) = 0;
 
+    /// Whether ReadCbufValue has this word. Only the environment of a cache record can lack one.
+    [[nodiscard]] virtual bool HasCbufValue(u32, u32) const { return true; }
+
+    /// Whether ReadTexturePixelFormat has this handle's format. As above.
+    [[nodiscard]] virtual bool HasTexturePixelFormat(u32) const { return true; }
+
     [[nodiscard]] virtual u32 ReadViewportTransformState() = 0;
 
     [[nodiscard]] virtual u32 TextureBoundBuffer() const = 0;

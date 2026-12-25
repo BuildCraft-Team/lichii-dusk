@@ -1757,6 +1757,27 @@ void TexturePass(Environment& env, IR::Program& program, const HostTranslateInfo
     u32 last_cbuf_index{};
     u32 last_cbuf_offset{};
     bool last_is_integer{false};
+    // The format is read once for all the textures with the same constant buffer index and offset,
+    // through the first one's handle. They can differ in the sampler half of the handle, so a cache
+    // record holds the format under that handle only, and builds before the stable sort above could
+    // put another texture first. Read a record through the one it holds.
+    const auto has_pixel_format{[&](const ConstBufferAddr& cbuf_addr) {
+        return cbuf_addr.handle_program == ~0U &&
+               env.HasCbufValue(cbuf_addr.index, cbuf_addr.offset) &&
+               (!cbuf_addr.has_secondary ||
+                env.HasCbufValue(cbuf_addr.secondary_index, cbuf_addr.secondary_offset)) &&
+               env.HasTexturePixelFormat(GetTextureHandleCached(env, cbuf_addr));
+    }};
+    const auto pixel_format_source{[&](const ConstBufferAddr& cbuf_addr) -> const ConstBufferAddr& {
+        if (has_pixel_format(cbuf_addr)) {
+            return cbuf_addr;
+        }
+        const auto it{std::ranges::find_if(to_replace, [&](const TextureInst& other) {
+            return other.cbuf.index == cbuf_addr.index && other.cbuf.offset == cbuf_addr.offset &&
+                   has_pixel_format(other.cbuf);
+        })};
+        return it != to_replace.end() ? it->cbuf : cbuf_addr;
+    }};
     const auto is_texture_pixel_format_integer{[&](const ConstBufferAddr& cbuf_addr) {
         if (cbuf_addr.handle_program != ~0U) {
             // Every handle program is at cbuf 0 offset 0: the cache below can't tell them apart.
@@ -1766,7 +1787,7 @@ void TexturePass(Environment& env, IR::Program& program, const HostTranslateInfo
             last_cbuf_offset == cbuf_addr.offset) {
             return last_is_integer;
         }
-        last_is_integer = IsTexturePixelFormatIntegerCached(env, cbuf_addr);
+        last_is_integer = IsTexturePixelFormatIntegerCached(env, pixel_format_source(cbuf_addr));
         last_cbuf_index = cbuf_addr.index;
         last_cbuf_offset = cbuf_addr.offset;
         has_last_is_integer = true;

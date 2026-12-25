@@ -42,6 +42,10 @@ public:
         ++format_reads;
         return integer_texture;
     }
+    bool HasCbufValue(u32 index, u32 offset) const override {
+        return cbuf_values.contains({index, offset});
+    }
+    bool HasTexturePixelFormat(u32 handle) const override { return handle == expected_handle; }
     u32 ReadViewportTransformState() override { return 1; }
     u32 TextureBoundBuffer() const override { return 0; }
     u32 LocalMemorySize() const override { return 0; }
@@ -230,6 +234,30 @@ TEST_CASE("Combining static cbuf handles keeps the static descriptor path",
     CHECK(shader.Descriptor(sample).handle_program == ~0U);
     CHECK(shader.Descriptor(sample).has_secondary);
     CHECK(shader.program.info.handle_programs.empty());
+}
+
+TEST_CASE("A texture's format is read with the sampler a cache record holds",
+          "[video_core][texture_handles]") {
+    for (const u32 recorded_sampler : {0U, 4U}) {
+        CAPTURE(recorded_sampler);
+        HandleProgram shader;
+        shader.env.integer_texture = true;
+        shader.env.cbuf_values = {{{0, 0}, 0x123}, {{2, recorded_sampler}, 0x24000000}};
+        shader.env.expected_handle = 0x24000123;
+        const auto sample{[&](u32 sampler) -> IR::Inst& {
+            const Value texture{shader.Emit(Opcode::GetCbufU32, {Value{0U}, Value{0U}})};
+            const Value word{shader.Emit(Opcode::GetCbufU32, {Value{2U}, Value{sampler}})};
+            return shader.Sample(shader.Emit(Opcode::BitwiseOr32, {texture, word}));
+        }};
+        auto& first{sample(0)};
+        auto& second{sample(4)};
+        shader.Run();
+        CHECK(shader.Descriptor(first).secondary_cbuf_offset == 0);
+        CHECK(shader.Descriptor(second).secondary_cbuf_offset == 4);
+        CHECK(shader.Descriptor(first).is_integer);
+        CHECK(shader.Descriptor(second).is_integer);
+        CHECK(shader.env.format_reads == 1);
+    }
 }
 
 TEST_CASE("Texture arrays reserve the final static and buffer resources",

@@ -327,6 +327,12 @@ public:
         return Find(texture_formats, handle, "texture pixel format",
                     static_cast<Shader::TexturePixelFormat>(guesses.pixel_format));
     }
+    bool HasCbufValue(u32 bank, u32 offset) const override {
+        return guesses.enabled || cbuf_values.contains(CbufKey(bank, offset));
+    }
+    bool HasTexturePixelFormat(u32 handle) const override {
+        return guesses.enabled || texture_formats.contains(handle);
+    }
     bool IsTexturePixelFormatInteger(u32 handle) override {
         using F = Shader::TexturePixelFormat;
         switch (ReadTexturePixelFormat(handle)) {

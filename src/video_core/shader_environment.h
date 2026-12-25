@@ -285,6 +285,10 @@ public:
 
     [[nodiscard]] bool IsTexturePixelFormatInteger(u32 handle) override;
 
+    [[nodiscard]] bool HasCbufValue(u32 cbuf_index, u32 cbuf_offset) const override;
+
+    [[nodiscard]] bool HasTexturePixelFormat(u32 handle) const override;
+
     [[nodiscard]] u32 ReadViewportTransformState() override;
 
     [[nodiscard]] u32 LocalMemorySize() const override;

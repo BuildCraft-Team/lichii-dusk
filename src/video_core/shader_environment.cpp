@@ -1484,6 +1484,14 @@ Shader::TexturePixelFormat FileEnvironment::ReadTexturePixelFormat(u32 handle) {
     return it->second;
 }
 
+bool FileEnvironment::HasCbufValue(u32 cbuf_index, u32 cbuf_offset) const {
+    return guess != nullptr || cbuf_values.contains(MakeCbufKey(cbuf_index, cbuf_offset));
+}
+
+bool FileEnvironment::HasTexturePixelFormat(u32 handle) const {
+    return guess != nullptr || texture_pixel_formats.contains(handle);
+}
+
 bool FileEnvironment::IsTexturePixelFormatInteger(u32 handle) {
     return VideoCore::Surface::IsPixelFormatInteger(
         static_cast<VideoCore::Surface::PixelFormat>(ReadTexturePixelFormat(handle)));
