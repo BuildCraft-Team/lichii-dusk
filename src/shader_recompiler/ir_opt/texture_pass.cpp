@@ -1740,8 +1740,10 @@ void TexturePass(Environment& env, IR::Program& program, const HostTranslateInfo
             to_replace.push_back(MakeInst(env, block, inst, host_info));
         }
     }
-    // Sort instructions to visit textures by constant buffer index, then by offset
-    std::ranges::sort(to_replace, [](const auto& a, const auto& b) {
+    // Sort instructions to visit textures by constant buffer index, then by offset. Stable: the
+    // order of equal entries decides which descriptors are read, and so what the shader cache
+    // records. An unstable sort orders them differently in each C++ library.
+    std::ranges::stable_sort(to_replace, [](const auto& a, const auto& b) {
         if (a.cbuf.index != b.cbuf.index) return a.cbuf.index < b.cbuf.index;
         return a.cbuf.offset < b.cbuf.offset;
     });
