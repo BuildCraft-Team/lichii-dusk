@@ -112,7 +112,7 @@
 
 ## البناء من الكود المصدري
 
-الفرع الرئيسي [`nx2`](https://github.com/BuildCraft-Team/lichii-dusk/tree/nx2) (الإصدارات الأقدم: [`dusk-v4.5`](https://github.com/BuildCraft-Team/lichii-dusk/tree/dusk-v4.5)، [`dusk-v4.2.1`](https://github.com/BuildCraft-Team/lichii-dusk/tree/dusk-v4.2.1)، [`dusk-v3r`](https://github.com/BuildCraft-Team/lichii-dusk/tree/dusk-v3r)، [`dusk-v2`](https://github.com/BuildCraft-Team/lichii-dusk/tree/dusk-v2)، [`dusk-frizti`](https://github.com/BuildCraft-Team/lichii-dusk/tree/dusk-frizti)). يُبنى بـ MSYS2 UCRT64 + clang مثل Lichii الأصلي.
+الفرع الرئيسي [`nx2`](https://github.com/BuildCraft-Team/lichii-dusk/tree/nx2) (الإصدارات الأقدم: [`dusk-v4.5`](https://github.com/BuildCraft-Team/lichii-dusk/tree/dusk-v4.5)، [`dusk-v4.2.1`](https://github.com/BuildCraft-Team/lichii-dusk/tree/dusk-v4.2.1)، [`dusk-v3r`](https://github.com/BuildCraft-Team/lichii-dusk/tree/dusk-v3r)، [`dusk-v2`](https://github.com/BuildCraft-Team/lichii-dusk/tree/dusk-v2)، [`dusk-frizti`](https://github.com/BuildCraft-Team/lichii-dusk/tree/dusk-frizti)). تُبنى إصداراتنا على Windows بـ **clang-cl** (LLVM 22.1.8) مع MSVC Build Tools وQt 6.8.3 (نسخة MSVC)، ومع ThinLTO وPGO. خطوات البناء: [docs/Build.md](docs/Build.md).
 
 ## الشكر والترخيص
 

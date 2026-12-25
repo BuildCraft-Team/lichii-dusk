@@ -111,7 +111,7 @@ When the status bar shows **"vX is available — press Stop to install"**, choos
 
 ## Building from source
 
-Default branch [`nx2`](https://github.com/BuildCraft-Team/lichii-dusk/tree/nx2) (older versions: [`dusk-v4.5`](https://github.com/BuildCraft-Team/lichii-dusk/tree/dusk-v4.5), [`dusk-v4.2.1`](https://github.com/BuildCraft-Team/lichii-dusk/tree/dusk-v4.2.1), [`dusk-v3r`](https://github.com/BuildCraft-Team/lichii-dusk/tree/dusk-v3r), [`dusk-v2`](https://github.com/BuildCraft-Team/lichii-dusk/tree/dusk-v2), [`dusk-frizti`](https://github.com/BuildCraft-Team/lichii-dusk/tree/dusk-frizti)). Build with MSYS2 UCRT64 + clang, like upstream Lichii.
+Default branch [`nx2`](https://github.com/BuildCraft-Team/lichii-dusk/tree/nx2) (older versions: [`dusk-v4.5`](https://github.com/BuildCraft-Team/lichii-dusk/tree/dusk-v4.5), [`dusk-v4.2.1`](https://github.com/BuildCraft-Team/lichii-dusk/tree/dusk-v4.2.1), [`dusk-v3r`](https://github.com/BuildCraft-Team/lichii-dusk/tree/dusk-v3r), [`dusk-v2`](https://github.com/BuildCraft-Team/lichii-dusk/tree/dusk-v2), [`dusk-frizti`](https://github.com/BuildCraft-Team/lichii-dusk/tree/dusk-frizti)). Our Windows releases are built with **clang-cl** (LLVM 22.1.8), the MSVC Build Tools and Qt 6.8.3 (MSVC), with ThinLTO and PGO. Build steps: [docs/Build.md](docs/Build.md).
 
 ## Credits and license
 
