@@ -2,6 +2,7 @@
 
 #pragma once
 
+#include <chrono>
 #include <memory>
 #include <mutex>
 #include <span>
@@ -201,6 +202,11 @@ public:
      */
     u32 DropVoices(CommandBuffer& command_buffer, u32 estimated_process_time, u32 time_limit);
 
+    /// Core voice-drop command pass, split out for direct unit testing.
+    static u32 DropVoiceCommands(CommandBuffer& command_buffer, VoiceContext& voice_context,
+                                 u32 estimated_process_time, u32 time_limit,
+                                 f32 drop_voice_param);
+
     /**
      * Get the current voice drop parameter.
      *
@@ -322,6 +328,20 @@ private:
     u64 render_start_tick{};
     /// Parameter to control the threshold for dropping voices if the audio graph gets too large
     f32 drop_voice_param{1.0f};
+    /// Compact off-by-default diagnostic counters (EDEN_NX2_AUDIO_STATS=1).
+    struct AudioStats {
+        std::chrono::steady_clock::time_point window_start{};
+        u64 frames{};
+        u64 adsp_behind{};
+        u64 voices_in_use_sum{};
+        u32 voices_in_use_max{};
+        u64 voices_played{};
+        u64 voices_dropped_time{};
+        u64 voices_skipped_unmapped{};
+        u64 voices_skipped_no_wb{};
+        u32 max_est_time{};
+        u32 min_time_limit{UINT32_MAX};
+    } audio_stats{};
 };
 
 } // namespace Renderer

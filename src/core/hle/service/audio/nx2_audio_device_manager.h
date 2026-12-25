@@ -401,6 +401,7 @@ private:
     }
 
     void Unsupported(HLERequestContext& ctx) {
+        stream->NoteUnsupportedCommand(ctx.GetCommand());
         IPC::ResponseBuilder rb{ctx, 2};
         rb.Push(ResultNotSupported);
     }

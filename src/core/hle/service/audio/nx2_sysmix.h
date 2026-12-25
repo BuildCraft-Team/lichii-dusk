@@ -56,6 +56,7 @@ public:
     Kernel::KReadableEvent* GetDataEvent();
     SysmixOutputCounters GetCounters() const;
     bool IsOwnedBy(const Kernel::KProcess* process) const;
+    void NoteUnsupportedCommand(u32 command_id);
 
 private:
     struct Impl;

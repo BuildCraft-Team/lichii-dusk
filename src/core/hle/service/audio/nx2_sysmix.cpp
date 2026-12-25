@@ -5,6 +5,7 @@
 #include <array>
 #include <bit>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <memory>
@@ -36,6 +37,14 @@ constexpr u64 WriteOffset = 0x1004;
 constexpr u64 PayloadOffset = 0x1040;
 constexpr u32 BlockFrames = 240;
 constexpr u32 MaxChannels = 6;
+
+bool SysmixAudioStatsEnabled() {
+    static const bool enabled = [] {
+        const char* const v = std::getenv("EDEN_NX2_AUDIO_STATS");
+        return v != nullptr && v[0] == '1';
+    }();
+    return enabled;
+}
 
 u64 AlignUp(u64 value, u64 alignment) {
     return (value + alignment - 1) & ~(alignment - 1);
@@ -220,6 +229,58 @@ struct SysmixOutput::Impl {
     alignas(32) std::array<u8, BlockFrames * MaxChannels * sizeof(f32)> input{};
     alignas(32) std::array<s16, BlockFrames * MaxChannels> output{};
     SysmixOutputCounters counters{};
+    struct WindowStats {
+        u32 min_filled{UINT32_MAX};
+        u32 max_filled{};
+        u64 purges{};
+        u64 purge_frames{};
+        u64 purge_fails{};
+        u64 gain_fails{};
+        u64 notif_fails{};
+        u64 unsupported_cmds{};
+        u64 prev_padded{};
+        u64 prev_deferred{};
+        u64 prev_retried{};
+        u64 prev_backpressure{};
+    } stats{};
+
+    void NoteFilled(u32 filled) {
+        if (!SysmixAudioStatsEnabled()) {
+            return;
+        }
+        stats.min_filled = (std::min)(stats.min_filled, filled);
+        stats.max_filled = (std::max)(stats.max_filled, filled);
+    }
+
+    void MaybeLogWindowStats() {
+        if (!SysmixAudioStatsEnabled() || counters.ticks == 0 || counters.ticks % 3000 != 0) {
+            return;
+        }
+        const u64 d_pad = counters.padded_frames - stats.prev_padded;
+        const u64 d_def = counters.deferred - stats.prev_deferred;
+        const u64 d_ret = counters.retried_frames - stats.prev_retried;
+        const u64 d_bp = counters.backpressure - stats.prev_backpressure;
+        LOG_INFO(Service_Audio,
+                 "Nx2AudioStats sysmix stream={} (15.0 s): filled(min={} max={}/cap={}) "
+                 "delta(padded={} deferred={} retried={} full={}) purges={}(frames={} fail={}) "
+                 "gain_fail={} notif_fail={} unsupported={}",
+                 id, stats.min_filled == UINT32_MAX ? 0U : stats.min_filled, stats.max_filled,
+                 slots > 0 ? slots - 1 : 0U, d_pad, d_def, d_ret, d_bp, stats.purges,
+                 stats.purge_frames, stats.purge_fails, stats.gain_fails, stats.notif_fails,
+                 stats.unsupported_cmds);
+        stats.min_filled = UINT32_MAX;
+        stats.max_filled = 0;
+        stats.purges = 0;
+        stats.purge_frames = 0;
+        stats.purge_fails = 0;
+        stats.gain_fails = 0;
+        stats.notif_fails = 0;
+        stats.unsupported_cmds = 0;
+        stats.prev_padded = counters.padded_frames;
+        stats.prev_deferred = counters.deferred;
+        stats.prev_retried = counters.retried_frames;
+        stats.prev_backpressure = counters.backpressure;
+    }
 };
 
 SysmixOutput::SysmixOutput(Core::System& system, Kernel::KProcess& process,
@@ -346,9 +407,18 @@ Result SysmixOutput::SetEngaged(bool engaged) {
 Result SysmixOutput::SetDataNotification(u32 mode, s32 threshold) {
     auto& p = *impl;
     std::scoped_lock lock{p.mutex};
-    R_UNLESS(mode == 0 || mode == 2, ResultNotSupported);
-    R_UNLESS(p.open && !p.faulted && threshold >= 0 && static_cast<u32>(threshold) < p.slots,
-             ResultInvalidArgument);
+    if (mode != 0 && mode != 2) {
+        if (SysmixAudioStatsEnabled()) {
+            ++p.stats.notif_fails;
+        }
+        R_THROW(ResultNotSupported);
+    }
+    if (!p.open || p.faulted || threshold < 0 || static_cast<u32>(threshold) >= p.slots) {
+        if (SysmixAudioStatsEnabled()) {
+            ++p.stats.notif_fails;
+        }
+        R_THROW(ResultInvalidArgument);
+    }
     u32 read{}, write{}, filled{};
     R_UNLESS(p.ReadOccupancy(read, write, filled), p.Fault());
     p.data_mode = mode;
@@ -388,6 +458,10 @@ Result SysmixOutput::Purge(u32 frames, u32& purged) {
         }
         R_UNLESS(p.ReadOccupancy(read, write, filled), p.Fault());
         purged = count;
+        if (SysmixAudioStatsEnabled()) {
+            ++p.stats.purges;
+            p.stats.purge_frames += count;
+        }
         if (frames == 0 && p.input_stream) {
             p.host->DrainInputSamples(0x10000);
         }
@@ -395,12 +469,27 @@ Result SysmixOutput::Purge(u32 frames, u32& purged) {
         R_SUCCEED();
     }
     R_UNLESS(p.ReadOccupancy(read, write, filled), p.Fault());
+    if (SysmixAudioStatsEnabled()) {
+        ++p.stats.purge_fails;
+    }
     R_RETURN(ResultOperationFailed);
 }
 
 Result SysmixOutput::SetGain(f32 gain, s64 ramp_ns) {
-    R_UNLESS(ramp_ns == 0, ResultNotSupported);
-    R_UNLESS(std::isfinite(gain) && gain >= 0.0f && gain <= 128.0f, ResultInvalidArgument);
+    if (ramp_ns != 0) {
+        if (SysmixAudioStatsEnabled()) {
+            std::scoped_lock lock{impl->mutex};
+            ++impl->stats.gain_fails;
+        }
+        R_THROW(ResultNotSupported);
+    }
+    if (!std::isfinite(gain) || gain < 0.0f || gain > 128.0f) {
+        if (SysmixAudioStatsEnabled()) {
+            std::scoped_lock lock{impl->mutex};
+            ++impl->stats.gain_fails;
+        }
+        R_THROW(ResultInvalidArgument);
+    }
     std::scoped_lock lock{impl->mutex};
     impl->gain = gain;
     R_SUCCEED();
@@ -503,11 +592,13 @@ void SysmixOutput::Pump() {
     // keep this timing callback running indefinitely; input capture keeps its one-block cadence.
     const u32 queue_limit = p.host->SysmixQueueLimit();
     const u32 queued = p.host->GetQueueSize();
+    p.NoteFilled(filled);
     if (queued >= queue_limit) {
         ++p.counters.backpressure;
         if (p.counters.ticks % 400 == 0) {
             p.LogStatus(filled);
         }
+        p.MaybeLogWindowStats();
         return;
     }
     bool log_status = p.counters.admitted_blocks < 3 || p.counters.ticks % 400 == 0;
@@ -648,6 +739,19 @@ void SysmixOutput::Pump() {
     }
     if (log_status) {
         p.LogStatus(filled);
+    }
+    p.MaybeLogWindowStats();
+}
+
+void SysmixOutput::NoteUnsupportedCommand(u32 command_id) {
+    if (!SysmixAudioStatsEnabled()) {
+        return;
+    }
+    std::scoped_lock lock{impl->mutex};
+    ++impl->stats.unsupported_cmds;
+    if (impl->stats.unsupported_cmds <= 4) {
+        LOG_WARNING(Service_Audio, "Nx2AudioStats sysmix stream={} unsupported cmd {}", impl->id,
+                    command_id);
     }
 }
 

@@ -3,7 +3,9 @@
 
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <algorithm>
 #include <chrono>
+#include <cstdlib>
 #include <span>
 
 #include "audio_core/adsp/apps/audio_renderer/audio_renderer.h"
@@ -39,6 +41,16 @@
 #include "core/memory.h"
 
 namespace AudioCore::Renderer {
+
+namespace {
+bool AudioStatsEnabled() {
+    static const bool enabled = [] {
+        const char* const v = std::getenv("EDEN_NX2_AUDIO_STATS");
+        return v != nullptr && v[0] == '1';
+    }();
+    return enabled;
+}
+} // namespace
 
 u64 System::GetWorkBufferSize(const AudioRendererParameterInternal& params) {
     BehaviorInfo behavior;
@@ -692,6 +704,29 @@ u64 System::GenerateCommand(std::span<u8> in_command_buffer,
                                        voice_context,  mix_context,          effect_context,
                                        sink_context,   splitter_context,     perf_manager};
 
+    const bool audio_stats_on = AudioStatsEnabled();
+    u32 frame_in_use{};
+    u32 frame_played{};
+    u32 frame_unmapped{};
+    u32 frame_no_wb{};
+    if (audio_stats_on) {
+        const u32 voice_count = voice_context.GetCount();
+        for (u32 idx = 0; idx < voice_count; ++idx) {
+            const auto& v = voice_context.GetInfo(idx);
+            if (!v.in_use) {
+                continue;
+            }
+            ++frame_in_use;
+            if (v.data_unmapped || v.buffer_unmapped) {
+                ++frame_unmapped;
+            } else if (v.wave_buffer_count == 0) {
+                ++frame_no_wb;
+            } else if (!v.voice_dropped && v.current_play_state == VoiceInfo::ServerPlayState::Started) {
+                ++frame_played;
+            }
+        }
+    }
+
     voice_context.SortInfo();
     command_generator.GenerateVoiceCommands();
 
@@ -702,6 +737,7 @@ u64 System::GenerateCommand(std::span<u8> in_command_buffer,
     command_generator.GenerateFinalMixCommands();
     command_generator.GenerateSinkCommands();
 
+    u32 frame_time_limit{UINT32_MAX};
     if (drop_voice) {
         f32 time_limit_percent{70.0f};
         if (render_context.behavior->IsAudioRendererProcessingTimeLimit80PercentSupported()) {
@@ -724,8 +760,51 @@ u64 System::GenerateCommand(std::span<u8> in_command_buffer,
         const auto estimated_time{start_estimated_time - end_estimated_time};
 
         const auto time_limit{static_cast<u32>((std::max)(dsp_time_limit + estimated_time, 0.0f))};
+        frame_time_limit = time_limit;
         num_voices_dropped =
             DropVoices(command_buffer, static_cast<u32>(start_estimated_time), time_limit);
+    }
+
+    if (audio_stats_on) {
+        const auto now = std::chrono::steady_clock::now();
+        if (audio_stats.window_start == std::chrono::steady_clock::time_point{}) {
+            audio_stats.window_start = now;
+        }
+        ++audio_stats.frames;
+        if (adsp_behind) {
+            ++audio_stats.adsp_behind;
+        }
+        audio_stats.voices_in_use_sum += frame_in_use;
+        audio_stats.voices_in_use_max = (std::max)(audio_stats.voices_in_use_max, frame_in_use);
+        audio_stats.voices_played += frame_played;
+        audio_stats.voices_dropped_time += num_voices_dropped;
+        audio_stats.voices_skipped_unmapped += frame_unmapped;
+        audio_stats.voices_skipped_no_wb += frame_no_wb;
+        audio_stats.max_est_time =
+            (std::max)(audio_stats.max_est_time, static_cast<u32>(start_estimated_time));
+        if (drop_voice) {
+            audio_stats.min_time_limit = (std::min)(audio_stats.min_time_limit, frame_time_limit);
+        }
+        if (now - audio_stats.window_start >= std::chrono::seconds{15}) {
+            const double secs = std::chrono::duration<double>(now - audio_stats.window_start).count();
+            const double avg_in_use =
+                audio_stats.frames != 0
+                    ? static_cast<double>(audio_stats.voices_in_use_sum) /
+                          static_cast<double>(audio_stats.frames)
+                    : 0.0;
+            LOG_INFO(Service_Audio,
+                     "Nx2AudioStats audren session={} ({:.1f} s): frames={} adsp_behind={} "
+                     "voices(in_use avg {:.1f} max {}/{} played={} dropped_time={} unmapped={} "
+                     "no_wb={}) est_time_max={} time_limit_min={}",
+                     session_id, secs, audio_stats.frames, audio_stats.adsp_behind, avg_in_use,
+                     audio_stats.voices_in_use_max, voice_context.GetCount(),
+                     audio_stats.voices_played, audio_stats.voices_dropped_time,
+                     audio_stats.voices_skipped_unmapped, audio_stats.voices_skipped_no_wb,
+                     audio_stats.max_est_time,
+                     audio_stats.min_time_limit == UINT32_MAX ? 0U : audio_stats.min_time_limit);
+            audio_stats = {};
+            audio_stats.window_start = now;
+        }
     }
 
     command_list_header->buffer_size = command_buffer.size;
@@ -755,6 +834,12 @@ void System::SetVoiceDropParameter(f32 voice_drop_) {
 }
 
 u32 System::DropVoices(CommandBuffer& command_buffer, u32 estimated_process_time, u32 time_limit) {
+    return DropVoiceCommands(command_buffer, voice_context, estimated_process_time, time_limit,
+                             drop_voice_param);
+}
+
+u32 System::DropVoiceCommands(CommandBuffer& command_buffer, VoiceContext& voice_context,
+                              u32 estimated_process_time, u32 time_limit, f32 drop_voice_param) {
     u32 i{0};
     auto command_list{command_buffer.command_list.data() + sizeof(CommandListHeader)};
     ICommand* cmd{nullptr};
@@ -779,7 +864,7 @@ u32 System::DropVoices(CommandBuffer& command_buffer, u32 estimated_process_time
         return 0;
     }
 
-    auto voices_dropped{0};
+    u32 voices_dropped{0};
     while (i < command_buffer.count) {
         const auto node_id{cmd->node_id};
         const auto node_id_type{cmd->node_id >> 28};
@@ -790,7 +875,7 @@ u32 System::DropVoices(CommandBuffer& command_buffer, u32 estimated_process_time
             break;
         }
 
-        if (node_id_type != 1) {
+        if (node_id_type != 1 || node_id_base >= voice_context.GetCount()) {
             break;
         }
 
@@ -806,20 +891,21 @@ u32 System::DropVoices(CommandBuffer& command_buffer, u32 estimated_process_time
         // First iteration should drop the voice, and then iterate through all of the commands tied
         // to the voice. We don't need reverb on a voice which we've just removed, for example.
         // Depops can't be removed otherwise we'll introduce audio popping, and we don't
-        // remove perf commands. Lower the estimated time for each command dropped.
+        // remove perf commands. Lower the estimated time for each command dropped (saturating at 0
+        // so unsigned underflow cannot force every remaining voice to be dropped).
         while (i < command_buffer.count && cmd->node_id == node_id) {
             if (cmd->type == CommandId::DepopPrepare) {
                 cmd->enabled = true;
             } else if (cmd->enabled && cmd->type != CommandId::Performance) {
                 cmd->enabled = false;
-                estimated_process_time -= static_cast<u32>(
-                    drop_voice_param * static_cast<f32>(cmd->estimated_process_time));
+                const auto cmd_time = static_cast<u32>(
+                    (std::max)(0.0f, drop_voice_param * static_cast<f32>(cmd->estimated_process_time)));
+                estimated_process_time -= (std::min)(estimated_process_time, cmd_time);
             }
             command_list += cmd->size;
             cmd = reinterpret_cast<ICommand*>(command_list);
             i++;
         }
-        i++;
     }
     return voices_dropped;
 }
