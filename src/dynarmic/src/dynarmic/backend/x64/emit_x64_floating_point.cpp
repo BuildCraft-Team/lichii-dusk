@@ -1285,6 +1285,40 @@ static u64 EmitFPRoundThunk(u64 input, FP::FPSR& fpsr, FP::FPCR fpcr, u32 extra_
     return FP::FPRoundInt<FPT>(FPT(input), fpcr, rounding_mode, exact, fpsr);
 }
 
+/// Rounds to the nearest integer, ties away from zero (FRINTA): trunc(a) + trunc(2 * frac(a)) on the
+/// magnitude, then the sign back. Every operation is exact, so the host rounding mode doesn't
+/// matter and Inexact is never raised. NaNs are left to FPTwoOp.
+template<size_t fsize>
+static void EmitFPRoundTiesAway(BlockOfCode& code, EmitContext& ctx, IR::Inst* inst) {
+    constexpr u8 truncate = 0b1011;
+    // Clamps to a range where every value from the limit up is an integer (2^23, 2^52), as an
+    // integer compare: the fraction of infinity must not be computed. For doubles only the high
+    // word is clamped; whatever the low word holds, the result is still an integer.
+    constexpr u64 limit = fsize == 32 ? 0x4b000000u : 0x43300000'ffffffffu;
+    constexpr u64 non_sign_mask = fsize == 32 ? f32_non_sign_mask : f64_non_sign_mask;
+    constexpr u64 sign_mask = fsize == 32 ? f32_negative_zero : f64_negative_zero;
+
+    // Allocated before FPTwoOp branches on NaN: a spill must not land inside the branch.
+    const Xbyak::Xmm magnitude = ctx.reg_alloc.ScratchXmm(code);
+    const Xbyak::Xmm fraction = ctx.reg_alloc.ScratchXmm(code);
+    FPTwoOp<fsize>(code, ctx, inst, [&](Xbyak::Xmm result) {
+        code.movaps(magnitude, result);
+        code.andps(magnitude, code.Const(xword, non_sign_mask));
+        code.andps(result, code.Const(xword, sign_mask));
+        code.movaps(fraction, magnitude);
+        code.pminud(fraction, code.Const(xword, limit));
+        FCODE(rounds)(magnitude, magnitude, truncate);
+        FCODE(rounds)(xmm0, fraction, truncate);
+        FCODE(subs)(fraction, xmm0);
+        FCODE(adds)(fraction, fraction);
+        FCODE(rounds)(fraction, fraction, truncate);
+        FCODE(adds)(magnitude, fraction);
+        // Rounding towards minus infinity makes x - x a negative zero.
+        code.andps(magnitude, code.Const(xword, non_sign_mask));
+        code.orps(result, magnitude);
+    });
+}
+
 static void EmitFPRound(BlockOfCode& code, EmitContext& ctx, IR::Inst* inst, size_t fsize) {
     auto const rounding_mode = FP::RoundingMode(inst->GetArg(1).GetU8());
     bool const exact = inst->GetArg(2).GetU1();
@@ -1302,6 +1336,10 @@ static void EmitFPRound(BlockOfCode& code, EmitContext& ctx, IR::Inst* inst, siz
                 [&](Xbyak::Xmm result) { code.roundss(result, result, imm); },
                 [&](Xbyak::Xmm dst, Xbyak::Xmm src) { code.vroundss(dst, src, src, imm); });
         }
+    } else if (fsize != 16 && code.HasHostFeature(HostFeature::SSE41) && !exact &&
+               rounding_mode == FP::RoundingMode::ToNearest_TieAwayFromZero) {
+        fsize == 64 ? EmitFPRoundTiesAway<64>(code, ctx, inst)
+                    : EmitFPRoundTiesAway<32>(code, ctx, inst);
     } else {
         auto args = ctx.reg_alloc.GetArgumentInfo(inst);
         // See EmitFPRoundThunk
