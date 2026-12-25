@@ -42,6 +42,10 @@ constexpr u32 OutputColorInputOffset = 0x328;
 constexpr u32 OutputColorOffset = 0x348;
 constexpr u32 RenderLastRowOffset = 0x394;
 constexpr u32 RenderLastColumnOffset = 0x39c;
+/// The Duskbloods' output pass: the size of the region of its output it writes (1536x864 of
+/// 1920x1080 in handheld mode).
+constexpr u32 OutputRowsOffset = 0x358;
+constexpr u32 OutputColumnsOffset = 0x35c;
 
 struct Passes {
     u64 prepass;
