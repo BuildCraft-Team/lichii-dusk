@@ -41,6 +41,7 @@
 #include "core/hle/kernel/kernel.h"
 #include "core/hle/kernel/nx2_thread_stats.h"
 #include "core/memory.h"
+#include "core/read_trap_sequence.h"
 #include "video_core/gpu.h"
 #include "video_core/gpu_trace/recorder.h"
 #include "video_core/host1x/gpu_device_memory_manager.h"
@@ -815,6 +816,25 @@ struct Memory::Impl {
                 }
                 update_page_table_entries();
             } else {
+                // Pages that stay read-only on the host and have no read trap need only their
+                // table entries changed, as for any page uncached often. That takes no lock:
+                // read_trap_sequence tells whether RasterizerArmReadTraps may have read the
+                // entries from before, and then the locked path below repairs what it did. Until
+                // then such a page is Memory without host access: an access faults and is served
+                // through the entry's own pointer, like any slow access.
+                if (cached_use_sticky_ro) [[likely]] {
+                    const u64 begun = read_trap_sequence.Begin();
+                    if (ReadTrapSequence::Quiet(begun) &&
+                        !AnyArmedInRangeLockFree(first_page, page_end) &&
+                        (num_pages == 1 ? CanSkipUncacheStickyRoSinglePage(first_page)
+                                        : AllStickyUnarmedRoLockFree(first_page, page_end)))
+                        [[likely]] {
+                        update_page_table_entries();
+                        if (read_trap_sequence.Unchanged(begun)) [[likely]] {
+                            return;
+                        }
+                    }
+                }
                 // Lock order: read_trap_mutex -> fastmem_protect_mutex -> fastmem_ro_alloc_mutex.
                 // Hold fastmem_protect_mutex across host_buffer->Protect and
                 // update_page_table_entries() so RasterizerArmReadTraps cannot observe a stale
@@ -1171,6 +1191,8 @@ struct Memory::Impl {
         const u64 page_end = ((vaddr + size - 1) >> LICHII_PAGEBITS) + 1;
         std::scoped_lock lk{read_trap_mutex};
         std::scoped_lock flk{fastmem_protect_mutex};
+        // Before the first entry is read: see the lock-free uncache in RasterizerMarkRegionCached.
+        const ReadTrapSequence::Arming arming{read_trap_sequence};
         u64 run_begin = 0;
         u64 run_pages = 0;
         const auto protect_run = [&] {
@@ -2133,6 +2155,7 @@ struct Memory::Impl {
     std::atomic<size_t> armed_read_trap_count{};
     std::atomic<size_t> armed_overflow_count{};
     Common::NativeMutex read_trap_mutex;
+    ReadTrapSequence read_trap_sequence; ///< RasterizerArmReadTraps against lock-free uncaches
     std::array<std::atomic<FastmemRoL2*>, ARMED_L1_COUNT> fastmem_ro_l1{};
     std::vector<std::unique_ptr<FastmemRoL2>> fastmem_ro_l2_storage;
     Common::NativeMutex fastmem_ro_alloc_mutex;

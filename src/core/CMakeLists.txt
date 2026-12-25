@@ -1233,6 +1233,7 @@ add_library(core STATIC
     plugin/lichii_plugin.h
     plugin/plugin_host.cpp
     plugin/plugin_host.h
+    read_trap_sequence.h
     reporter.cpp
     reporter.h
     tools/freezer.cpp
