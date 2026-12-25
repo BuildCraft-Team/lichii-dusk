@@ -20,6 +20,7 @@
 #include <utility>
 #include <vector>
 
+#include "common/atomic_wait.h"
 #include "common/common_types.h"
 #include "common/container/unordered_map.h"
 #include "common/spin_recursive_mutex.h"
@@ -676,7 +677,7 @@ public:
         // BackLoop rechecks hook_requested after publishing back_waiting.
         if (back_waiting.load(std::memory_order_seq_cst)) {
             wake.fetch_add(1, std::memory_order_seq_cst);
-            wake.notify_one();
+            Common::AtomicNotifyOne(wake);
         }
     }
 
@@ -1728,7 +1729,7 @@ private:
     void NotifyFront() {
         if (front_waiting.load(std::memory_order_seq_cst)) {
             front_wake.fetch_add(1, std::memory_order_seq_cst);
-            front_wake.notify_one();
+            Common::AtomicNotifyOne(front_wake);
         }
     }
 

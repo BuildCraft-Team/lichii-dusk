@@ -19,6 +19,7 @@
 #endif
 
 #include "common/assert.h"
+#include "common/atomic_wait.h"
 #include "common/common_types.h"
 #include "common/scope_exit.h"
 
@@ -274,7 +275,7 @@ private:
             if (ready()) {
                 break;
             }
-            e_wake.wait(seen, std::memory_order_seq_cst);
+            Common::AtomicWait(e_wake, seen, std::memory_order_seq_cst);
         }
         e_waiting.store(false, std::memory_order_relaxed);
         return Waited::Parked;
@@ -289,7 +290,7 @@ private:
         std::atomic_thread_fence(std::memory_order_seq_cst);
         const u32 seen = r_wake.load(std::memory_order_seq_cst);
         if (!ready()) {
-            r_wake.wait(seen, std::memory_order_seq_cst);
+            Common::AtomicWait(r_wake, seen, std::memory_order_seq_cst);
         }
         r_sleeping.store(false, std::memory_order_relaxed);
     }
@@ -298,7 +299,7 @@ private:
         std::atomic_thread_fence(std::memory_order_seq_cst);
         if (r_sleeping.load(std::memory_order_seq_cst)) {
             r_wake.fetch_add(1, std::memory_order_seq_cst);
-            r_wake.notify_one();
+            Common::AtomicNotifyOne(r_wake);
         }
     }
 
@@ -306,7 +307,7 @@ private:
         std::atomic_thread_fence(std::memory_order_seq_cst);
         if (e_waiting.load(std::memory_order_seq_cst)) {
             e_wake.fetch_add(1, std::memory_order_seq_cst);
-            e_wake.notify_one();
+            Common::AtomicNotifyOne(e_wake);
         }
     }
 

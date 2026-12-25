@@ -447,7 +447,7 @@ void GpuSplit::Stop() {
     }
     back_thread.request_stop();
     wake.fetch_add(1, std::memory_order_seq_cst);
-    wake.notify_one();
+    Common::AtomicNotifyOne(wake);
     back_thread.join();
     if (render_follower) {
         render_follower->Stop();
@@ -596,7 +596,7 @@ void GpuSplit::PublishRing() {
     published.store(write_position, std::memory_order_seq_cst);
     if (back_waiting.load(std::memory_order_seq_cst)) {
         wake.fetch_add(1, std::memory_order_seq_cst);
-        wake.notify_one();
+        Common::AtomicNotifyOne(wake);
     }
 }
 
@@ -1320,7 +1320,7 @@ void GpuSplit::SleepForBack(u64 target, bool wait_for_idle, bool on_engine) {
     if (back_running.load(std::memory_order_seq_cst) &&
         (!Reached(target, on_engine, std::memory_order_seq_cst) ||
          (wait_for_idle && !back_quiet.load(std::memory_order_seq_cst)))) {
-        front_wake.wait(seen, std::memory_order_seq_cst);
+        Common::AtomicWait(front_wake, seen, std::memory_order_seq_cst);
     }
     front_waiting.store(false, std::memory_order_relaxed);
 }
@@ -2250,7 +2250,7 @@ void GpuSplit::BackLoop(std::stop_token stop_token) {
                 if (available == read_position && !stop_token.stop_requested() &&
                     !hook_requested.load(std::memory_order_seq_cst)) {
                     Count(g_acquire_stats.back_sleeps);
-                    wake.wait(seen, std::memory_order_seq_cst);
+                    Common::AtomicWait(wake, seen, std::memory_order_seq_cst);
                 }
                 back_waiting.store(false, std::memory_order_relaxed);
                 continue;
@@ -2313,7 +2313,7 @@ void GpuSplit::BackLoop(std::stop_token stop_token) {
     }
     back_running.store(false, std::memory_order_seq_cst);
     front_wake.fetch_add(1, std::memory_order_seq_cst);
-    front_wake.notify_all();
+    Common::AtomicNotifyAll(front_wake);
 }
 
 void GpuSplit::ReportAcquire() {

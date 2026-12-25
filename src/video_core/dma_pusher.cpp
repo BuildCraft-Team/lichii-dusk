@@ -19,6 +19,7 @@
 #endif
 
 #include "common/alignment.h"
+#include "common/atomic_wait.h"
 #include "common/scope_exit.h"
 #include "common/settings.h"
 #include "common/thread.h"
@@ -180,7 +181,7 @@ public:
         published.store(queued + 1, std::memory_order_seq_cst);
         if (sleeping.load(std::memory_order_seq_cst)) {
             wake.fetch_add(1, std::memory_order_seq_cst);
-            wake.notify_one();
+            Common::AtomicNotifyOne(wake);
         }
         return queued + 1;
     }
@@ -195,7 +196,7 @@ public:
             if (spins < 4096) {
                 CopierPause();
             } else {
-                completed.wait(done, std::memory_order_acquire);
+                Common::AtomicWait(completed, done, std::memory_order_acquire);
             }
         }
     }
@@ -208,7 +209,7 @@ private:
     ~SnapshotCopier() {
         thread.request_stop();
         wake.fetch_add(1, std::memory_order_seq_cst);
-        wake.notify_one();
+        Common::AtomicNotifyOne(wake);
     }
 
     void Loop(std::stop_token token) {
@@ -226,7 +227,7 @@ private:
                 sleeping.store(true, std::memory_order_seq_cst);
                 const u32 seen = wake.load(std::memory_order_seq_cst);
                 if (published.load(std::memory_order_seq_cst) == done && !token.stop_requested()) {
-                    wake.wait(seen, std::memory_order_seq_cst);
+                    Common::AtomicWait(wake, seen, std::memory_order_seq_cst);
                 }
                 sleeping.store(false, std::memory_order_relaxed);
                 continue;
@@ -234,7 +235,7 @@ private:
             for (; done != available; ++done) {
                 Copy(jobs[done % Capacity]);
                 completed.store(done + 1, std::memory_order_release);
-                completed.notify_all();
+                Common::AtomicNotifyAll(completed);
             }
         }
     }
