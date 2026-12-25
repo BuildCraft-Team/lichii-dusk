@@ -38,6 +38,27 @@
 #include "updater/update_dialog.h"
 #endif
 
+#ifdef __LLVM_INSTR_PROFILE_GENERATE
+// Recording builds for profile-guided optimization only. The runtime writes the profile at a clean
+// exit, so a stop from a launcher or a forced exit would lose the session: save it every minute.
+// Each write adds to the file, so the counters restart after it.
+#include <chrono>
+#include <thread>
+extern "C" int __llvm_profile_write_file(void);
+extern "C" void __llvm_profile_reset_counters(void);
+[[maybe_unused]] static const bool profile_saver_started = [] {
+    std::thread([] {
+        for (;;) {
+            std::this_thread::sleep_for(std::chrono::minutes(1));
+            if (__llvm_profile_write_file() == 0) {
+                __llvm_profile_reset_counters();
+            }
+        }
+    }).detach();
+    return true;
+}();
+#endif
+
 #ifdef _WIN32
 static void OverrideWindowsFont() {
     // Qt5 chooses these fonts on Windows and they have fairly ugly alphanumeric/cyrillic characters
