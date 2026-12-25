@@ -67,6 +67,9 @@ struct GPU::Impl {
 
     ~Impl() {
         NotifyShutdown();
+        // Not in NotifyShutdown: guest threads still run then and may hold the cache locks an
+        // unmap takes, and services queue more commands until they close.
+        gpu_thread.DropQueuedCommands();
         // Rasterizer teardown flushes commands and invalidates the bound engine's dirty flags.
         // Keep channels, their scheduler references, and the graphics context alive until then.
         renderer.reset();

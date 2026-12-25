@@ -53,6 +53,7 @@ add_executable(tests
     core/nx2_zip.cpp
     core/nx2_present_pacer.cpp
     core/nx2_present_queue.cpp
+    core/nx2_queued_release_teardown.cpp
     core/nx2_syncpoint_allocator.cpp
     core/nvdrv_syncpoint_complete.cpp
     core/nx2_fence_action.cpp

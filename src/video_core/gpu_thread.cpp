@@ -347,4 +347,10 @@ void ThreadManager::NotifyShutdown() {
     VideoCommon::GpuSplit::Get().Stop();
 }
 
+void ThreadManager::DropQueuedCommands() {
+    CommandDataContainer command;
+    while (state.queue.TryPop(command)) {
+    }
+}
+
 } // namespace VideoCommon::GPUThread

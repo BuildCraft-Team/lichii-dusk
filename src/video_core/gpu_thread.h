@@ -138,6 +138,12 @@ public:
 
     void NotifyShutdown();
 
+    /// Destroys the commands left in the queue without running them. Call it before the renderer
+    /// goes, once the GPU threads stopped and nothing queues work anymore: a command can be the
+    /// last owner of a memory mapping (nvhost_as_gpu::Nx2Release), which unmaps through the
+    /// renderer.
+    void DropQueuedCommands();
+
 private:
     /// Pushes a command to be executed by the GPU thread
     u64 PushCommand(CommandData&& command_data, bool block, bool is_async);
