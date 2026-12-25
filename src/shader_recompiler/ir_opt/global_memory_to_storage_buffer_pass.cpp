@@ -1696,8 +1696,7 @@ bool CollectStorageBuffers(IR::Block& block, IR::Inst& inst, StorageInfo& info, 
         } else if (!paired_found && it->second.loaded_low && candidates.size() == 1 &&
                    candidates.front().indirect != ~0U && it->second.loaded_complete &&
                    it->second.arrays.empty() && !IsGlobalMemoryWrite(inst) &&
-                   std::ranges::find(info.table_candidates, candidates.front()) ==
-                       info.table_candidates.end() &&
+                   !ContainsAddr(info.table_candidates, candidates.front()) &&
                    info.dominance && info.dominance->Dominates(it->second.loaded_low, &inst)) {
             // The binding is the pointer the access loaded, so its base is that pointer aligned
             // down (as BindGraphicsStorageBuffer binds it): index it directly.
