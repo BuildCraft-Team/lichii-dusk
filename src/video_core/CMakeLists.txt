@@ -304,6 +304,8 @@ add_library(video_core STATIC
     renderer_vulkan/pass_label.h
     renderer_vulkan/vk_scheduler.h
     renderer_vulkan/fragment_barrier_state.h
+    renderer_vulkan/pipeline_stores.h
+    renderer_vulkan/render_pass_stores.h
     renderer_vulkan/vk_shader_pool_reuse.h
     renderer_vulkan/vk_shader_util.cpp
     renderer_vulkan/vk_shader_util.h

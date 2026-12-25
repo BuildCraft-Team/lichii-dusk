@@ -33,6 +33,7 @@
 #include "video_core/gpu_split.h"
 #include "video_core/renderer_vulkan/vk_buffer_arena.h"
 #include "video_core/renderer_vulkan/fragment_barrier_state.h"
+#include "video_core/renderer_vulkan/render_pass_stores.h"
 #include "video_core/renderer_vulkan/pass_label.h"
 #include "video_core/renderer_vulkan/frame_pacer.h"
 #include "video_core/renderer_vulkan/vk_master_semaphore.h"
@@ -272,23 +273,24 @@ public:
         deferred_query_wfi = false;
     }
 
-    void NoteRenderPassStores() {
+    /// A draw in the active render pass writes `stores`, so EndRenderPass makes them visible.
+    void NoteRenderPassStores(const ShaderStores& stores) {
         JoinRecorders();
         if (state.renderpass != VK_NULL_HANDLE) {
-            render_pass_has_stores = true;
+            render_pass_stores |= stores;
         }
     }
 
     bool RenderPassHasStores() const {
         JoinRecorders();
-        return render_pass_has_stores;
+        return static_cast<bool>(render_pass_stores);
     }
 
     /// Transform feedback was begun inside the active render pass, so EndRenderPass needs an XFB barrier.
     void NoteTransformFeedbackUsed() noexcept {
         render_pass_used_xfb = true;
         // XFB writes buffers inside the pass: a WFI must end it (no DEFER_RP_WFI deferral).
-        render_pass_has_stores = true;
+        render_pass_stores |= ShaderStores::Any();
     }
 
     /// A dispatch was recorded: the next render pass must see what it wrote.
@@ -772,7 +774,7 @@ private:
 
     std::unique_ptr<MasterSemaphore> master_semaphore;
     FragmentBarrierState fragment_barrier;
-    bool render_pass_has_stores{};
+    ShaderStores render_pass_stores{};
     bool render_pass_used_xfb{};
     bool compute_writes_pending{};
     bool graphics_pipeline_missing{};

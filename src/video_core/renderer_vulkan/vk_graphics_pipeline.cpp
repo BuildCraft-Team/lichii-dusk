@@ -21,6 +21,7 @@
 #include "video_core/renderer_vulkan/pipeline_build_failure.h"
 #include "video_core/renderer_vulkan/pipeline_build_trace.h"
 #include "video_core/renderer_vulkan/pipeline_helper.h"
+#include "video_core/renderer_vulkan/pipeline_stores.h"
 
 #include "common/bit_field.h"
 #include "common/zstd_compression.h"
@@ -476,11 +477,8 @@ GraphicsPipeline::GraphicsPipeline(
     const auto any_written = [](const auto& descriptors) {
         return std::ranges::any_of(descriptors, [](const auto& desc) { return desc.is_written; });
     };
-    writes_storage = std::ranges::any_of(stage_infos, [&](const Shader::Info& info) {
-        return info.stores_global_memory || info.has_unrouted_global_write ||
-               info.uses_atomic_image_u32 || any_written(info.storage_buffers_descriptors) ||
-               any_written(info.image_descriptors) || any_written(info.image_buffer_descriptors);
-    });
+    shader_stores = StoresOf(stage_infos);
+    writes_storage = static_cast<bool>(shader_stores);
     texture_memo_eligible = std::ranges::all_of(stage_infos, [](const Shader::Info& info) {
         return info.texture_buffer_descriptors.empty() && info.image_buffer_descriptors.empty() &&
                info.image_descriptors.empty() &&
@@ -2182,7 +2180,7 @@ void GraphicsPipeline::RecordBinding(const PreparedBinding& binding,
                                      const DescriptorUpdateEntry* descriptor_data,
                                      PendingDescriptorBind* pending_bind) {
     if (writes_storage) {
-        scheduler.NoteRenderPassStores();
+        scheduler.NoteRenderPassStores(shader_stores);
     }
     if (!IsBuilt()) {
         // Wait for the pipeline to be built
