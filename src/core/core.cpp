@@ -1000,6 +1000,8 @@ System::System(Service::Account::ProfileStorage profile_storage)
 
 System::~System() {
     Plugin::Unload();
+    // The timing thread registers with the kernel, which is destroyed before core_timing.
+    impl->core_timing.Reset();
 }
 
 CpuManager& System::GetCpuManager() {
