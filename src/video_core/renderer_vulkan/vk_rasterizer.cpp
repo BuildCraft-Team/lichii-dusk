@@ -4856,6 +4856,8 @@ void RasterizerVulkan::DispatchCompute() {
         // it), so the bind Configure prepared is recorded with the dispatch, not before it.
         const auto [buffer, offset] =
             VideoCommon::ObtainIndirectBuffer(buffer_cache, *indirect_address);
+        // After such a submit the bind reads its descriptors a tick later than they were stamped.
+        descriptor_buffer_ring.TouchFrame(scheduler);
         scheduler.RequestOutsideRenderPassOperationContext();
         scheduler.NoteComputeWrites();
         scheduler.TraceComputePipeline(pipeline->ShaderHash());
