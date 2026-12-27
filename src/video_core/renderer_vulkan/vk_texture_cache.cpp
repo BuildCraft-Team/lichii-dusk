@@ -2350,16 +2350,16 @@ bool TextureCacheRuntime::UpscaleWithFsr3(Framebuffer* dst_framebuffer, ImageVie
     }
     scheduler.MarkGpu(Scheduler::GpuMark::UpscaleBegin);
 #ifdef EGLANTINE_STREAMLINE
-    // Switching between DLSS and FSR 3.1 (the status bar's upscaler button) starts the history
-    // again; both upscalers stay allocated, so switching back costs nothing more.
-    const bool dlss = UsesNvidiaDlss();
-    reset = reset || dlss != temporal_dlss;
-    temporal_dlss = dlss;
+    // Whichever of DLSS and FSR 3.1 did not make the last frame has an old history: the user
+    // switched (the status bar's upscaler button), or DLSS failed for a frame. Both upscalers stay
+    // allocated, so switching back costs nothing more.
     if (UpscaleWithDlss(dst_framebuffer, input_color, motion_vectors, depth, render_size, jitter,
-                        motion_scale, reset, max_render_size)) {
+                        motion_scale, reset || !temporal_dlss, max_render_size)) {
+        temporal_dlss = true;
         VideoCommon::Nx2Perf::g_upscaler.store(2, std::memory_order_relaxed);
         return true;
     }
+    reset |= std::exchange(temporal_dlss, false);
 #endif
     if (fsr3_unsupported) {
         return false;
