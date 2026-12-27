@@ -132,25 +132,49 @@ std::vector<fs::path> ReadList(const fs::path& file) {
     return list;
 }
 
+// Without this a power loss can keep the renames and lose the contents: the journal that undoes
+// them, or the new files. Best effort: some drives refuse it, and the update goes on without.
+void SyncToDisk(const fs::path& file) {
+#ifdef _WIN32
+    const HANDLE handle =
+        CreateFileW(file.c_str(), GENERIC_WRITE,
+                    FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+                    FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (handle != INVALID_HANDLE_VALUE) {
+        FlushFileBuffers(handle);
+        CloseHandle(handle);
+    }
+#else
+    if (const int fd = open(file.c_str(), O_RDONLY | O_CLOEXEC); fd >= 0) {
+        fsync(fd);
+        close(fd);
+    }
+#endif
+}
+
 bool WriteText(const fs::path& file, std::string_view text) {
     std::ofstream stream{file, std::ios::binary | std::ios::trunc};
     stream << text;
     stream.flush();
+    SyncToDisk(file);
     return stream.good();
 }
 
 class Journal {
 public:
-    explicit Journal(const fs::path& path) : stream{path, std::ios::binary | std::ios::trunc} {}
+    explicit Journal(const fs::path& path)
+        : file{path}, stream{path, std::ios::binary | std::ios::trunc} {}
 
-    // The line reaches the OS before the step it announces is taken.
+    // The line reaches the disk before the step it announces is taken.
     bool Write(std::string_view kind, const fs::path& path) {
         stream << kind << ' ' << ToUtf8(path) << '\n';
         stream.flush();
+        SyncToDisk(file);
         return stream.good();
     }
 
 private:
+    fs::path file;
     std::ofstream stream;
 };
 
@@ -216,6 +240,7 @@ Outcome Swap(const fs::path& install_dir, const fs::path& package, const fs::pat
         if (!it->is_regular_file(ec) || IsMetadata(relative) || IsProtected(relative)) {
             continue;
         }
+        SyncToDisk(it->path());
         files.push_back(relative);
     }
     const auto is_exe = [&](const fs::path& relative) {
