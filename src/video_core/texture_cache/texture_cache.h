@@ -2816,7 +2816,9 @@ bool TextureCache<P>::ColorTargetWrittenBeforeThisFrame(u32 index) noexcept {
         return false;
     }
     const ImageBase& image = slot_images[image_id];
-    return image.first_written_frame != 0 && image.first_written_frame < frame_tick + 1;
+    // Not once the guest wrote it: the draw asks before that write is uploaded (upstream #3930).
+    return False(image.flags & ImageFlagBits::CpuModified) && image.first_written_frame != 0 &&
+           image.first_written_frame < frame_tick + 1;
 }
 
 template <class P>
@@ -2916,9 +2918,11 @@ ImageViewId TextureCache<P>::VisitImageView(u32 index, bool compute) {
             table.bound_ids[index] = pair->second;
             return NULL_IMAGE_VIEW_ID;
         }
-        prepare_sampled(pair->second);
-        table.bound_ids[index] = pair->second;
-        return pair->second;
+        // Preparing can rescale the image, which erases `pair` (upstream #4043).
+        const ImageViewId view_id = pair->second;
+        table.bound_ids[index] = view_id;
+        prepare_sampled(view_id);
+        return view_id;
     }
     table.bound_ids[index] = NULL_IMAGE_VIEW_ID;
     return NULL_IMAGE_VIEW_ID;
