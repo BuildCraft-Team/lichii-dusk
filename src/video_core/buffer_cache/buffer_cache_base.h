@@ -1167,9 +1167,6 @@ private:
     [[nodiscard]] bool UniformRangeKept(size_t stage, u32 index, DAddr device_addr,
                                         u32 size) const noexcept;
     void NoteUniformWrite(DAddr device_addr, u64 size) {
-        if constexpr (!IS_OPENGL && StreamUniformReusable<Runtime>) {
-            uniform_stream_reuse.InvalidateRecentRange(device_addr, device_addr + size);
-        }
         UniformKeep& keep = uniform_keep;
         if (keep.memory_writes.size() == keep.memory_writes.capacity()) {
             keep.memory_writes_lost = true;
@@ -1198,7 +1195,6 @@ private:
         /// gpu_memory then: another one's HostPointerSerial can be the same number
         const Tegra::MemoryManager* gpu_memory{};
         u64 kept{};
-        u64 recent_kept{};
         u64 streamed_binds{};
         u64 verified{};
         u64 mismatches{};

@@ -170,12 +170,11 @@ void BufferCache<P>::TickFrame() {
         UniformKeep& keep = uniform_keep;
         if (Nx2Profile::Enabled() || ubo_keep_verify) {
             LOG_INFO(HW_GPU,
-                     "Uniform keeps in 600 frames: {} kept ({} recent), {} streamed, {} verified, "
+                     "Uniform keeps in 600 frames: {} kept, {} streamed, {} verified, "
                      "{} verify mismatches",
-                     keep.kept, keep.recent_kept, keep.streamed_binds, keep.verified,
-                     keep.mismatches);
+                     keep.kept, keep.streamed_binds, keep.verified, keep.mismatches);
         }
-        keep.kept = keep.recent_kept = keep.streamed_binds = keep.verified = keep.mismatches = 0;
+        keep.kept = keep.streamed_binds = keep.verified = keep.mismatches = 0;
     }
     if (frame_tick % 600 == 0 && !uploaded_buffer_ranges.empty()) {
         for (const auto& [address, size] : uploaded_buffer_ranges) {
@@ -2155,20 +2154,9 @@ void BufferCache<P>::BeginGraphicsUniforms(const Nx2FastDraw::Delta* delta) {
     if (!known) {
         keep.clean = {};
         keep.clean_stages_mask = 0;
-        if constexpr (!IS_OPENGL && StreamUniformReusable<Runtime>) {
-            uniform_stream_reuse.ClearRecent();
-        }
     } else {
         const size_t num_mem = keep.memory_writes.size();
         const u32 num_dev = delta->num_device_writes;
-        if constexpr (!IS_OPENGL && StreamUniformReusable<Runtime>) {
-            if (num_dev != 0) {
-                for (u32 write = 0; write < num_dev; ++write) {
-                    uniform_stream_reuse.InvalidateRecentRange(delta->device_begin[write],
-                                                               delta->device_end[write]);
-                }
-            }
-        }
         if (keep.clean_stages_mask != 0) {
             if (num_mem == 0 && num_dev == 0) [[likely]] {
                 u8 stages = keep.clean_stages_mask;
@@ -3281,31 +3269,6 @@ void BufferCache<P>::BindHostGraphicsUniformBufferImpl(size_t stage, u32 index, 
                         ++uniform_keep.kept;
                         return;
                     }
-                } else if (!nx2_owes && uniform_reuse_enabled) {
-                    if (ubo_keep_verify) {
-                        if (VideoCommon::RecentUniformMatches(uniform_stream_reuse, runtime,
-                                                              device_addr, size)) {
-                            ++uniform_keep.verified;
-                            if (!VideoCommon::RecentUniformHolds<Runtime>(
-                                    uniform_stream_reuse, device_memory, device_addr, size)) {
-                                if (uniform_keep.mismatches++ < 16) {
-                                    LOG_ERROR(HW_GPU,
-                                              "Uniform recent verify: stage {} slot {} at "
-                                              "{:#x}+{:#x} changed",
-                                              stage, index, device_addr, size);
-                                }
-                            }
-                        }
-                    } else if (VideoCommon::RebindRecentUniform(uniform_stream_reuse, runtime,
-                                                                stage, index, device_addr, size)) {
-                        uniform_keep.clean[stage] |= 1u << index;
-                        uniform_keep.clean_stages_mask |= static_cast<u8>(1u << stage);
-                        uniform_keep.ranges[stage][index] = {device_addr, size};
-                        channel_state->fast_bound_uniform_buffers[stage] |= 1u << binding_index;
-                        channel_state->uniform_buffer_binding_sizes[stage][binding_index] = size;
-                        ++uniform_keep.recent_kept;
-                        return;
-                    }
                 }
                 uniform_keep.clean[stage] &= ~(1u << index);
                 if (uniform_keep.clean[stage] == 0) {
@@ -3321,9 +3284,6 @@ void BufferCache<P>::BindHostGraphicsUniformBufferImpl(size_t stage, u32 index, 
                         uniform_stream_reuse, runtime, device_memory, stage, index, binding_index,
                         device_addr, size);
                     if (streamed) {
-                        const auto& slot = uniform_stream_reuse.slots[stage][index];
-                        uniform_stream_reuse.NoteRecent(device_addr, size, slot.tick, slot.ref,
-                                                        slot.mapped_ptr);
                         uniform_keep.clean[stage] |= 1u << index;
                         uniform_keep.clean_stages_mask |= static_cast<u8>(1u << stage);
                         uniform_keep.ranges[stage][index] = {device_addr, size};
@@ -3383,32 +3343,6 @@ void BufferCache<P>::BindHostGraphicsUniformBufferImpl(size_t stage, u32 index, 
                 channel_state->fast_bound_uniform_buffers[stage] |= 1u << binding_index;
                 channel_state->uniform_buffer_binding_sizes[stage][binding_index] = size;
                 ++uniform_keep.kept;
-                return;
-            }
-        } else if (!native_bank && !nx2_owes && uniform_reuse_enabled) {
-            if (ubo_keep_verify) {
-                if (VideoCommon::RecentUniformMatches(uniform_stream_reuse, runtime, device_addr,
-                                                      size)) {
-                    ++uniform_keep.verified;
-                    verify_kept = true;
-                    if (!VideoCommon::RecentUniformHolds<Runtime>(
-                            uniform_stream_reuse, device_memory, device_addr, size)) {
-                        if (uniform_keep.mismatches++ < 16) {
-                            LOG_ERROR(HW_GPU,
-                                      "Uniform recent verify: stage {} slot {} at {:#x}+{:#x} "
-                                      "changed",
-                                      stage, index, device_addr, size);
-                        }
-                    }
-                }
-            } else if (VideoCommon::RebindRecentUniform(uniform_stream_reuse, runtime, stage, index,
-                                                        device_addr, size)) {
-                uniform_keep.clean[stage] |= 1u << index;
-                uniform_keep.clean_stages_mask |= static_cast<u8>(1u << stage);
-                uniform_keep.ranges[stage][index] = {device_addr, size};
-                channel_state->fast_bound_uniform_buffers[stage] |= 1u << binding_index;
-                channel_state->uniform_buffer_binding_sizes[stage][binding_index] = size;
-                ++uniform_keep.recent_kept;
                 return;
             }
         }
@@ -3490,9 +3424,6 @@ void BufferCache<P>::BindHostGraphicsUniformBufferImpl(size_t stage, u32 index, 
                                                                 device_memory, stage, index,
                                                                 binding_index, device_addr, size);
                 if (streamed) {
-                    const auto& slot = uniform_stream_reuse.slots[stage][index];
-                    uniform_stream_reuse.NoteRecent(device_addr, size, slot.tick, slot.ref,
-                                                    slot.mapped_ptr);
                     uniform_keep.clean[stage] |= 1u << index;
                     uniform_keep.clean_stages_mask |= static_cast<u8>(1u << stage);
                     uniform_keep.ranges[stage][index] = {device_addr, size};
