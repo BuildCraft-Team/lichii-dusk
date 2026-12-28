@@ -35,6 +35,10 @@ struct TestAsyncBuffer {
 
 struct TestRuntime {
     TestAsyncBuffer DownloadStagingBuffer(size_t size, bool deferred = false) {
+        if (no_staging_memory) {
+            ++refused_staging;
+            throw std::bad_alloc();
+        }
         REQUIRE(deferred);
         staging.resize(size);
         ++downloads;
@@ -49,6 +53,10 @@ struct TestRuntime {
         // one.
         if (!allow_cpu_uploads) {
             REQUIRE(deferred);
+        }
+        if (no_staging_memory) {
+            ++refused_staging;
+            throw std::bad_alloc();
         }
         staging.resize(size);
         return {staging};
@@ -103,6 +111,9 @@ struct TestRuntime {
     /// allow_cpu_uploads is set.
     std::vector<GPUVAddr> uploaded;
     bool allow_cpu_uploads{};
+    /// As when Vulkan refuses every transfer buffer.
+    bool no_staging_memory{};
+    u32 refused_staging{};
 };
 
 struct TestImage : VideoCommon::ImageBase {
@@ -230,6 +241,28 @@ struct TextureCacheTestAccess {
         cache.FinishAsyncOverlapDownloads(false);
     }
     template <class C>
+    static void Refresh(C& cache, ImageId id) {
+        cache.RefreshContents(cache.slot_images[id], id);
+    }
+    template <class C>
+    static void PassFrames(C& cache, u64 frames) {
+        cache.frame_tick += frames;
+    }
+    template <class C>
+    static void CollectOutOfMemory(C& cache) {
+        cache.RunGarbageCollector(true, false);
+    }
+    template <class C>
+    static bool Exists(const C& cache, ImageId id) {
+        return cache.slot_images.contains(id);
+    }
+    template <class C>
+    static void AddAlloc(C& cache, ImageId id) {
+        const auto alloc = cache.slot_image_allocs.insert();
+        cache.image_allocs_table.emplace(cache.slot_images[id].gpu_addr, alloc);
+        cache.slot_image_allocs[alloc].images.push_back(id);
+    }
+    template <class C>
     static bool QueueEviction(C& cache, ImageId id) {
         return cache.QueueEvictionDownload(id);
     }
@@ -261,9 +294,7 @@ struct TextureCacheTestAccess {
     }
     template <class C>
     static void Delete(C& cache, ImageId id) {
-        const auto alloc = cache.slot_image_allocs.insert();
-        cache.image_allocs_table.emplace(cache.slot_images[id].gpu_addr, alloc);
-        cache.slot_image_allocs[alloc].images.push_back(id);
+        AddAlloc(cache, id);
         cache.UnregisterImage(id);
         cache.DeleteImage(id);
     }
@@ -530,6 +561,65 @@ TEST_CASE("The collector's copy of a GPU-written image lands without a wait",
         CHECK(f.bytes[0] == 0);
         CHECK(f.bytes[0x4000] == 0);
         CHECK(gpu_modified());
+    }
+}
+
+TEST_CASE("Without memory for a transfer buffer, a texture waits for a later try",
+          "[video_core][texture_cache][staging_memory]") {
+    using VideoCommon::ImageFlagBits;
+    Fixture f;
+    auto& cache = *f.cache;
+    const auto id = Access::Insert(cache, MakeInfo(), 0x100000, 0x10000);
+    const auto has = [&](ImageFlagBits flag) {
+        return True(Access::Image(cache, id).flags & flag);
+    };
+
+    SECTION("An upload") {
+        f.runtime.allow_cpu_uploads = true;
+        f.runtime.no_staging_memory = true;
+        REQUIRE(has(ImageFlagBits::CpuModified));
+        REQUIRE_NOTHROW(Access::Refresh(cache, id));
+        CHECK(has(ImageFlagBits::CpuModified));
+        CHECK_FALSE(has(ImageFlagBits::Tracked));
+        CHECK(f.runtime.uploaded.empty());
+
+        f.runtime.no_staging_memory = false;
+        Access::Refresh(cache, id);
+        CHECK_FALSE(has(ImageFlagBits::CpuModified));
+        CHECK(f.runtime.uploaded.size() == 1);
+    }
+    SECTION("The collector's write-backs") {
+        const auto other = Access::Insert(cache, MakeInfo(), 0x104000, 0x14000);
+        const auto clean = Access::Insert(cache, MakeInfo(), 0x108000, 0x18000);
+        for (const auto written : {id, other}) {
+            Access::WriteGpu(cache, written,
+                             std::vector<u8>(Access::Image(cache, id).unswizzled_size_bytes, 0xA5));
+        }
+        Access::Image(cache, other).flags |= ImageFlagBits::BadOverlap;
+        Access::AddAlloc(cache, clean);
+
+        f.runtime.no_staging_memory = true;
+        Access::PassFrames(cache, 1000);
+        REQUIRE_NOTHROW(Access::CollectOutOfMemory(cache));
+        // Each refusal waits for the GPU, so it asks once; the texture that needs no write-back
+        // still goes.
+        CHECK(f.runtime.refused_staging == 1);
+        CHECK(Access::Exists(cache, id));
+        CHECK(Access::Exists(cache, other));
+        CHECK_FALSE(Access::Exists(cache, clean));
+        CHECK(f.bytes[0] == 0);
+        CHECK(f.bytes[0x4000] == 0);
+
+        // Not again within 60 frames, even with memory; then as usual.
+        f.runtime.no_staging_memory = false;
+        REQUIRE(Access::QueueEviction(cache, id));
+        CHECK(f.runtime.downloads == 0);
+        Access::PassFrames(cache, 60);
+        REQUIRE(Access::QueueEviction(cache, id));
+        CHECK(f.runtime.downloads == 1);
+        f.runtime.completed_tick = 1;
+        cache.TickFrame();
+        CHECK(f.bytes[0] == 0xA5);
     }
 }
 

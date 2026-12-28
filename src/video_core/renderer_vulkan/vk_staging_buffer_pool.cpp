@@ -269,8 +269,11 @@ StagingBufferRef StagingBufferPool::CreateStagingBuffer(size_t size, MemoryUsage
                       return stream_ring.TakeAtCursor(size, is_free);
                   });
         if (!offset) {
-            LOG_CRITICAL(Render_Vulkan, "No memory for a {} byte staging buffer (usage {})", size,
-                         static_cast<u32>(usage));
+            // The texture cache goes on and asks again.
+            if (logged <= 32) {
+                LOG_CRITICAL(Render_Vulkan, "No memory for a {} byte staging buffer (usage {})",
+                             size, static_cast<u32>(usage));
+            }
             throw vk::Exception(VK_ERROR_OUT_OF_DEVICE_MEMORY);
         }
         if (logged <= 32) {

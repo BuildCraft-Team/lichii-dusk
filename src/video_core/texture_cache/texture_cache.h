@@ -295,6 +295,9 @@ void TextureCache<P>::RunGarbageCollector(bool out_of_memory, bool at_critical) 
         if (out_must_download != nullptr) {
             *out_must_download = must_download;
         }
+        if (frame_tick < download_oom_retry_frame && IsDownloadable(image)) {
+            return false; // no memory to write it back through: it stays for now
+        }
         if ((!aggressive_mode && !evict_old_costly &&
              True(image.flags & ImageFlagBits::CostlyLoad)) ||
             (!high_priority_mode && must_download)) {
@@ -342,10 +345,13 @@ void TextureCache<P>::RunGarbageCollector(bool out_of_memory, bool at_critical) 
         const bool covered =
             overlap_writeback && OverlapHasNewerData(image_id, image, keep, &keep_ticks);
         if (must_download) {
+            auto map = TryDownloadStagingBuffer(image.unswizzled_size_bytes, false);
+            if (!map) {
+                return false;
+            }
             gc_waited_frame = frame_tick;
-            auto map = runtime.DownloadStagingBuffer(image.unswizzled_size_bytes);
             const auto copies = FullDownloadCopies(image.info);
-            image.DownloadMemory(map, copies);
+            image.DownloadMemory(*map, copies);
             runtime.Finish();
             bool written;
             try {
@@ -357,7 +363,7 @@ void TextureCache<P>::RunGarbageCollector(bool out_of_memory, bool at_critical) 
                 }
                 KeepRanges newer;
                 KeepNewerLanded(image, image.modification_tick, newer, queued);
-                written = WriteBackImage(image, copies, map.mapped_span, newer);
+                written = WriteBackImage(image, copies, map->mapped_span, newer);
             } catch (const std::bad_alloc&) {
                 NoteHostOutOfMemory("write back", image);
                 return false;
@@ -379,13 +385,16 @@ void TextureCache<P>::RunGarbageCollector(bool out_of_memory, bool at_critical) 
             }
             ++gc_download_deletes;
         } else if (overlap_writeback && !covered) {
-            download_queued = true;
-            NoteOverlapWriteback(image);
             // Deferred also when waiting: a later image's synchronous download in this pass
             // finishes the GPU work, after which the pool would hand this buffer out again.
-            auto map = runtime.DownloadStagingBuffer(image.unswizzled_size_bytes, true);
+            auto map = TryDownloadStagingBuffer(image.unswizzled_size_bytes, true);
+            if (!map) {
+                return false;
+            }
+            download_queued = true;
+            NoteOverlapWriteback(image);
             auto copies = FullDownloadCopies(image.info);
-            image.DownloadMemory(map, copies);
+            image.DownloadMemory(*map, copies);
             overlap_downloads.push_back(OverlapDownload{
                 .tick = image.modification_tick,
                 .gpu_addr = image.gpu_addr,
@@ -393,7 +402,7 @@ void TextureCache<P>::RunGarbageCollector(bool out_of_memory, bool at_critical) 
                 .size = image.guest_size_bytes,
                 .info = image.info,
                 .copies = std::move(copies),
-                .map = std::move(map),
+                .map = std::move(*map),
                 .keep = keep,
                 .keep_ticks = keep_ticks,
                 .address_space = image.address_space,
@@ -614,14 +623,17 @@ bool TextureCache<P>::QueueEvictionDownload(ImageId image_id) {
             return false;
         }
         Image& image = slot_images[image_id];
-        auto map = runtime.DownloadStagingBuffer(image.unswizzled_size_bytes, true);
-        image.DownloadMemory(map, FullDownloadCopies(image.info));
+        const auto map = TryDownloadStagingBuffer(image.unswizzled_size_bytes, true);
+        if (!map) {
+            return true; // the image stays, and the collector comes back to it
+        }
+        image.DownloadMemory(*map, FullDownloadCopies(image.info));
         eviction_downloads.push_back(EvictionDownload{
             .gpu_tick = runtime.CurrentTick(),
             .image_id = image_id,
             .modification_tick = image.modification_tick,
             .load_tick = image.load_tick,
-            .map = map,
+            .map = *map,
         });
         return true;
     } else {
@@ -1068,9 +1080,12 @@ void TextureCache<P>::WriteBackBadOverlaps(ImageId new_image_id) {
                     if (OverlapHasNewerData(id, overlap, keep, &keep_ticks)) {
                         continue;
                     }
-                    auto map = runtime.DownloadStagingBuffer(overlap.unswizzled_size_bytes, true);
+                    const auto map = TryDownloadStagingBuffer(overlap.unswizzled_size_bytes, true);
+                    if (!map) {
+                        break; // the new image loads what guest memory holds
+                    }
                     auto copies = FullDownloadCopies(overlap.info);
-                    overlap.DownloadMemory(map, copies);
+                    overlap.DownloadMemory(*map, copies);
                     device_memory.UpdatePagesCachedCount(overlap.cpu_addr,
                                                          overlap.guest_size_bytes, 1);
                     async_overlap_downloads.push_back(AsyncOverlapDownload{
@@ -1080,7 +1095,7 @@ void TextureCache<P>::WriteBackBadOverlaps(ImageId new_image_id) {
                         .size = overlap.guest_size_bytes,
                         .info = overlap.info,
                         .copies = std::move(copies),
-                        .map = map,
+                        .map = *map,
                         .cancelled = false,
                         .keep = keep,
                         .keep_ticks = keep_ticks,
@@ -4322,6 +4337,20 @@ void TextureCache<P>::DownloadImageIntoBuffer(typename TextureCache<P>::Image* i
 }
 
 template <class P>
+auto TextureCache<P>::TryDownloadStagingBuffer(size_t size, bool deferred)
+    -> std::optional<DownloadBuffer> {
+    if (frame_tick < download_oom_retry_frame) {
+        return std::nullopt;
+    }
+    try {
+        return runtime.DownloadStagingBuffer(size, deferred);
+    } catch (const std::bad_alloc&) {
+        download_oom_retry_frame = frame_tick + 60;
+        return std::nullopt;
+    }
+}
+
+template <class P>
 void TextureCache<P>::NoteHostOutOfMemory(std::string_view operation, const ImageBase& image) {
     swizzle_data_buffer.release();
     unswizzle_data_buffer.release();
@@ -4483,26 +4512,29 @@ void TextureCache<P>::RefreshContents(Image& image, ImageId image_id) {
     const u64 trace_faults = tc_trace ? Common::GetProcessPageFaults() : 0;
     auto trace_staged = trace_begin;
     upload_trace = {};
-    const bool chunked = UploadInChunks(image);
-    if (!chunked) {
-        auto staging = runtime.UploadStagingBuffer(MapSizeBytes(image));
-        if (tc_trace) {
-            trace_staged = TraceClock::now();
-        }
-        try {
-            UploadImageContents(image, staging);
-        } catch (const std::bad_alloc&) {
-            image.flags |= ImageFlagBits::CpuModified;
-            image.load_tick = previous_load_tick;
-            image.storage_written_levels = previous_storage_written_levels;
-            if (False(image.flags & ImageFlagBits::Sparse) ||
-                True(image.flags & ImageFlagBits::Registered)) {
-                UntrackImage(image, image_id);
+    bool chunked = false;
+    try {
+        chunked = UploadInChunks(image);
+        if (!chunked) {
+            auto staging = runtime.UploadStagingBuffer(MapSizeBytes(image));
+            if (tc_trace) {
+                trace_staged = TraceClock::now();
             }
-            NoteHostOutOfMemory("upload", image);
-            runtime.TransitionImageLayout(image);
-            return;
+            UploadImageContents(image, staging);
         }
+    } catch (const std::bad_alloc&) {
+        image.flags |= ImageFlagBits::CpuModified;
+        image.load_tick = previous_load_tick;
+        image.storage_written_levels = previous_storage_written_levels;
+        if (False(image.flags & ImageFlagBits::Sparse) ||
+            True(image.flags & ImageFlagBits::Registered)) {
+            UntrackImage(image, image_id);
+        }
+        NoteHostOutOfMemory("upload", image);
+        runtime.TransitionImageLayout(image);
+        return;
+    }
+    if (!chunked) {
         runtime.InsertUploadMemoryBarrier();
     }
     ++images_uploaded;

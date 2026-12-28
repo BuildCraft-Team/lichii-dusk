@@ -1395,12 +1395,28 @@ void TextureCacheRuntime::Finish() {
     scheduler.Finish();
 }
 
+namespace {
+/// Vulkan's refusal for lack of memory as std::bad_alloc, for which the texture cache keeps the
+/// image for a later try.
+StagingBufferRef RequestStaging(StagingBufferPool& pool, size_t size, MemoryUsage usage,
+                                bool deferred) {
+    try {
+        return pool.Request(size, usage, deferred);
+    } catch (const vk::Exception& exception) {
+        if (exception.GetResult() == VK_ERROR_OUT_OF_DEVICE_MEMORY) {
+            throw std::bad_alloc();
+        }
+        throw;
+    }
+}
+} // Anonymous namespace
+
 StagingBufferRef TextureCacheRuntime::UploadStagingBuffer(size_t size, bool deferred) {
-    return staging_buffer_pool.Request(size, MemoryUsage::Upload, deferred);
+    return RequestStaging(staging_buffer_pool, size, MemoryUsage::Upload, deferred);
 }
 
 StagingBufferRef TextureCacheRuntime::DownloadStagingBuffer(size_t size, bool deferred) {
-    return staging_buffer_pool.Request(size, MemoryUsage::Download, deferred);
+    return RequestStaging(staging_buffer_pool, size, MemoryUsage::Download, deferred);
 }
 
 void TextureCacheRuntime::FreeDeferredStagingBuffer(StagingBufferRef& ref) {

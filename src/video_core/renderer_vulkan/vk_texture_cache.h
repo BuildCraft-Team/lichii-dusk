@@ -110,6 +110,7 @@ public:
 
     void Finish();
 
+    /// Both throw std::bad_alloc when there is no memory for the buffer.
     StagingBufferRef UploadStagingBuffer(size_t size, bool deferred = false);
 
     StagingBufferRef DownloadStagingBuffer(size_t size, bool deferred = false);

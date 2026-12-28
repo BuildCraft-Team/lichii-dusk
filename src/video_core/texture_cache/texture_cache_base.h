@@ -698,6 +698,11 @@ private:
     void RefreshContents(Image& image, ImageId image_id);
     void NoteHostOutOfMemory(std::string_view operation, const ImageBase& image);
 
+    using DownloadBuffer = decltype(std::declval<Runtime&>().DownloadStagingBuffer(size_t{}, true));
+    /// A staging buffer to write an image back through. Nothing when there is no memory for one,
+    /// nor for the next 60 frames: each refusal waits for the GPU.
+    std::optional<DownloadBuffer> TryDownloadStagingBuffer(size_t size, bool deferred);
+
     /// Upload data from guest to an image
     template <typename StagingBuffer>
     void UploadImageContents(Image& image, StagingBuffer& staging_buffer);
@@ -1248,6 +1253,7 @@ private:
     Common::ScratchBuffer<u8> swizzle_data_buffer;
     Common::ScratchBuffer<u8> unswizzle_data_buffer;
     u64 host_oom_retry_frame{};
+    u64 download_oom_retry_frame{};
     u64 host_oom_failures{};
     std::chrono::steady_clock::time_point host_oom_log_time{};
     /// What the last CPU upload spent touching, reading and untiling guest memory, for
