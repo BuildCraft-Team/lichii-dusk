@@ -1503,6 +1503,39 @@ void GpuSplit::DeferFunction(std::function<void()>&& func, Writes writes) {
         0, writes);
 }
 
+// Whether the queued entries begin the next instance of the loop the draw before them starts, with
+// nothing but draw parameters in between. EDEN_NX2_DRAW_LOOPS_ONCE=0 always says no.
+bool GpuSplit::InstanceLoopFollows(std::span<const u64> entries) {
+    using Tegra::Engines::Maxwell3D;
+    static const bool enabled = [] {
+        const char* const value = std::getenv("EDEN_NX2_DRAW_LOOPS_ONCE");
+        return value == nullptr || value[0] != '0';
+    }();
+    if (!enabled) {
+        return false;
+    }
+    for (size_t i = 0; i < entries.size();) {
+        const u64 head = entries[i];
+        if (static_cast<Kind>(head & 0xf) != Kind::Method) {
+            return false;
+        }
+        switch (static_cast<u32>((head >> 8) & 0xffff)) {
+        case MAXWELL3D_REG_INDEX(draw.begin):
+            return ((head >> 58) & 3) ==
+                   static_cast<u64>(Maxwell3D::Regs::Draw::InstanceId::Subsequent);
+        case MAXWELL3D_REG_INDEX(vertex_buffer.first):
+        case MAXWELL3D_REG_INDEX(vertex_buffer.count):
+        case MAXWELL3D_REG_INDEX(index_buffer.first):
+        case MAXWELL3D_REG_INDEX(index_buffer.count):
+            i += (head & HasSegment) != 0 ? 2 : 1;
+            break;
+        default:
+            return false;
+        }
+    }
+    return false;
+}
+
 size_t GpuSplit::Execute(const u64* entry, size_t words) {
     const u64 head = entry[0];
     switch (static_cast<Kind>(head & 0xf)) {
@@ -1562,7 +1595,21 @@ size_t GpuSplit::Execute(const u64* entry, size_t words) {
                 }
                 return count;
             }
-            if ((head & Direct) != 0) {
+            const size_t size = (head & HasSegment) != 0 ? 2 : 1;
+            if (method == MAXWELL3D_REG_INDEX(draw.end)) {
+                maxwell3d->ConsumeSink(*system);
+                if ((head & HasSegment) != 0) {
+                    maxwell3d->current_dma_segment = entry[1];
+                }
+                // Under Replay the shadow RAM, not the queue, holds what draw.begin will write.
+                auto& draws = maxwell3d->draw_manager;
+                draws.loop_follows =
+                    maxwell3d->shadow_state.shadow_ram_control !=
+                        Maxwell3D::Regs::ShadowRamControl::Replay &&
+                    InstanceLoopFollows({entry + size, std::max(words, size) - size});
+                maxwell3d->CallMethod(*system, method, argument, (head & (Direct | IsLast)) != 0);
+                draws.loop_follows = false;
+            } else if ((head & Direct) != 0) {
                 maxwell3d->ConsumeSink(*system);
                 maxwell3d->CallMethod(*system, method, argument, true);
             } else if (!maxwell3d->execution_mask[method]) {
@@ -1574,7 +1621,7 @@ size_t GpuSplit::Execute(const u64* entry, size_t words) {
                 }
                 maxwell3d->CallMethod(*system, method, argument, (head & IsLast) != 0);
             }
-            return (head & HasSegment) != 0 ? 2 : 1;
+            return size;
         }
         if (!engine->reports_fast_draw_breaks) {
             Nx2FastDraw::Break(Nx2FastDraw::Reason::OtherEngine);

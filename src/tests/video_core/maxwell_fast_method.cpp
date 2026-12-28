@@ -3108,7 +3108,7 @@ TEST_CASE("Draw reuse remains eligible on the actual split worker",
 namespace {
 
 /// Records the draws (with the fast draw serial each sees) and counter resets the back runs.
-class QueryOrderRecorder final : public VideoCore::RasterizerInterface {
+class QueryOrderRecorder : public VideoCore::RasterizerInterface {
 public:
     struct Event {
         bool reset;
@@ -3208,4 +3208,93 @@ TEST_CASE("Split back runs counter resets and render enable modes in order withi
     const u64 serial = recorder.events[0].serial;
     CHECK(recorder.events ==
           std::vector<Event>{{false, serial}, {true, 0}, {false, serial}, {false, serial}});
+}
+
+TEST_CASE("Split back draws a loop's first instance once, with the batch that follows it",
+          "[video_core][fast_draw]") {
+    using Access = VideoCommon::GpuSplitTestAccess;
+    struct DrawCall {
+        u32 first;
+        u32 count;
+        u32 base_instance;
+        u32 instances;
+        bool operator==(const DrawCall&) const = default;
+    };
+    class Recorder final : public QueryOrderRecorder {
+    public:
+        explicit Recorder(const Maxwell3D& engine_) : engine{engine_} {}
+        void Draw(bool, u32 instances) override {
+            const auto& state = engine.draw_manager.draw_state;
+            draws.push_back({state.vertex_buffer.first, state.vertex_buffer.count,
+                             state.base_instance, instances});
+        }
+        const Maxwell3D& engine;
+        std::vector<DrawCall> draws;
+    };
+    const auto fixture = std::make_unique<Fixture>();
+    Fixture& f = *fixture;
+    const auto split_owner = std::make_unique<VideoCommon::GpuSplit>(); // Too big for the stack
+    VideoCommon::GpuSplit& split = *split_owner;
+    Access::Initialize(split, f.system);
+    auto& engine = f.fast;
+    Recorder recorder{engine};
+    engine.BindRasterizer(&recorder);
+    const auto front = [&](u32 method, u32 argument) {
+        engine.FrontCallMethod(f.system, split, method, argument, true);
+    };
+    constexpr u32 vertex_first = MAXWELL3D_REG_INDEX(vertex_buffer.first);
+    constexpr u32 vertex_count = MAXWELL3D_REG_INDEX(vertex_buffer.count);
+    constexpr u32 base_instance = MAXWELL3D_REG_INDEX(global_base_instance_index);
+    constexpr u32 subsequent = 1u << 26;
+    const auto draw = [&](u32 begin, u32 count) {
+        front(vertex_first, 6);
+        front(vertex_count, count);
+        front(DrawBegin, begin);
+        front(DrawEnd, 0);
+    };
+    // State writes would wait in the back's sink for its next executable method: this is one.
+    const auto end_loop = [&] {
+        front(MAXWELL3D_REG_INDEX(clear_report_value),
+              static_cast<u32>(Maxwell3D::Regs::ClearReport::ZPassPixelCount));
+    };
+    const auto loop = [&] {
+        draw(0, 3);
+        draw(subsequent, 3);
+        draw(subsequent, 3);
+        end_loop();
+    };
+
+    loop();
+    Access::RunBack(split);
+    CHECK(recorder.draws == std::vector<DrawCall>{{6, 3, 0, 3}});
+
+    // The back caught up with the front at the first draw: what follows is not known yet.
+    recorder.draws.clear();
+    draw(0, 3);
+    Access::RunBack(split);
+    CHECK(recorder.draws == std::vector<DrawCall>{{6, 3, 0, 1}});
+    draw(subsequent, 3);
+    end_loop();
+    Access::RunBack(split);
+    CHECK(recorder.draws == std::vector<DrawCall>{{6, 3, 0, 1}, {6, 3, 0, 2}});
+
+    // Other draw parameters after the first instance: it keeps its own.
+    recorder.draws.clear();
+    draw(0, 3);
+    draw(subsequent, 9);
+    end_loop();
+    Access::RunBack(split);
+    CHECK(recorder.draws == std::vector<DrawCall>{{6, 3, 0, 1}, {6, 9, 0, 2}});
+
+    // A state write after the first instance, and draws that are no loop
+    recorder.draws.clear();
+    draw(0, 3);
+    front(base_instance, 5);
+    draw(subsequent, 3);
+    front(base_instance, 0);
+    draw(0, 4);
+    draw(0, 5);
+    Access::RunBack(split);
+    CHECK(recorder.draws ==
+          std::vector<DrawCall>{{6, 3, 0, 1}, {6, 3, 5, 2}, {6, 4, 0, 1}, {6, 5, 0, 1}});
 }

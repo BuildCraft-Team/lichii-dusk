@@ -3100,6 +3100,13 @@ public:
             u32 src_sampler;
             u32 src_texture;
         };
+        /// A loop's first draw, left to the batch that follows it (loop_follows).
+        struct FirstDraw {
+            Maxwell3D::Regs::PrimitiveTopology topology;
+            bool indexed;
+            Maxwell3D::Regs::VertexBuffer vertex_buffer;
+            Maxwell3D::Regs::IndexBuffer index_buffer;
+        };
         struct IndirectParams {
             bool is_byte_count;
             bool is_indexed;
@@ -3132,9 +3139,17 @@ public:
         void DrawIndexSmall(Maxwell3D& maxwell3d, u32 argument);
         void DrawTexture(Maxwell3D& maxwell3d);
         void UpdateTopology(Maxwell3D& maxwell3d);
+        void DrawFirst(Maxwell3D& maxwell3d);
         void ProcessDraw(Maxwell3D& maxwell3d, bool draw_indexed, u32 instance_count);
         void ProcessDrawIndirect(Maxwell3D& maxwell3d);
         State draw_state{};
+        std::optional<FirstDraw> first_draw;
+        /// Set around a draw.end whose next draw.begin is already queued and continues the loop
+        /// (GpuSplit::Execute): the draw is kept in first_draw, not drawn, since the loop's batch
+        /// draws the first instance too. Without it that instance is drawn twice.
+        bool loop_follows{};
+        u32 loops_once{};  ///< Loops whose first instance was drawn once
+        u32 loops_twice{}; ///< Loops whose first instance was drawn alone and with the batch
         DrawTextureState draw_texture_state{};
         IndirectParams indirect_state{};
     };

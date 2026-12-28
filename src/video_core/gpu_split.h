@@ -1752,6 +1752,7 @@ private:
     }
     /// Runs the entry at `entry` (of the `words` published before the ring's end), returns its size.
     size_t Execute(const u64* entry, size_t words);
+    static bool InstanceLoopFollows(std::span<const u64> entries);
 
     Core::System* system{};
     bool active{};

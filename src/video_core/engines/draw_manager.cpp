@@ -6,6 +6,7 @@
 #include <cstring>
 #include <set>
 #include <tuple>
+#include <utility>
 
 #include "common/settings.h"
 #include "video_core/dirty_flags.h"
@@ -101,11 +102,38 @@ void Maxwell3D::DrawManager::DrawDeferred(Maxwell3D& maxwell3d, bool loop_contin
         if (!loop_continues) {
             draw_state.drawn_instances = 0;
         }
+        if (first_draw) [[unlikely]] {
+            DrawFirst(maxwell3d);
+        }
         return;
     }
     // The first draw of a batch also covers the loop's first instance; a batch that continues a
     // loop split by a register write draws only the instances after the ones already drawn.
     const bool continued = draw_state.drawn_instances != 0;
+    if (!continued) {
+        ++(first_draw ? loops_once : loops_twice);
+        if (first_draw) {
+            const auto& vertices = maxwell3d.regs.vertex_buffer;
+            const auto& indices = maxwell3d.regs.index_buffer;
+            const bool same = first_draw->topology == draw_state.topology &&
+                              first_draw->indexed == draw_state.draw_indexed &&
+                              (first_draw->indexed
+                                   ? first_draw->index_buffer.first == indices.first &&
+                                         first_draw->index_buffer.count == indices.count
+                                   : first_draw->vertex_buffer.first == vertices.first &&
+                                         first_draw->vertex_buffer.count == vertices.count);
+            if (same) {
+                first_draw.reset();
+            } else {
+                DrawFirst(maxwell3d);
+            }
+        }
+        if (loops_once + loops_twice == 1u << 17) {
+            LOG_INFO(HW_GPU, "Instance loops: {} drew their first instance once, {} twice",
+                     loops_once, loops_twice);
+            loops_once = loops_twice = 0;
+        }
+    }
     DrawEnd(maxwell3d, draw_state.instance_count + (continued ? 0 : 1), true);
     draw_state.drawn_instances =
         loop_continues ? draw_state.drawn_instances + draw_state.instance_count : 0;
@@ -137,6 +165,18 @@ bool Maxwell3D::DrawManager::IsInstanceLoopMethod(u32 method) noexcept {
     default:
         return false;
     }
+}
+
+/// Draws the instance kept in first_draw on its own, with the parameters it was sent with.
+void Maxwell3D::DrawManager::DrawFirst(Maxwell3D& maxwell3d) {
+    const FirstDraw first = *std::exchange(first_draw, std::nullopt);
+    const auto topology = std::exchange(draw_state.topology, first.topology);
+    draw_state.base_instance = maxwell3d.regs.global_base_instance_index;
+    draw_state.base_index = maxwell3d.regs.global_base_vertex_index;
+    draw_state.vertex_buffer = first.vertex_buffer;
+    draw_state.index_buffer = first.index_buffer;
+    ProcessDraw(maxwell3d, first.indexed, 1);
+    draw_state.topology = topology;
 }
 
 void Maxwell3D::DrawManager::DrawArray(Maxwell3D& maxwell3d, Maxwell3D::Regs::PrimitiveTopology topology, u32 vertex_first, u32 vertex_count, u32 base_instance, u32 num_instances) {
@@ -185,6 +225,9 @@ void Maxwell3D::DrawManager::DrawIndexedIndirect(Maxwell3D& maxwell3d, Maxwell3D
 }
 
 void Maxwell3D::DrawManager::SetInlineIndexBuffer(Maxwell3D& maxwell3d, u32 index) {
+    if (first_draw) [[unlikely]] {
+        DrawFirst(maxwell3d);
+    }
     draw_state.inline_index_draw_indexes.push_back(u8(index & 0x000000ff));
     draw_state.inline_index_draw_indexes.push_back(u8((index & 0x0000ff00) >> 8));
     draw_state.inline_index_draw_indexes.push_back(u8((index & 0x00ff0000) >> 16));
@@ -194,6 +237,9 @@ void Maxwell3D::DrawManager::SetInlineIndexBuffer(Maxwell3D& maxwell3d, u32 inde
 
 void Maxwell3D::DrawManager::SetInlineIndexBuffer(Maxwell3D& maxwell3d, u32 method,
                                                   const u32* base_start, u32 amount) {
+    if (first_draw) [[unlikely]] {
+        DrawFirst(maxwell3d);
+    }
     auto& index_buffer = draw_state.inline_index_draw_indexes;
     switch (method) {
     case MAXWELL3D_REG_INDEX(draw_inline_index): {
@@ -252,6 +298,15 @@ void Maxwell3D::DrawManager::DrawEnd(Maxwell3D& maxwell3d, u32 instance_count, b
         }
         [[fallthrough]];
     case DrawMode::General:
+        if (loop_follows && !force_draw) {
+            first_draw = FirstDraw{
+                .topology = draw_state.topology,
+                .indexed = std::exchange(draw_state.draw_indexed, false),
+                .vertex_buffer = maxwell3d.regs.vertex_buffer,
+                .index_buffer = maxwell3d.regs.index_buffer,
+            };
+            break;
+        }
         draw_state.base_instance = maxwell3d.regs.global_base_instance_index;
         if (draw_state.draw_mode == DrawMode::Instance && draw_state.drawn_instances != 0) {
             draw_state.base_instance += draw_state.drawn_instances + 1;
