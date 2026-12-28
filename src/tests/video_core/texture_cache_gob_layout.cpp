@@ -230,6 +230,10 @@ struct TextureCacheTestAccess {
         cache.FinishAsyncOverlapDownloads(false);
     }
     template <class C>
+    static bool QueueEviction(C& cache, ImageId id) {
+        return cache.QueueEvictionDownload(id);
+    }
+    template <class C>
     static const ImageInfo& Info(C& cache, ImageId id) {
         return cache.slot_images[id].info;
     }
@@ -479,6 +483,53 @@ TEST_CASE("Async image downloads and the delete tick both hold the image alive",
         cache.PopAsyncFlushes();
         CHECK(f.bytes[0] == 0xA5);
         CHECK(lifetime.expired());
+    }
+}
+
+TEST_CASE("The collector's copy of a GPU-written image lands without a wait",
+          "[video_core][texture_cache][eviction_download]") {
+    using VideoCommon::ImageFlagBits;
+    Fixture f;
+    auto& cache = *f.cache;
+    const auto id = Access::Insert(cache, MakeInfo(), 0x100000, 0x10000);
+    const auto write = [&](u8 value) {
+        auto& image = Access::Image(cache, id);
+        Access::WriteGpu(cache, id, std::vector<u8>(image.unswizzled_size_bytes, value));
+    };
+    const auto gpu_modified = [&] {
+        return True(Access::Image(cache, id).flags & ImageFlagBits::GpuModified);
+    };
+    write(0xA5);
+    REQUIRE(Access::QueueEviction(cache, id));
+    cache.TickFrame();
+    CHECK(f.bytes[0] == 0);
+    CHECK(gpu_modified());
+
+    SECTION("Unchanged, it becomes a clean image the collector can drop") {
+        f.runtime.completed_tick = 1;
+        cache.TickFrame();
+        CHECK(f.bytes[0] == 0xA5);
+        CHECK_FALSE(gpu_modified());
+        CHECK(f.runtime.freed_staging_tick == 1);
+    }
+    SECTION("Written again since, the old copy is dropped") {
+        write(0x5A);
+        f.runtime.completed_tick = 1;
+        cache.TickFrame();
+        CHECK(f.bytes[0] == 0);
+        CHECK(gpu_modified());
+        CHECK(f.runtime.freed_staging_tick == 1);
+    }
+    SECTION("Deleted since, the image that takes its slot is left alone") {
+        Access::Delete(cache, id);
+        CHECK(f.runtime.freed_staging_tick == 1);
+        REQUIRE(Access::Insert(cache, MakeInfo(), 0x104000, 0x14000) == id);
+        write(0x5A);
+        f.runtime.completed_tick = 1;
+        cache.TickFrame();
+        CHECK(f.bytes[0] == 0);
+        CHECK(f.bytes[0x4000] == 0);
+        CHECK(gpu_modified());
     }
 }
 

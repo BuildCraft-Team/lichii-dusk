@@ -732,7 +732,9 @@ struct System::Impl {
                          ? "for their reports, verified"
                          : (flag("EDEN_NX2_LEAN_REPORT_WAIT", true) ? "for their reports (#559)"
                                                                     : "for all GPU work"),
-                     flag("EDEN_NX2_TC_ONE_WAIT", true) ? "one a frame" : "unlimited");
+                     !flag("EDEN_NX2_TC_ONE_WAIT", true)      ? "unlimited"
+                     : flag("EDEN_NX2_TC_ASYNC_EVICT", true) ? "one a frame, no GPU wait"
+                                                             : "one a frame");
         }
 
         // Track launch time for frontend launches

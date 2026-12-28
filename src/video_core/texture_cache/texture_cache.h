@@ -278,8 +278,8 @@ void TextureCache<P>::RunGarbageCollector(bool out_of_memory, bool at_critical) 
     }();
     const bool one_wait = one_wait_switch && !out_of_memory;
     const auto CanEvict = [this, &high_priority_mode, &aggressive_mode, &evict_old_costly,
-                           &evict_bad_overlaps, keep_written, one_wait](ImageId image_id,
-                                                bool* out_must_download = nullptr) {
+                           &evict_bad_overlaps, keep_written, one_wait,
+                           out_of_memory](ImageId image_id, bool* out_must_download = nullptr) {
         const auto& image = slot_images[image_id];
         if (True(image.flags & ImageFlagBits::IsDecoding) ||
             (evict_bad_overlaps && False(image.flags & ImageFlagBits::BadOverlap))) {
@@ -304,10 +304,15 @@ void TextureCache<P>::RunGarbageCollector(bool out_of_memory, bool at_critical) 
             ++gc_downloads_deferred;
             return false;
         }
+        if (must_download && !out_of_memory &&
+            std::ranges::find(eviction_downloads, image_id, &EvictionDownload::image_id) !=
+                eviction_downloads.end()) {
+            return false;
+        }
         return true;
     };
     const auto Cleanup = [this, &num_iterations, &high_priority_mode, &aggressive_mode, &CanEvict,
-                          &evict_bad_overlaps, &keep, &keep_ticks, out_of_memory,
+                          &evict_bad_overlaps, &keep, &keep_ticks, out_of_memory, one_wait,
                           &overlap_downloads, download_overlaps, async_downloads](ImageId image_id) {
         if (num_iterations == 0) {
             return true;
@@ -317,6 +322,10 @@ void TextureCache<P>::RunGarbageCollector(bool out_of_memory, bool at_critical) 
             return false;
         }
         --num_iterations;
+        if (must_download && one_wait && QueueEvictionDownload(image_id)) {
+            gc_waited_frame = frame_tick;
+            return false;
+        }
         auto& image = slot_images[image_id];
         bool download_queued = false;
         // A GPU-written overlap the collector may write back, and whether newer write-backs
@@ -583,6 +592,67 @@ void TextureCache<P>::RunGarbageCollector(bool out_of_memory, bool at_critical) 
                          overlap_downloads.front().info.size.width,
                          overlap_downloads.front().info.size.height);
             }
+        }
+    }
+}
+
+template <class P>
+bool TextureCache<P>::QueueEvictionDownload(ImageId image_id) {
+    if constexpr (requires { runtime.CurrentTick(); }) {
+        // EDEN_NX2_TC_ASYNC_EVICT=0: wait for the GPU (8 ms a time in The Duskbloods, in 7% of a
+        // match's frames when Windows has little memory left).
+        static const bool enabled = [] {
+            const char* const value = std::getenv("EDEN_NX2_TC_ASYNC_EVICT");
+            return !(value != nullptr && value[0] == '0');
+        }();
+        if (!enabled) {
+            return false;
+        }
+        Image& image = slot_images[image_id];
+        auto map = runtime.DownloadStagingBuffer(image.unswizzled_size_bytes, true);
+        image.DownloadMemory(map, FullDownloadCopies(image.info));
+        eviction_downloads.push_back(EvictionDownload{
+            .gpu_tick = runtime.CurrentTick(),
+            .image_id = image_id,
+            .modification_tick = image.modification_tick,
+            .load_tick = image.load_tick,
+            .map = map,
+        });
+        return true;
+    } else {
+        return false;
+    }
+}
+
+template <class P>
+void TextureCache<P>::FinishEvictionDownloads() {
+    if constexpr (requires { runtime.CurrentTick(); }) {
+        while (!eviction_downloads.empty() &&
+               runtime.IsFree(eviction_downloads.front().gpu_tick)) {
+            auto& download = eviction_downloads.front();
+            Image& image = slot_images[download.image_id];
+            // Written or loaded again since, or already downloaded for a guest read: the copy is
+            // old, and the collector starts over if the image goes unused again.
+            if (IsDownloadable(image) && False(image.flags & ImageFlagBits::BadOverlap) &&
+                image.modification_tick == download.modification_tick &&
+                image.load_tick == download.load_tick) {
+                try {
+                    KeepRanges keep;
+                    KeepNewerLanded(image, image.modification_tick, keep);
+                    if (WriteBackImage(image, FullDownloadCopies(image.info),
+                                       download.map.mapped_span, keep)) {
+                        NoteFlushed(image);
+                    } else {
+                        MarkStale(image);
+                    }
+                    image.flags &= ~ImageFlagBits::GpuModified;
+                    ++gc_download_deletes;
+                } catch (const std::bad_alloc&) {
+                    NoteHostOutOfMemory("write back", image);
+                }
+            }
+            runtime.FreeDeferredStagingBuffer(download.map);
+            eviction_downloads.pop_front();
         }
     }
 }
@@ -1390,6 +1460,7 @@ void TextureCache<P>::TickFrame() {
     VideoCommon::GpuSplit::RenderOwned("TextureCache::TickFrame");
     render_targets_prepared = false;
     FinishAsyncOverlapDownloads(false);
+    FinishEvictionDownloads();
     if (Common::DkbFrameTrace::Enabled()) {
         static u64 frames{};
         if (++frames % 600 == 0 && (overlap_download_batches != 0 || overlap_download_skips != 0 || join_writebacks != 0 ||
@@ -6748,6 +6819,13 @@ void TextureCache<P>::DeleteImage(ImageId image_id, bool immediate_delete) {
         if (async_decode->image_id == image_id) {
             async_decode->cancelled = true;
         }
+    }
+    // The collector's copy of it may still run on the GPU.
+    if (const auto it = std::ranges::find(eviction_downloads, image_id, &EvictionDownload::image_id);
+        it != eviction_downloads.end()) {
+        runtime.FreeDeferredStagingBuffer(it->map);
+        eviction_downloads.erase(it);
+        immediate_delete = false;
     }
     // The slot can be reused before the next chunk. Return any staging at the current GPU tick
     // so already-recorded chunks can finish reading it.

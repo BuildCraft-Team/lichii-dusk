@@ -185,10 +185,10 @@ class TextureCache : public VideoCommon::ChannelSetupCaches<TextureCacheChannelI
     // Periodic statistics (TickFrame).
     u64 gc_deletes{};
     u64 gc_costly_deletes{};
-    u64 gc_download_deletes{}; ///< Evictions that downloaded the image first (a full GPU wait)
+    u64 gc_download_deletes{}; ///< Evictions that downloaded the image first
     u64 gc_kept_written{};     ///< GPU-written images kept while host commit bounds the cache
-    u64 gc_downloads_deferred{}; ///< Downloads left for a later frame (one GPU wait a frame)
-    u64 gc_waited_frame{~0ULL};  ///< The frame of the collector's last download wait
+    u64 gc_downloads_deferred{}; ///< Downloads left for a later frame (one a frame)
+    u64 gc_waited_frame{~0ULL};  ///< The frame of the collector's last download
     u64 async_decodes_queued{};
     u64 images_created{};
     u64 images_uploaded{};   ///< Image contents uploaded from guest memory (last 600 frames)
@@ -1025,6 +1025,21 @@ private:
         bool gob_view{};
     };
     std::deque<AsyncOverlapDownload> async_overlap_downloads;
+    /// GPU-written images the collector is about to delete, copied out without waiting for the
+    /// GPU. They stay registered and GPU-modified until the copy is in guest memory, so a guest
+    /// read meanwhile still downloads them; then the collector deletes them like clean ones.
+    struct EvictionDownload {
+        u64 gpu_tick;
+        ImageId image_id;
+        u64 modification_tick;
+        u64 load_tick;
+        decltype(std::declval<Runtime&>().DownloadStagingBuffer(size_t{}, true)) map;
+    };
+    std::deque<EvictionDownload> eviction_downloads;
+    /// Starts such a copy; false when only a download with a GPU wait is possible.
+    bool QueueEvictionDownload(ImageId image_id);
+    /// Writes the copies the GPU is done with to guest memory.
+    void FinishEvictionDownloads();
     /// The GPU memory of an address space the cache has seen, or null.
     [[nodiscard]] std::shared_ptr<Tegra::MemoryManager> AddressSpaceMemory(size_t as_id);
     void FinishAsyncOverlapDownloads(bool wait_all);
