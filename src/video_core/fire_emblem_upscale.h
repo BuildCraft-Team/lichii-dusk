@@ -47,6 +47,19 @@ constexpr u32 RenderLastColumnOffset = 0x39c;
 constexpr u32 OutputRowsOffset = 0x358;
 constexpr u32 OutputColumnsOffset = 0x35c;
 
+/// The region the output pass's constants ask for, or zero (all of the output) when they make no
+/// sense: smaller than the render region, larger than the output, or of another shape than it.
+constexpr std::array<u32, 2> OutputRegion(std::array<u32, 2> region, std::array<u32, 2> render,
+                                          std::array<u32, 2> output) {
+    if (region[0] == 0 || region[1] == 0 || region[0] < render[0] || region[1] < render[1] ||
+        region[0] > output[0] || region[1] > output[1]) {
+        return {};
+    }
+    // The same shape, give or take 8 pixels of rounding.
+    const s64 skew = s64{region[0]} * output[1] - s64{region[1]} * output[0];
+    return (skew < 0 ? -skew : skew) <= s64{8} * output[0] ? region : std::array<u32, 2>{};
+}
+
 struct Passes {
     u64 prepass;
     u64 output;

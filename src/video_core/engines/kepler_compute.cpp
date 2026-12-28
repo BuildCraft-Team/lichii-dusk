@@ -1825,18 +1825,24 @@ bool KeplerCompute::ScaleDlssRenderRegion(GPUVAddr constants,
     // The part of the output the network's output pass writes, from its constants (height at
     // OutputRowsOffset, width at OutputColumnsOffset): in handheld mode 1536x864 of the 1920x1080
     // output, which a later pass scales to the screen. Zero (all of it) if they don't fit.
+    // EDEN_NX2_DUSK_OUTPUT_REGION=0 always draws the whole output.
+    static const bool use_output_region = [] {
+        const char* const value = std::getenv("EDEN_NX2_DUSK_OUTPUT_REGION");
+        return !(value && std::string_view{value} == "0");
+    }();
     std::array<u32, 2> output_region{};
-    if (launch_description.const_buffer_config[0].size.Value() >= OutputColumnsOffset + 4) {
-        const u32 columns = memory_manager.Read<u32>(constants + OutputColumnsOffset);
-        const u32 rows = memory_manager.Read<u32>(constants + OutputRowsOffset);
-        if (columns >= width && rows >= height && columns <= output->Width() &&
-            rows <= output->Height()) {
-            output_region = {columns, rows};
-        }
-        if (static std::array<u32, 2> logged{}; logged != std::array{columns, rows}) {
-            logged = {columns, rows};
-            LOG_INFO(HW_GPU, "Duskbloods upscale: output region {}x{} of {}x{}{}", columns, rows,
-                     output->Width(), output->Height(),
+    if (use_output_region) {
+        const std::array<u32, 2> asked{memory_manager.Read<u32>(constants + OutputColumnsOffset),
+                                       memory_manager.Read<u32>(constants + OutputRowsOffset)};
+        output_region = OutputRegion(asked, {width, height}, {output->Width(), output->Height()});
+        // It changes when the console is docked or undocked; only the first changes are logged.
+        static std::array<u32, 2> last_region{};
+        static u32 regions_logged{};
+        if (asked != last_region && regions_logged < 16) {
+            last_region = asked;
+            ++regions_logged;
+            LOG_INFO(HW_GPU, "Duskbloods upscale: output region {}x{} of {}x{}{}", asked[0],
+                     asked[1], output->Width(), output->Height(),
                      output_region[0] != 0 ? "" : " (ignored: the whole output is drawn)");
         }
     }

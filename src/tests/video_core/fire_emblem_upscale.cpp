@@ -212,6 +212,23 @@ TEST_CASE("Fire Emblem alternate prepass opens the replacement chain",
     REQUIRE_FALSE(FE::CapturedPasses(FE::StarFoxProgramId)->IsPrepass(FE::PrepassProgramKeyV111));
 }
 
+TEST_CASE("The Duskbloods' output region falls back to the whole output", "[fe_upscale]") {
+    using Size = std::array<u32, 2>;
+    constexpr Size output{1920, 1080};
+    constexpr Size whole{};
+    // Handheld, docked, and a region rounded to a multiple of 8.
+    STATIC_REQUIRE(FE::OutputRegion({1536, 864}, {888, 500}, output) == Size{1536, 864});
+    STATIC_REQUIRE(FE::OutputRegion(output, {1108, 624}, output) == output);
+    STATIC_REQUIRE(FE::OutputRegion({1360, 768}, {888, 500}, output) == Size{1360, 768});
+    // Zero, larger than the output, smaller than the render region, another shape, rubbish.
+    STATIC_REQUIRE(FE::OutputRegion({0, 0}, {888, 500}, output) == whole);
+    STATIC_REQUIRE(FE::OutputRegion({1536, 0}, {888, 500}, output) == whole);
+    STATIC_REQUIRE(FE::OutputRegion({2560, 1440}, {888, 500}, output) == whole);
+    STATIC_REQUIRE(FE::OutputRegion({640, 360}, {888, 500}, output) == whole);
+    STATIC_REQUIRE(FE::OutputRegion({1920, 864}, {888, 500}, output) == whole);
+    STATIC_REQUIRE(FE::OutputRegion({0x3f800000, 0xffffffff}, {888, 500}, output) == whole);
+}
+
 TEST_CASE("Star Fox logged native-resolution cutscene colour pair is accepted", "[starfox_upscale]") {
     const auto input = std::bit_cast<TICEntry>(std::array<u32, 8>{
         0x58d24908, 0x26f62000, 0x00600081, 0x00070020,
