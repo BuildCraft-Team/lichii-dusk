@@ -44,6 +44,16 @@ TEST_CASE("The texture cache keeps what a scene needs when the host is out of co
             VideoCommon::MinHostCriticalMemory);
 }
 
+TEST_CASE("Old textures are not kept for later when the host is out of commit",
+          "[video_core][texture_cache][host_memory_limit]") {
+    // Under the 3 GiB floor the thresholds still leave room that the host doesn't have.
+    REQUIRE(VideoCommon::HostCriticalMemory(1 * GiB, 512 * MiB) > 2 * GiB);
+    REQUIRE(VideoCommon::ShortOfCommit(512 * MiB));
+    // The least a match left on a PC with 16 GiB of RAM, and a system that doesn't say.
+    REQUIRE_FALSE(VideoCommon::ShortOfCommit(2671 * MiB));
+    REQUIRE_FALSE(VideoCommon::ShortOfCommit(0));
+}
+
 TEST_CASE("The host memory bound does not wrap", "[video_core][texture_cache][host_memory_limit]") {
     constexpr u64 max = (std::numeric_limits<u64>::max)();
     REQUIRE(VideoCommon::HostCriticalMemory(8 * GiB, max) == max - VideoCommon::HostCommitReserve);

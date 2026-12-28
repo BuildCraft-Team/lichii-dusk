@@ -32,4 +32,10 @@ constexpr u64 HostCriticalMemory(u64 device_usage, u64 commit_room) {
     return (std::max)(limit - (std::min)(limit, HostCommitReserve), MinHostCriticalMemory);
 }
 
+/// Whether less commit is left than the cache should leave (0: not known). HostCriticalMemory says
+/// so too, but it does not go under MinHostCriticalMemory however little is left.
+constexpr bool ShortOfCommit(u64 commit_room) {
+    return commit_room != 0 && commit_room < HostCommitReserve;
+}
+
 } // namespace VideoCommon

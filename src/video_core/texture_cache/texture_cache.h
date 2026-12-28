@@ -223,7 +223,8 @@ void TextureCache<P>::RunGarbageCollector(bool out_of_memory, bool at_critical) 
         static const u64 game_age =
             Settings::GetCurrentProgramID() == DlssMode::DuskbloodsProgramId ? DuskbloodsEvictionAge
                                                                              : 0;
-        const u64 min_age = age_switch.value_or(high_priority_mode ? 0 : game_age);
+        const u64 min_age = age_switch.value_or(
+            high_priority_mode || ShortOfCommit(host_commit_room) ? 0 : game_age);
         ticks_to_destroy =
             EvictionAge(mode_age, min_age, total_used_memory, retention_limit, out_of_memory);
         num_iterations = aggressive_mode ? 40 : (high_priority_mode ? 20 : 10);
