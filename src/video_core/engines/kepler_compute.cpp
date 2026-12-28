@@ -58,13 +58,16 @@ FrontComputeWriteRegistry& FrontComputeWriteRegistry::Get() {
 }
 
 void FrontComputeWriteRegistry::Publish(u64 asid, GPUVAddr program_va, DAddr program_device_addr,
-                                        const FrontProgramWriteSchema& schema) {
+                                        u64 code_gen, const FrontProgramWriteSchema& schema) {
     using Kind = FrontProgramWriteSchema::Kind;
     if (schema.kind == Kind::Unknown) {
         return;
     }
     std::unique_lock lock{mutex};
     const u64 cur_code_gen = code_invalidate_gen.load(std::memory_order_acquire);
+    if (code_gen != cur_code_gen) {
+        return;
+    }
     bool changed = false;
     if (entries.size() >= 16384) {
         entries.clear();

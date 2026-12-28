@@ -14,6 +14,7 @@
 #include "core/device_memory.h"
 #include "core/hle/kernel/k_process.h"
 #include "tests/core/system_test_context.h"
+#include "video_core/engines/kepler_compute.h"
 #include "video_core/gpu.h"
 #include "video_core/memory_manager.h"
 #include "video_core/nx2_debug_control.h"
@@ -135,6 +136,40 @@ TEST_CASE("Shader empty batches preserve pending invalidations", "[shader_invali
     const std::array unrelated{std::pair<DAddr, size_t>{address + 0x100000, 4096}};
     cache->InvalidateRegions(unrelated);
     REQUIRE_FALSE(ShaderCacheTestAccess::Find(*cache, address));
+}
+
+TEST_CASE("Only a removed program drops the published compute writes", "[shader_invalidation]") {
+    using Tegra::Engines::FrontProgramWriteSchema;
+    Core::DeviceMemory memory;
+    Tegra::MaxwellDeviceMemoryManager device_memory{memory};
+    auto cache = ShaderCacheTestAccess::Create(device_memory);
+    auto& registry = Tegra::Engines::FrontComputeWriteRegistry::Get();
+    registry.Clear();
+    SCOPE_EXIT { registry.Clear(); };
+    constexpr VAddr address = 0x100000;
+    constexpr FrontProgramWriteSchema schema{.kind = FrontProgramWriteSchema::Kind::NoBufferWrites};
+    const auto publish = [&](u64 generation) {
+        registry.Publish(1, address, address, generation, schema);
+    };
+    const auto published = [&] { return registry.Lookup(1, address, address).kind == schema.kind; };
+    ShaderCacheTestAccess::Register(*cache, address, 0x100, 123);
+
+    publish(registry.CodeInvalidateGeneration());
+    cache->InvalidateRegion(address + 0x10000, 0x1000);
+    cache->OnCacheInvalidation(address + 0x100, 0x1000);
+    CHECK(published());
+
+    // Marked, not removed yet: a dispatch still finds the old program and publishes it.
+    cache->OnCacheInvalidation(address, 4);
+    CHECK_FALSE(published());
+    const u64 before_removal = registry.CodeInvalidateGeneration();
+    publish(before_removal);
+    CHECK(published());
+    cache->SyncGuestHost();
+    CHECK_FALSE(published());
+    // Looked up before the removal, published after it.
+    publish(before_removal);
+    CHECK_FALSE(published());
 }
 
 TEST_CASE("Debug server rejections drop matching native programs", "[shader_invalidation]") {

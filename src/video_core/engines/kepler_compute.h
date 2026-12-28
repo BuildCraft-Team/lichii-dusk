@@ -91,7 +91,9 @@ class FrontComputeWriteRegistry {
 public:
     static FrontComputeWriteRegistry& Get();
 
-    void Publish(u64 asid, GPUVAddr program_va, DAddr program_device_addr,
+    /// `code_gen` is CodeInvalidateGeneration() from before the program was looked up: a schema of
+    /// a program removed since is dropped.
+    void Publish(u64 asid, GPUVAddr program_va, DAddr program_device_addr, u64 code_gen,
                  const FrontProgramWriteSchema& schema);
     void Clear();
     void InvalidateCode() noexcept;

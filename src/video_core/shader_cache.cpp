@@ -617,6 +617,8 @@ void ShaderCache::RemovePendingShaders() {
     if (!removed_shaders.empty()) {
         Nx2FastDraw::Break(Nx2FastDraw::Reason::Invalidation);
         removal_serial.fetch_add(1, std::memory_order_release);
+        // Again: until now a dispatch still found them and published what they write.
+        Tegra::Engines::FrontComputeWriteRegistry::Get().InvalidateCode();
         if (removed_shaders.size() > 16) {
             std::ranges::sort(removed_shaders, std::less<ShaderInfo*>{});
             std::erase_if(storage, [&removed_shaders](const std::unique_ptr<ShaderInfo>& shader) {
@@ -643,6 +645,9 @@ void ShaderCache::InvalidatePageEntries(std::vector<Entry*>& entries, VAddr addr
         UnmarkMemory(entry);
         RemoveEntryFromInvalidationCache(entry);
         marked_for_removal.push_back(entry);
+        // Only here and at the removal, not for every write: the front waits for the back at each
+        // dispatch whose writes it does not know, and other writes come dozens of times a frame.
+        Tegra::Engines::FrontComputeWriteRegistry::Get().InvalidateCode();
     }
 }
 

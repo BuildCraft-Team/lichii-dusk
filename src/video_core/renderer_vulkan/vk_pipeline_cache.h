@@ -176,10 +176,6 @@ public:
     void LoadDiskResources(u64 title_id, std::stop_token stop_loading,
                            const VideoCore::DiskResourceLoadCallback& callback);
 
-    void InvalidateRegion(VAddr addr, size_t size);
-    void InvalidateRegions(std::span<const std::pair<VAddr, size_t>> sequences);
-    void OnCacheInvalidation(VAddr addr, size_t size);
-
     void SetPageFilterEpoch(std::atomic<u64>* epoch) noexcept {
         page_filter.SetOnMarkEpoch(epoch);
     }
@@ -356,7 +352,6 @@ private:
     Tegra::Engines::Maxwell3D::DirtyState::Flags pipe_blend_mask{};
     Tegra::Engines::Maxwell3D::DirtyState::Flags pipe_dyn_mask{};
     Tegra::Engines::Maxwell3D::DirtyState::Flags pipe_any_flags_mask{};
-    std::atomic<u64> code_invalidation_epoch{1};
     /// Native mesh draws' vertex input, lent by the first key of each pipeline
     MeshVertexInputs<GraphicsPipelineCacheKey> mesh_vertex_inputs;
     /// mesh_vertex_inputs holds the mesh pipelines the boot load built

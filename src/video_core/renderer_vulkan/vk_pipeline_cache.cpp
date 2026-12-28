@@ -1160,24 +1160,6 @@ inline void WritePipelineDirtyShadow(DirtyStateT& dirty, u8 value) noexcept {
 }
 } // Anonymous namespace
 
-void PipelineCache::InvalidateRegion(VAddr addr, size_t size) {
-    VideoCommon::ShaderCache::InvalidateRegion(addr, size);
-    code_invalidation_epoch.fetch_add(1, std::memory_order_relaxed);
-    Tegra::Engines::FrontComputeWriteRegistry::Get().InvalidateCode();
-}
-
-void PipelineCache::InvalidateRegions(std::span<const std::pair<VAddr, size_t>> sequences) {
-    VideoCommon::ShaderCache::InvalidateRegions(sequences);
-    code_invalidation_epoch.fetch_add(1, std::memory_order_relaxed);
-    Tegra::Engines::FrontComputeWriteRegistry::Get().InvalidateCode();
-}
-
-void PipelineCache::OnCacheInvalidation(VAddr addr, size_t size) {
-    VideoCommon::ShaderCache::OnCacheInvalidation(addr, size);
-    code_invalidation_epoch.fetch_add(1, std::memory_order_relaxed);
-    Tegra::Engines::FrontComputeWriteRegistry::Get().InvalidateCode();
-}
-
 GraphicsPipeline* PipelineCache::CurrentGraphicsPipeline(bool key_unchanged) {
     VideoCommon::GpuSplit::BackOwned("PipelineCache::CurrentGraphicsPipeline");
     if (VideoCommon::GpuSplit::TracksGraphicsLookups()) {
@@ -1482,6 +1464,9 @@ bool PipelineCache::StaleNullPointerSlot(const ComputePipelineCacheEntry& entry)
 ComputePipeline* PipelineCache::CurrentComputePipeline(u64& native_key) {
     VideoCommon::GpuSplit::BackOwned("PipelineCache::CurrentComputePipeline");
 
+    // Read before the lookup: a removal after it makes what is published below outdated.
+    const u64 code_generation =
+        Tegra::Engines::FrontComputeWriteRegistry::Get().CodeInvalidateGeneration();
     const ShaderInfo* const shader{ComputeShader()};
     if (!shader) {
         return nullptr;
@@ -1560,24 +1545,24 @@ ComputePipeline* PipelineCache::CurrentComputePipeline(u64& native_key) {
                 u64 asid{};
                 GPUVAddr program_va{};
                 DAddr program_device_addr{};
-                u64 code_epoch{};
+                u64 code_generation{};
                 u32 rebuilds{};
             };
             thread_local std::array<PublishedSchemaSlot, 256> published_schemas{};
             const u64 asid = static_cast<u64>(gpu_memory->GetID());
-            const u64 code_epoch = code_invalidation_epoch.load(std::memory_order_relaxed);
             const size_t cache_idx =
                 static_cast<size_t>((program_va >> 4) ^ (key.unique_hash >> 8)) & 255U;
             auto& cached = published_schemas[cache_idx];
             if (cached.pipeline != entry.pipeline.get() || cached.unique_hash != key.unique_hash ||
                 cached.asid != asid || cached.program_va != program_va ||
                 cached.program_device_addr != *program_device_addr ||
-                cached.code_epoch != code_epoch || cached.rebuilds != entry.rebuilds) [[unlikely]] {
+                cached.code_generation != code_generation ||
+                cached.rebuilds != entry.rebuilds) [[unlikely]] {
                 Tegra::Engines::FrontComputeWriteRegistry::Get().Publish(
-                    asid, program_va, *program_device_addr,
+                    asid, program_va, *program_device_addr, code_generation,
                     BuildFrontProgramWriteSchema(entry.pipeline->Info(), entry.null_pointer_slots));
                 cached = {entry.pipeline.get(), key.unique_hash, asid, program_va,
-                          *program_device_addr, code_epoch, entry.rebuilds};
+                          *program_device_addr, code_generation, entry.rebuilds};
             }
         }
     }
