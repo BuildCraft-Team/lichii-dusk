@@ -7274,6 +7274,22 @@ void TextureCache<P>::PrepareImage(ImageId image_id, bool is_modification, bool 
         // Its write-back landing would reload it, but not once the GPU has written to it: a
         // partial render now would keep guest memory's stale bytes where it doesn't draw. Land
         // the write-backs first (they mark it for the upload below).
+        if constexpr (requires { runtime.CurrentTick(); }) {
+            for (const AsyncOverlapDownload& download : async_overlap_downloads) {
+                if (StutterTrace::Enabled() && !download.cancelled &&
+                    download.cpu_addr < image.cpu_addr_end &&
+                    image.cpu_addr < download.cpu_addr + download.size) {
+                    LOG_INFO(HW_GPU,
+                             "Write-back wait: {} {}x{} {} at {:#x}+{:#x} over {}x{} {} at "
+                             "{:#x}+{:#x}, copied {} submits ago",
+                             drawing_render_targets ? "draw into" : "copy into",
+                             image.info.size.width, image.info.size.height, image.info.format,
+                             image.cpu_addr, image.guest_size_bytes, download.info.size.width,
+                             download.info.size.height, download.info.format, download.cpu_addr,
+                             download.size, runtime.CurrentTick() - download.gpu_tick);
+                }
+            }
+        }
         FinishAsyncOverlapDownloads(true);
     }
     if (invalidate) {

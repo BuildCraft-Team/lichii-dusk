@@ -747,7 +747,8 @@ void Scheduler::ReadPassSample() {
     const double busy = total > 0 ? 100.0 * (total - idle) / total : 0.0;
     std::ranges::sort(groups, [](const Group& a, const Group& b) { return a.ms > b.ms; });
     std::string top;
-    for (size_t i = 0; i < groups.size() && i < 14; ++i) {
+    const size_t shown = VideoCommon::StutterTrace::Enabled() ? 48 : 14;
+    for (size_t i = 0; i < groups.size() && i < shown; ++i) {
         const Group& group = groups[i];
         const PassSegment& s = group.segment;
         const double share = total > 0 ? group.ms * 100.0 / total : 0.0;
