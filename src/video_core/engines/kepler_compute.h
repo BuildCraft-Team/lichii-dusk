@@ -57,6 +57,10 @@ namespace Tegra::Engines {
 /// Draws left to trace after an upscale fallback (debug aid).
 extern std::atomic<u32> g_nx2_trace_draws_after_upscale;
 
+/// Whether native compute writes count for the whole binding instead of the extent the shader
+/// provably reaches (EDEN_NX2_DUSK_SSBO_MARK, see BufferCache::BindComputeStorageBuffer).
+[[nodiscard]] bool MarksWholeComputeWrites();
+
 /// Constant-buffer pointer slot of a written SSBO in a compiled native compute shader.
 struct WrittenSsboSlot {
     u8 cbuf_index{};

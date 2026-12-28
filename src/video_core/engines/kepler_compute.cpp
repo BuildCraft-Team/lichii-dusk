@@ -52,6 +52,12 @@
 
 namespace Tegra::Engines {
 
+bool MarksWholeComputeWrites() {
+    const char* const value = std::getenv("EDEN_NX2_DUSK_SSBO_MARK");
+    return Settings::GetCurrentProgramID() == 0x0400D1D02399A000ULL &&
+           (value == nullptr || std::string_view{value} != "auto");
+}
+
 FrontComputeWriteRegistry& FrontComputeWriteRegistry::Get() {
     static FrontComputeWriteRegistry instance;
     return instance;
@@ -2837,6 +2843,14 @@ bool KeplerCompute::FrontNoteSignaledQmdWrites(
     if (qmds.empty()) {
         return true;
     }
+    // EDEN_NX2_FRONT_KNOWN_WRITES=0: treat every program's writes as unknown, so the front waits
+    // for the back at each launch that writes a buffer.
+    static const bool known_writes = [] {
+        const char* const value = std::getenv("EDEN_NX2_FRONT_KNOWN_WRITES");
+        return !(value != nullptr && value[0] == '0');
+    }();
+    // The Duskbloods' particle program writes far past its proven extent.
+    static const bool whole_writes = MarksWholeComputeWrites();
     const auto& registry = FrontComputeWriteRegistry::Get();
     const u64 code_gen = registry.CodeInvalidateGeneration();
     const u64 registry_gen = registry.Generation();
@@ -2879,7 +2893,7 @@ bool KeplerCompute::FrontNoteSignaledQmdWrites(
         const GPUVAddr program = (GPUVAddr{qmd[49] & 0x1ffff} << 32) | qmd[48];
         const auto program_dev = memory_manager.GpuToCpuAddress(program);
         FrontProgramWriteSchema schema{};
-        if (program_dev) [[likely]] {
+        if (program_dev && known_writes) [[likely]] {
             if (const auto it = fs.program_schemas.find(program);
                 it != fs.program_schemas.end() &&
                 it->second.program_device_addr == *program_dev) {
@@ -2957,9 +2971,10 @@ bool KeplerCompute::FrontNoteSignaledQmdWrites(
                 }
                 constexpr u64 MaxPlacedSsboBytes = (8ULL << 20) + 0x1000ULL;
                 const std::optional<u64> resolved =
-                    has_placeholder ? std::nullopt
-                                    : Shader::ResolveStorageWriteExtent(slot.write_extent,
-                                                                        workgroup_size, grid_dim);
+                    has_placeholder || whole_writes
+                        ? std::nullopt
+                        : Shader::ResolveStorageWriteExtent(slot.write_extent, workgroup_size,
+                                                            grid_dim);
                 u64 want_bytes = MaxPlacedSsboBytes;
                 if (resolved && *resolved != 0) {
                     const u64 span = (ptr & 0xfffULL) + *resolved;

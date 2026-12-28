@@ -2547,11 +2547,7 @@ void BufferCache<P>::BindComputeStorageBuffer(size_t ssbo_index, u32 cbuf_index,
     // Duskbloods, as dusk-v2.5 (before #816). Its particle compute (d4b9d21ade153251) writes far
     // past the proven extent, into the records its ribbon tessellation programs read; unmarked,
     // those bytes counted as clean guest memory (zeros) and the ribbons drew long red beams.
-    static const bool dusk_full_mark = [] {
-        const char* value = std::getenv("EDEN_NX2_DUSK_SSBO_MARK");
-        return Settings::GetCurrentProgramID() == 0x0400D1D02399A000ULL &&
-               (value == nullptr || std::string_view{value} != "auto");
-    }();
+    static const bool dusk_full_mark = Tegra::Engines::MarksWholeComputeWrites();
     if (native_pointer && is_written && binding.size != 0 && !dusk_full_mark) {
         switch (Settings::values.native_compute_write_mark.GetValue()) {
         case Settings::NativeComputeWriteMark::Auto: {
