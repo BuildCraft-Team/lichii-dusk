@@ -2664,12 +2664,15 @@ bool TextureCacheRuntime::TemporalUpscale(Framebuffer* dst_framebuffer, ImageVie
         return view_extent && VideoCommon::DlssContract::FitsExtent(requested, *view_extent);
     };
     const VkExtent2D output_extent = dst_framebuffer->RenderArea();
+    // The part of the output the game's network writes (The Duskbloods handheld: 1536x864 of a
+    // 1920x1080 target, which a later pass scales to the screen); zero: all of it. Drawn over the
+    // whole output, the game showed only that part of the picture, its top left 80%.
+    const VkExtent2D extent = OutputRegionExtent(output_extent, output_region);
     if (!plain(dst) || !plain(input_color) || !fits(input_color, render_size) ||
         !fits(dst, {output_extent.width, output_extent.height}) ||
         !VideoCommon::DlssContract::ValidColorFormats(input_color.format, dst.format, use_history) ||
         input_color.ImageHandle() == dst.ImageHandle() ||
-        !VideoCommon::DlssContract::ValidGeometry(render_size,
-                                                 {output_extent.width, output_extent.height},
+        !VideoCommon::DlssContract::ValidGeometry(render_size, {extent.width, extent.height},
                                                  jitter, motion_scale)) {
         return false;
     }
@@ -2700,9 +2703,9 @@ bool TextureCacheRuntime::TemporalUpscale(Framebuffer* dst_framebuffer, ImageVie
     }
     const VkFormat format =
         MaxwellToVK::SurfaceFormat(device, FormatType::Optimal, false, dst.format).format;
-    // The framebuffer's area is the output's size on the host (scaled with resolution scaling).
-    const VkExtent2D extent = dst_framebuffer->RenderArea();
-    // The history is kept at half-float precision: in the output's format (B10G11R11 here, 5-6
+    // The history has the region's size on the host (scaled with resolution scaling): the shader
+    // finds its place in it by its size, and another region (docked or handheld) starts it again.
+    // It is kept at half-float precision: in the output's format (B10G11R11 here, 5-6
     // mantissa bits) a frame's small share of the blend rounded away, so the history never
     // converged on the detail the jittered frames add.
     constexpr VkFormat history_format = VK_FORMAT_R16G16B16A16_SFLOAT;
@@ -2797,13 +2800,9 @@ bool TextureCacheRuntime::TemporalUpscale(Framebuffer* dst_framebuffer, ImageVie
                                    VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, {}, {}, barriers);
         });
     }
-    // The part of the output the game's network writes (The Duskbloods handheld: 1536x864 of a
-    // 1920x1080 target, which a later pass scales to the screen); zero: all of it. Drawn over the
-    // whole output, the game showed only that part of the picture, its top left 80%.
-    const VkExtent2D region = OutputRegionExtent(extent, output_region);
     const Region2D dst_region{
         .start = {0, 0},
-        .end = {static_cast<s32>(region.width), static_cast<s32>(region.height)},
+        .end = {static_cast<s32>(extent.width), static_cast<s32>(extent.height)},
     };
     // Each frame weighs at most 0.1 against the history (scaled by how close its samples land to
     // the pixel; the neighbourhood clip limits what older samples contribute). Still pixels use a
