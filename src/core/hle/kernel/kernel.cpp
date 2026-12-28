@@ -53,7 +53,7 @@
 #include "core/hle/service/sm/sm.h"
 #include "core/memory.h"
 
-#if defined(_WIN32) && defined(__x86_64__) && !defined(_MSC_VER)
+#if defined(_WIN32) && defined(__x86_64__) && (defined(__clang__) || !defined(_MSC_VER))
 extern "C" {
 __declspec(dllimport) unsigned long __stdcall TlsAlloc(void);
 __declspec(dllimport) int __stdcall TlsSetValue(unsigned long dwTlsIndex, void* lpTlsValue);
@@ -73,7 +73,7 @@ struct ColdDummyThreadData {
 static constinit thread_local HotThreadLocalData g_hot_tls{};
 static thread_local ColdDummyThreadData cold_tls;
 
-#if defined(_WIN32) && defined(__x86_64__) && !defined(_MSC_VER)
+#if defined(_WIN32) && defined(__x86_64__) && (defined(__clang__) || !defined(_MSC_VER))
 static constexpr unsigned long HotTlsOutOfIndexes = 0xFFFFFFFFUL;
 static const unsigned long g_hot_tls_slot = ::TlsAlloc();
 

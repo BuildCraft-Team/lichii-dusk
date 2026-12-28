@@ -92,7 +92,7 @@ struct HotThreadLocalData {
     bool is_phantom_mode_for_singlecore{false};
 };
 
-#if defined(_WIN32) && defined(__x86_64__) && !defined(_MSC_VER)
+#if defined(_WIN32) && defined(__x86_64__) && (defined(__clang__) || !defined(_MSC_VER))
 extern u32 g_hot_tls_teb_offset;
 
 [[nodiscard]] inline HotThreadLocalData* TryGetHotTls() noexcept {
@@ -200,7 +200,7 @@ public:
 
     /// Gets the current physical core index for the running host thread.
     [[nodiscard]] inline std::size_t CurrentPhysicalCoreIndex() const noexcept {
-#if defined(_WIN32) && defined(__x86_64__) && !defined(_MSC_VER)
+#if defined(_WIN32) && defined(__x86_64__) && (defined(__clang__) || !defined(_MSC_VER))
         if (m_is_multicore) [[likely]] {
             if (const u32 off = g_hot_tls_teb_offset; off != 0) [[likely]] {
                 HotThreadLocalData* tls;
@@ -217,7 +217,7 @@ public:
 
     /// Gets the sole instance of the Scheduler at the current running core.
     [[nodiscard]] inline Kernel::KScheduler* CurrentScheduler() noexcept {
-#if defined(_WIN32) && defined(__x86_64__) && !defined(_MSC_VER)
+#if defined(_WIN32) && defined(__x86_64__) && (defined(__clang__) || !defined(_MSC_VER))
         if (m_is_multicore) [[likely]] {
             if (const u32 off = g_hot_tls_teb_offset; off != 0) [[likely]] {
                 HotThreadLocalData* tls;
@@ -231,7 +231,7 @@ public:
 
     /// Gets the an instance of the current physical CPU core.
     [[nodiscard]] inline Kernel::PhysicalCore& CurrentPhysicalCore() noexcept {
-#if defined(_WIN32) && defined(__x86_64__) && !defined(_MSC_VER)
+#if defined(_WIN32) && defined(__x86_64__) && (defined(__clang__) || !defined(_MSC_VER))
         if (auto* const tls = TryGetHotTls();
             tls != nullptr && tls->current_physical_core != nullptr) [[likely]] {
             return *tls->current_physical_core;
@@ -242,7 +242,7 @@ public:
 
     /// Gets the an instance of the current physical CPU core.
     [[nodiscard]] inline const Kernel::PhysicalCore& CurrentPhysicalCore() const noexcept {
-#if defined(_WIN32) && defined(__x86_64__) && !defined(_MSC_VER)
+#if defined(_WIN32) && defined(__x86_64__) && (defined(__clang__) || !defined(_MSC_VER))
         if (const auto* const tls = TryGetHotTls();
             tls != nullptr && tls->current_physical_core != nullptr) [[likely]] {
             return *tls->current_physical_core;
@@ -282,7 +282,7 @@ public:
 
     /// Gets the current host_thread/guest_thread pointer.
     [[nodiscard]] inline KThread* GetCurrentEmuThread() const noexcept {
-#if defined(_WIN32) && defined(__x86_64__) && !defined(_MSC_VER)
+#if defined(_WIN32) && defined(__x86_64__) && (defined(__clang__) || !defined(_MSC_VER))
         if (auto* const tls = TryGetHotTls(); tls != nullptr && tls->current_thread != nullptr)
             [[likely]] {
             return tls->current_thread;
@@ -293,7 +293,7 @@ public:
 
     /// Sets the current guest_thread pointer.
     inline void SetCurrentEmuThread(KThread* thread) noexcept {
-#if defined(_WIN32) && defined(__x86_64__) && !defined(_MSC_VER)
+#if defined(_WIN32) && defined(__x86_64__) && (defined(__clang__) || !defined(_MSC_VER))
         if (auto* const tls = TryGetHotTls(); tls != nullptr) [[likely]] {
             tls->current_thread = thread;
             return;
@@ -304,7 +304,7 @@ public:
 
     /// Gets the current host_thread handle.
     [[nodiscard]] inline u32 GetCurrentHostThreadID() const noexcept {
-#if defined(_WIN32) && defined(__x86_64__) && !defined(_MSC_VER)
+#if defined(_WIN32) && defined(__x86_64__) && (defined(__clang__) || !defined(_MSC_VER))
         if (m_is_multicore) [[likely]] {
             if (const u32 off = g_hot_tls_teb_offset; off != 0) [[likely]] {
                 HotThreadLocalData* tls;
