@@ -3,6 +3,7 @@
 #pragma once
 
 #include <algorithm>
+#include <cstdlib>
 #include <span>
 #include <vector>
 
@@ -10,6 +11,18 @@
 #include "shader_recompiler/backend/spirv/emit_spirv.h"
 
 namespace Vulkan {
+
+/// Whether graphics accesses with one possible buffer go straight to it on NVIDIA, as compute ones
+/// do. Otherwise each access searches every bound buffer. In The Duskbloods every graphics access
+/// has one possible buffer, and 59 fragment programs made about 20 searches of 16 buffers per
+/// pixel. EDEN_NX2_ROUTE_GRAPHICS=0 searches again.
+[[nodiscard]] inline bool RoutesGraphicsAccesses() {
+    static const bool enabled = [] {
+        const char* const value = std::getenv("EDEN_NX2_ROUTE_GRAPHICS");
+        return value == nullptr || value[0] != '0';
+    }();
+    return enabled;
+}
 
 inline std::vector<u32> EmitPipelineShader(const Shader::Profile& profile,
                                            const Shader::RuntimeInfo& runtime_info,
@@ -20,8 +33,8 @@ inline std::vector<u32> EmitPipelineShader(const Shader::Profile& profile,
     const Shader::Profile* used{&profile};
     const bool hangs_on_routes{shader_hash == 0xf98012dc9a4465ffULL ||
                                shader_hash == 0xe78efceda31f97a8ULL};
-    if (profile.select_global_memory_buffer && program.stage == Shader::Stage::Compute &&
-        !hangs_on_routes) {
+    if (profile.select_global_memory_buffer && !hangs_on_routes &&
+        (program.stage == Shader::Stage::Compute || RoutesGraphicsAccesses())) {
         routed_profile = profile;
         routed_profile.route_single_candidates = true;
         used = &routed_profile;

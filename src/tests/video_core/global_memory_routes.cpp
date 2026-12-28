@@ -232,7 +232,7 @@ TEST_CASE("Selecting the buffer searches the bound buffers in one function that 
     CHECK(searches.front().second.size() == 6);
 }
 
-TEST_CASE("NVIDIA compute uses single-candidate routes except for the #619 shaders",
+TEST_CASE("NVIDIA uses single-candidate routes except for the #619 shaders",
           "[shader][global_memory_routes]") {
     constexpr u64 ordinary{0x1234};
     Profile profile{};
@@ -265,8 +265,17 @@ TEST_CASE("NVIDIA compute uses single-candidate routes except for the #619 shade
     CHECK(emit(Stage::Compute, 0xf98012dc9a4465ffULL, true, true) == all_buffers);
     CHECK(emit(Stage::Compute, 0xe78efceda31f97a8ULL, true, true) == all_buffers);
     CHECK(emit(Stage::Compute, ordinary, false, true) == all_buffers);
-    for (Stage stage : {Stage::Task, Stage::Mesh}) {
-        CHECK(emit(stage, ordinary, true, true) == emit(stage, ordinary, true, false));
+    for (Stage stage : {Stage::VertexB, Stage::TessellationControl, Stage::TessellationEval,
+                        Stage::Geometry, Stage::Fragment, Stage::Task, Stage::Mesh}) {
+        CAPTURE(stage);
+        const auto searched{emit(stage, ordinary, true, false)};
+        const auto routed{emit(stage, ordinary, true, true)};
+        // The routed load and store get functions of their own, and no other search is called
+        CHECK(SelectionsPerFunction(routed).size() == SelectionsPerFunction(searched).size() + 2);
+        CHECK(NotInlinedCallers(routed).size() == NotInlinedCallers(searched).size());
+        // Accesses with more than one possible buffer still search every buffer
+        CHECK(emit(stage, ordinary, false, true) == emit(stage, ordinary, false, false));
+        CHECK(emit(stage, 0xf98012dc9a4465ffULL, true, true) == searched);
     }
     const auto single{emit(Stage::Compute, ordinary, true, true)};
     const auto selections{SelectionsPerFunction(single)};
