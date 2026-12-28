@@ -60,7 +60,7 @@ if(NOT CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
     endif()
     # core needs frontend_common's play time manager, so it links after core
     target_link_libraries(shader-sweep PRIVATE video_core core frontend_common)
-    if(MINGW)
+    if(WIN32)
         # core's asio sockets and network interfaces (the app gets these through Qt)
         target_link_libraries(shader-sweep PRIVATE mswsock iphlpapi ws2_32 wlanapi)
     endif()
