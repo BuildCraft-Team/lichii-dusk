@@ -6243,8 +6243,21 @@ ImageViewId TextureCache<P>::FindColorBuffer(size_t index) {
 
 template <class P>
 bool TextureCache<P>::UsePaddedTargetWidths() const {
-    return gpu_memory && gpu_memory->UsesNativeTiling() &&
-           Settings::GetCurrentProgramID() == DkbProgramId;
+    if (!gpu_memory || !gpu_memory->UsesNativeTiling()) {
+        return false;
+    }
+    // The Duskbloods draws each line of text and many HUD parts into a new target, 28 pixels of it
+    // used and 32 allocated. Made 32 wide, the clear of the 28 left the padding out, so it counted
+    // as partial: it waited for the whole GPU (16 ms) to write back what was there before, and the
+    // text was then sampled through a second, 28 wide image. The width is Bananza's fix (#2470).
+    // EDEN_NX2_PADDED_TARGETS=0: as before.
+    static const bool duskbloods_switch = [] {
+        const char* const value = std::getenv("EDEN_NX2_PADDED_TARGETS");
+        return !(value != nullptr && value[0] == '0');
+    }();
+    const u64 program_id = Settings::GetCurrentProgramID();
+    return program_id == DkbProgramId ||
+           (duskbloods_switch && program_id == DlssMode::DuskbloodsProgramId);
 }
 
 template <class P>
@@ -7287,7 +7300,7 @@ void TextureCache<P>::PrepareImage(ImageId image_id, bool is_modification, bool 
                     LOG_INFO(HW_GPU,
                              "Write-back wait: {} {}x{} {} at {:#x}+{:#x} over {}x{} {} at "
                              "{:#x}+{:#x}, copied {} submits ago",
-                             drawing_render_targets ? "draw into" : "copy into",
+                             drawing_render_targets ? "draw into" : "clear or copy into",
                              image.info.size.width, image.info.size.height, image.info.format,
                              image.cpu_addr, image.guest_size_bytes, download.info.size.width,
                              download.info.size.height, download.info.format, download.cpu_addr,

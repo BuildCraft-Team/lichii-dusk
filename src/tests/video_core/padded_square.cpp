@@ -57,6 +57,11 @@ TEST_CASE("A target padded to whole GOBs is as wide as its clip", "[video_core][
     REQUIRE(VideoCommon::IsPaddedWidth(Depth(PixelFormat::R16_FLOAT, 2112, 1179), 2095));
     REQUIRE(VideoCommon::IsPaddedWidth(Depth(PixelFormat::D32_FLOAT, 2096, 1179), 2095));
     REQUIRE(VideoCommon::IsPaddedWidth(Depth(PixelFormat::B10G11R11_FLOAT, 368, 204), 360));
+    // The Duskbloods' text and HUD targets, and its main ones, which have no padding.
+    REQUIRE(VideoCommon::PaddedTargetWidth(Depth(PixelFormat::A8B8G8R8_UNORM, 32, 42), 28) == 28);
+    REQUIRE(VideoCommon::PaddedTargetWidth(Depth(PixelFormat::A8B8G8R8_UNORM, 704, 80), 698) == 698);
+    REQUIRE(VideoCommon::PaddedTargetWidth(Depth(PixelFormat::B10G11R11_FLOAT, 1920, 1080), 1920) ==
+            1920);
     // 2 bytes a texel: 2081 texels are the first of the last GOB column.
     REQUIRE(VideoCommon::IsPaddedWidth(Depth(PixelFormat::R16_FLOAT, 2112, 1179), 2081));
 }
