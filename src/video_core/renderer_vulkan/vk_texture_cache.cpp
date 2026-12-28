@@ -2567,6 +2567,13 @@ bool TextureCacheRuntime::UpscaleWithDlss(Framebuffer* dst_framebuffer, ImageVie
     const bool native_resolution = quality == Settings::NvidiaDlssQuality::Native;
     // DLAA's render-sized result is stretched over the output region.
     const VkExtent2D region = OutputRegionExtent(dst_framebuffer->RenderArea(), output_region);
+    // A render region under half the output (The Duskbloods renders about 58% of it): one frame of
+    // handheld rendering with the docked output, say. No DLSS mode takes it, and DLSS stays off
+    // until a restart once it refused a size, so FSR 3.1 draws such a frame.
+    if (render_size != max_render_size &&
+        (render_size[0] * 2 < region.width || render_size[1] * 2 < region.height)) {
+        return false;
+    }
     const VkExtent2D extent =
         native_resolution ? VkExtent2D{render_size[0], render_size[1]} : region;
     const Image* const backing_depth = depth.BackingImage();
