@@ -38,6 +38,10 @@ TEST_CASE("EDEN_NX2_TC_MIN_AGE can't stop eviction when the device runs short",
     REQUIRE(EvictionAge(10, 600, 7678 * MiB, 7678 * MiB, false) == 10);
     REQUIRE(EvictionAge(10, 600, 6268 * MiB, 7678 * MiB, true) == 10);
     REQUIRE(EvictionAge(10, 9000, 6268 * MiB, 0, false) == 10);
+    // The Duskbloods' own age, given only in the normal mode (50), stops at the limit the same way.
+    REQUIRE(EvictionAge(50, VideoCommon::DuskbloodsEvictionAge, 5840 * MiB, 7175 * MiB, false) ==
+            VideoCommon::DuskbloodsEvictionAge);
+    REQUIRE(EvictionAge(50, VideoCommon::DuskbloodsEvictionAge, 7175 * MiB, 7175 * MiB, false) == 50);
 }
 
 TEST_CASE("The retention limit follows the lowest budget read lately",

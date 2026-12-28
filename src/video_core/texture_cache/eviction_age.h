@@ -15,6 +15,12 @@ namespace VideoCommon {
 /// made about 42 images again every frame (back thread 25 -> 35 ms per frame).
 constexpr u64 MinEvictionAge = 150;
 
+/// The Duskbloods goes back to textures within half a minute: in one match 88% of what it uploaded
+/// were textures deleted at MinEvictionAge, half of them under 5 s before, with room to keep them.
+/// Kept this many frames, uploads fell from 11 to 2 GiB a match and frames over 25 ms by 40%, for an
+/// estimated 0.4 GiB more memory. Only while the usage is under the collector's expected threshold.
+constexpr u64 DuskbloodsEvictionAge = 1800;
+
 /// Frames since its last use before the collector may delete an image. `mode_age` is the age the
 /// collector's mode asks for; it applies as is only when memory is short: an image could not be
 /// made, no limit is known (0), or the usage has reached `limit` (the room the driver's budget,

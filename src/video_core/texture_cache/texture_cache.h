@@ -214,11 +214,16 @@ void TextureCache<P>::RunGarbageCollector(bool out_of_memory, bool at_critical) 
                           (out_of_memory || at_critical || total_used_memory >= critical_memory);
         mode_age = aggressive_mode ? 10ULL : high_priority_mode ? 25ULL : 50ULL;
         // EDEN_NX2_TC_MIN_AGE=<frames>: keep images used more recently while there is room
-        // (thrash tests).
-        static const u64 min_age = [] {
+        // (thrash tests). 0 also turns off The Duskbloods' own age.
+        static const std::optional<u64> age_switch = []() -> std::optional<u64> {
             const char* value = std::getenv("EDEN_NX2_TC_MIN_AGE");
-            return value != nullptr ? std::strtoull(value, nullptr, 10) : 0ULL;
+            return value != nullptr ? std::optional<u64>{std::strtoull(value, nullptr, 10)}
+                                    : std::nullopt;
         }();
+        static const u64 game_age =
+            Settings::GetCurrentProgramID() == DlssMode::DuskbloodsProgramId ? DuskbloodsEvictionAge
+                                                                             : 0;
+        const u64 min_age = age_switch.value_or(high_priority_mode ? 0 : game_age);
         ticks_to_destroy =
             EvictionAge(mode_age, min_age, total_used_memory, retention_limit, out_of_memory);
         num_iterations = aggressive_mode ? 40 : (high_priority_mode ? 20 : 10);
