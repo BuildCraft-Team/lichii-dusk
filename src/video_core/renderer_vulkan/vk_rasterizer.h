@@ -207,7 +207,8 @@ public:
                                    std::array<f32, 2> jitter,
                                    std::array<f32, 2> motion_scale, bool use_history,
                                    std::optional<std::array<u32, 2>> render_region,
-                                   bool depth_from_draws) override;
+                                   bool depth_from_draws,
+                                   std::array<u32, 2> output_region) override;
     std::optional<DuskDrawTargets> TakeDuskDrawTargets() override;
     /// The game's motion vectors and depth kept for frame generation.
     [[nodiscard]] const FrameGenGameInputs& FrameGenInputs() const noexcept {

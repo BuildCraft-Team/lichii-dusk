@@ -320,7 +320,7 @@ public:
         const Tegra::Texture::TICEntry* depth, std::array<f32, 2> jitter,
         std::array<f32, 2> motion_scale, bool use_history = true,
         std::optional<std::array<u32, 2>> render_region = std::nullopt,
-        bool depth_from_draws = false) {
+        bool depth_from_draws = false, std::array<u32, 2> output_region = {}) {
         return false;
     }
 

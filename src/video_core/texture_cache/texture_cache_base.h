@@ -585,7 +585,8 @@ public:
                          const Tegra::Texture::TICEntry* depth, std::array<f32, 2> jitter,
                          std::array<f32, 2> motion_scale, bool use_history,
                          std::optional<std::array<u32, 2>> render_region = std::nullopt,
-                         const std::pair<ImageInfo, GPUVAddr>* depth_target = nullptr);
+                         const std::pair<ImageInfo, GPUVAddr>* depth_target = nullptr,
+                         std::array<u32, 2> output_region = {});
 
     /// Health check of a game's DLSS network output (dst) against its input (src); see the
     /// runtime's ProbeGameDlssOutput. Returns an earlier check's result when one is ready.
