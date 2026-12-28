@@ -66,6 +66,96 @@ CodeAddress Locate(const void* address) {
     return result;
 }
 
+#if defined(_M_X64) || defined(__x86_64__)
+// Copies this process's memory, or returns false where a plain read would fault.
+bool ReadSafe(uintptr_t address, void* out, std::size_t size) {
+    SIZE_T read{};
+    return ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<const void*>(address), out, size,
+                             &read) &&
+           read == size;
+}
+
+// Whether `address` is where a call returns to: the bytes before it are a call instruction.
+bool FollowsCall(uintptr_t address) {
+    std::uint8_t code[7];
+    if (!ReadSafe(address - sizeof(code), code, sizeof(code))) {
+        return false;
+    }
+    if (code[2] == 0xe8) { // call rel32
+        return true;
+    }
+    // call through a register or memory: FF /2, whose ff byte is 2, 3, 4, 6 or 7 bytes back.
+    for (const std::size_t length : {2, 3, 4, 6, 7}) {
+        const std::uint8_t* const at = code + sizeof(code) - length;
+        if (at[0] == 0xff && (at[1] & 0x38) == 0x10) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// The stack walk above ends at a driver function that has no unwind data, which hides who called
+// it. This logs what is left to tell: the registers, the code at the fault, and the return
+// addresses still on the stack. Those can include leftovers of earlier calls, so they are possible
+// callers, nearest first. Module names and offsets only: no paths and no stack contents.
+void LogFaultContext(const CONTEXT& context) {
+    LOG_CRASH("Host crash: rax={:#x} rbx={:#x} rcx={:#x} rdx={:#x} rsi={:#x} rdi={:#x} rbp={:#x} "
+              "rsp={:#x} r8={:#x} r9={:#x} r10={:#x} r11={:#x} r12={:#x} r13={:#x} r14={:#x} "
+              "r15={:#x}",
+              context.Rax, context.Rbx, context.Rcx, context.Rdx, context.Rsi, context.Rdi,
+              context.Rbp, context.Rsp, context.R8, context.R9, context.R10, context.R11,
+              context.R12, context.R13, context.R14, context.R15);
+
+    std::uint8_t code[32];
+    if (ReadSafe(context.Rip - 16, code, sizeof(code))) {
+        char text[sizeof(code) * 3 + 3] = "";
+        std::size_t used = 0;
+        for (std::size_t i = 0; i < sizeof(code); ++i) {
+            used += static_cast<std::size_t>(std::snprintf(
+                text + used, sizeof(text) - used, i == 16 ? " |%02x" : " %02x", code[i]));
+        }
+        LOG_CRASH("Host crash: code from rip-16:{}", text);
+    }
+
+    constexpr std::size_t MaxSlots = 4096; // 32 KiB of stack
+    constexpr int MaxCallers = 40;
+    constexpr int MaxOtherCallers = 24; // The rest is kept for our own code, further up
+    const void* const own_module = GetModuleHandleW(nullptr);
+    const auto stack_end =
+        reinterpret_cast<uintptr_t>(reinterpret_cast<const NT_TIB*>(NtCurrentTeb())->StackBase);
+    char callers[2048] = "";
+    std::size_t used = 0;
+    int printed = 0;
+    uintptr_t slot = context.Rsp & ~uintptr_t{7};
+    for (std::size_t i = 0; i < MaxSlots && slot < stack_end && printed < MaxCallers;
+         ++i, slot += sizeof(uintptr_t)) {
+        uintptr_t value{};
+        if (!ReadSafe(slot, &value, sizeof(value))) {
+            break;
+        }
+        MEMORY_BASIC_INFORMATION memory{};
+        constexpr DWORD Executable = PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE |
+                                     PAGE_EXECUTE_WRITECOPY;
+        if (value < 0x10000 ||
+            VirtualQuery(reinterpret_cast<const void*>(value), &memory, sizeof(memory)) == 0 ||
+            memory.Type != MEM_IMAGE || (memory.Protect & Executable) == 0 ||
+            (printed >= MaxOtherCallers && memory.AllocationBase != own_module) ||
+            !FollowsCall(value)) {
+            continue;
+        }
+        const CodeAddress caller = Locate(reinterpret_cast<const void*>(value));
+        const int written = std::snprintf(callers + used, sizeof(callers) - used, " %s+%#llx",
+                                          caller.module, caller.offset);
+        if (written < 0 || used + static_cast<std::size_t>(written) >= sizeof(callers)) {
+            break;
+        }
+        used += static_cast<std::size_t>(written);
+        ++printed;
+    }
+    LOG_CRASH("Host crash: possible callers from the raw stack:{}", callers);
+}
+#endif
+
 // `fail_fast` names a failure that ends in a fail-fast (abort() or a CRT invalid-parameter
 // failure), and is null for an unhandled exception.
 void Report(EXCEPTION_POINTERS* pointers, const char* fail_fast) {
@@ -105,6 +195,9 @@ void Report(EXCEPTION_POINTERS* pointers, const char* fail_fast) {
                   record.ExceptionCode, at.module, at.offset, GetCurrentThreadId(), thread_name,
                   record.NumberParameters > 0 ? record.ExceptionInformation[0] : 0,
                   record.NumberParameters > 1 ? record.ExceptionInformation[1] : 0, stack);
+#if defined(_M_X64) || defined(__x86_64__)
+        LogFaultContext(*pointers->ContextRecord);
+#endif
     } else {
         LOG_CRASH("Host crash: {} on thread {} \"{}\"; stack:{}", fail_fast, GetCurrentThreadId(),
                   thread_name, stack);
